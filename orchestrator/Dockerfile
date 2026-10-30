@@ -12,8 +12,8 @@ COPY . .
 
 # modernc.org/sqlite saf Go olduğu için CGO gerekmez (plan.md §0).
 RUN CGO_ENABLED=0 GOOS=linux go build \
-     -trimpath -ldflags="-s -w" \
-     -o /out/orchestrator ./cmd/server
+     -trimpath -buildvcs=false -ldflags="-s -w" \
+     -o orchestrator ./cmd/server
 
 FROM alpine:3.20
 
@@ -24,7 +24,7 @@ RUN apk add --no-cache ca-certificates tzdata \
  && chown 10001:10001 /var/lib/orchestrator
 
 WORKDIR /app
-COPY --from=build /out/orchestrator /app/orchestrator
+COPY --from=build /src/orchestrator /app/orchestrator
 
 USER app
 
