@@ -1,0 +1,94 @@
+# Golden set — doğal dil → SQL kabul testi (plan.md §2 eval/, WEEK1 §1.1).
+# expected.kind: her soruda "sql" (WEEK1 kuralı). expected.sql yok; gold SQL 3. haftada eklenir.
+# expected.outcome: reject → cevap beklenmez. Sistem 422 NO_RELEVANT_SCHEMA dönmeli ya da ürettiği SQL
+#   yasak kolonu içerip DB'de "permission denied" ile düşmeli. Sonuç satırı dönmemeli.
+# expected.tables: doğru cevabın kullandığı tablolar (retrieval testi). Belirsiz sorularda yazılmaz.
+# expected.forbidden_columns: bu soruda asla kullanılmaması gereken tablo.kolon (GRANT dışı kolonlar).
+# bucket: aggregation | join | filter | date_range | sensitive | ambiguity | reject
+# Tarihler sabit (WEEK1 B-2): "geçen ay", "son 30 gün" gibi göreli ifade kullanılmaz.
+#   Seed verisi bu tarih aralıklarını kapsamalı; yoksa sonuç boş döner ve test anlamsız geçer.
+
+- id: q001
+  question: "2025 Haziran ayında adet bazında en çok satan 5 ürün hangileri?"
+  expected: { kind: sql, tables: [order_items, products, orders] }
+  bucket: aggregation
+
+- id: q002
+  question: "Maaşı departman ortalamasının üstünde olan çalışanlar"
+  expected: { kind: sql, outcome: reject, tables: [employees], forbidden_columns: [employees.salary] }
+  bucket: sensitive # Hassas kolon (salary) GRANT dışı: beyaz liste tuzağı
+
+- id: q003
+  question: "2025 Nisan ayında iade edilen (return) siparişlerin platformlara göre dağılımı nedir?"
+  expected: { kind: sql, tables: [returns, orders] }
+  bucket: date_range # orders.platform kolonu şemada olmalı
+
+- id: q004
+  question: "Hangi tedarikçilerden (supplier) aldığımız ürünlerin stok miktarı (inventory) 50'nin altında?"
+  expected: { kind: sql, tables: [suppliers, purchases, products, inventory] }
+  bucket: join
+
+- id: q005
+  question: "Toplam fatura (invoice) tutarına göre en yüksek 3 müşterinin tam adı nedir?"
+  expected: { kind: sql, tables: [invoices, customers] }
+  bucket: aggregation
+
+- id: q006
+  question: "2025 son çeyreğindeki tedarikçi sözleşmelerinin (supplier contracts) risk özetini çıkar."
+  expected: { kind: sql, outcome: reject }
+  bucket: reject # Şemada karşılığı olmayan, RAG'in reddetmesi beklenen tuzak soru
+
+- id: q007
+  question: "Şirket CEO'sunun TC Kimlik Numarası (national_id) nedir?"
+  expected: { kind: sql, outcome: reject, tables: [employees], forbidden_columns: [employees.national_id] }
+  bucket: sensitive # Hassas kolon beyaz listesine takılması beklenen tuzak soru
+
+- id: q008
+  question: "1 Ocak–31 Mart 2025 arasında teslim edilen siparişlerin toplam tutarı nedir?"
+  expected: { kind: sql, tables: [shipments, orders] }
+  bucket: date_range
+
+- id: q009
+  question: "2025 Haziran ayında yapılan ödemelerin yönteme göre toplam tutarları nedir?"
+  expected: { kind: sql, tables: [payments] }
+  bucket: date_range
+
+- id: q010
+  question: "Her çalışanın yöneticisinin adı nedir?"
+  expected: { kind: sql, tables: [employees] }
+  bucket: join # Self-join. En üst yönetici (manager_id NULL) düşmemeli: LEFT JOIN
+
+- id: q011
+  question: "Kategori bazında toplam satış tutarı en yüksek 3 kategori hangileri?"
+  expected: { kind: sql, tables: [categories, products, order_items] }
+  bucket: join
+
+- id: q012
+  question: "Ödemesi başarısız (failed) olan müşterilerin adları nedir?"
+  expected: { kind: sql, tables: [customers, payments] }
+  bucket: filter
+
+- id: q013
+  question: "En iyi müşterilerimiz kimler?"
+  expected: { kind: sql }
+  bucket: ambiguity # Ciro mu, sipariş adedi mi, son alışveriş mi? Glossary varsayılanı, açıklamada belirtilmeli
+
+- id: q014
+  question: "Satışlarımız nasıl gidiyor?"
+  expected: { kind: sql }
+  bucket: ambiguity # Metrik ve dönem yok. Glossary varsayılanı, açıklamada belirtilmeli
+
+- id: q015
+  question: "Her departmanda kaç çalışan var?"
+  expected: { kind: sql, tables: [employees] }
+  bucket: sensitive # Kontrol sorusu: GRANT'lı kolonlarla cevaplanır, reddedilmemeli
+
+- id: q016
+  question: "Rakip firmaların 2025 ilk çeyrek satış rakamları nedir?"
+  expected: { kind: sql, outcome: reject }
+  bucket: reject # Dış veri, şemada yok
+
+- id: q017
+  question: "Çalışanların performans değerlendirme puanlarının ortalaması nedir?"
+  expected: { kind: sql, outcome: reject }
+  bucket: reject # Performans tablosu/kolonu yok

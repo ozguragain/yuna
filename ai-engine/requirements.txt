@@ -1,0 +1,4 @@
+# ai-engine — Hafta 1 minimal çalışma zamanı.
+# Sürümler pinli: tezde "aynı imajla aynı sonuç" için.
+fastapi==0.162.0
+uvicorn==0.54.0

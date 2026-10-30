@@ -1,0 +1,94 @@
+name: yuna
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?gerekli}
+      POSTGRES_DB: ${POSTGRES_DB:-company}
+      AI_READONLY_PASSWORD: ${AI_READONLY_PASSWORD:?gerekli}
+      TZ: Europe/Istanbul
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./infra/postgres/01_schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+      - ./infra/postgres/02_seed.sql:/docker-entrypoint-initdb.d/02_seed.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 20s
+
+  chromadb:
+    image: chromadb/chroma:1.5.9
+    environment:
+      IS_PERSISTENT: "TRUE"
+      ANONYMIZED_TELEMETRY: "FALSE"
+      TZ: Europe/Istanbul
+    volumes:
+      - chroma-data:/chroma/chroma
+    healthcheck:
+      test: ["CMD", "bash", "-c", 'exec 3<>/dev/tcp/127.0.0.1/8000 && printf "GET /api/v2/heartbeat HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3 && head -1 <&3 | grep -q "200 OK"']
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  ai-engine:
+    build:
+      context: ./ai-engine
+    environment:
+      CHROMA_URL: http://chromadb:8000
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+      LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
+      LLM_MODEL: ${LLM_MODEL:-qwen2.5-coder:7b}
+      AI_INTERNAL_TOKEN: ${AI_INTERNAL_TOKEN:?gerekli}
+      TZ: Europe/Istanbul
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      chromadb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2).status == 200 else 1)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    init: true
+
+  orchestrator:
+    build:
+      context: ./orchestrator
+    environment:
+      AI_ENGINE_URL: http://ai-engine:8000
+      AI_INTERNAL_TOKEN: ${AI_INTERNAL_TOKEN:?gerekli}
+      PGHOST: postgres
+      PGUSER: ai_readonly
+      PGPASSWORD: ${AI_READONLY_PASSWORD:?gerekli}
+      PGDATABASE: ${POSTGRES_DB:-company}
+      PGSSLMODE: disable
+      SQLITE_PATH: /var/lib/orchestrator/state.db
+      SLACK_BOT_TOKEN: ${SLACK_BOT_TOKEN:-}
+      SLACK_APP_TOKEN: ${SLACK_APP_TOKEN:-}
+      TZ: Europe/Istanbul
+    volumes:
+      - orchestrator-state:/var/lib/orchestrator
+    depends_on:
+      ai-engine:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8081/healthz >/dev/null"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 5s
+    init: true
+
+volumes:
+  pgdata:
+  chroma-data:
+  orchestrator-state:
