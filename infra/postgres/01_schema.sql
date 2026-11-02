@@ -3,7 +3,7 @@
 --   * B-2: now() / current_date / default with time YOK. Tüm tarihler seed'den sabit gelir.
 --   * Her tablo en az bir golden soruya hizmet eder; audit_trail hariç (bilinçli decoy).
 --   * COMMENT'ler Türkçe: 3. haftada ChromaDB 'ddl' koleksiyonuna gidecek ve sorular Türkçe.
---   * Hassas kolonlar [STRICT] etiketli. Yetki kararı: infra/postgres/access_policy.yaml.
+--   * Hassas kolonlar [STRICT] etiketli. AI görünürlüğü: infra/postgres/03_ai_views.sql.
 
 create table categories (
     id serial primary key,
