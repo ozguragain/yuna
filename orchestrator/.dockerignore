@@ -1,0 +1,4 @@
+server
+orchestrator
+bin/
+*.test

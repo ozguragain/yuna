@@ -58,6 +58,7 @@ coverage.xml
 
 # ---------- Go (orchestrator) ----------
 orchestrator/orchestrator
+orchestrator/server
 /orchestrator/bin/
 *.test
 *.out

@@ -773,7 +773,7 @@ parts.append(
 -- Kasıtlı boşluklar: q006 (tedarikçi sözleşmeleri), q016 (rakip satışları),
 --   q017 (performans puanı) için şemada karşılık yok; bu sorular reddedilmeli.
 --
--- Çalıştırma: 01_schema.sql sonrası. docker-entrypoint-initdb.d alfabetik sıralar.
+-- Çalıştırma: 01_schema.sql sonrası. `make db-rebuild` sırayla uygular.
 """
 )
 
@@ -781,7 +781,7 @@ parts.append("SET TIME ZONE 'Europe/Istanbul';")
 parts.append("")
 parts.append("BEGIN;")
 parts.append("")
-parts.append("-- Tekrar çalıştırma için temiz başlangıç (initdb'de tablolar zaten boş).")
+parts.append("-- Tekrar çalıştırma için temiz başlangıç (rebuild'de tablolar zaten boş).")
 parts.append(
     "TRUNCATE TABLE audit_trail, returns, shipments, invoices, payments, order_items,\n"
     "               orders, purchases, inventory, products, employees, customers,\n"
