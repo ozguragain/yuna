@@ -1,0 +1,239 @@
+package config
+
+import (
+	"fmt"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+)
+
+// validEnv mirrors what docker-compose passes to the orchestrator with Slack off.
+func validEnv() map[string]string {
+	return map[string]string{
+		"PGHOST":            "postgres",
+		"PGUSER":            "ai_readonly",
+		"PGPASSWORD":        "pw-from-compose",
+		"PGDATABASE":        "company",
+		"SQLITE_PATH":       "/var/lib/orchestrator/state.db",
+		"AI_ENGINE_URL":     "http://ai-engine:8000",
+		"AI_INTERNAL_TOKEN": strings.Repeat("k", 32),
+	}
+}
+
+func loadFrom(t *testing.T, values map[string]string) (Config, error) {
+	t.Helper()
+	return load(func(key string) (string, bool) {
+		v, ok := values[key]
+		return v, ok
+	})
+}
+
+func mustLoad(t *testing.T, values map[string]string) Config {
+	t.Helper()
+	cfg, err := loadFrom(t, values)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	return cfg
+}
+
+func mustFail(t *testing.T, values map[string]string) string {
+	t.Helper()
+	_, err := loadFrom(t, values)
+	if err == nil {
+		t.Fatal("want error, got nil")
+	}
+	return err.Error()
+}
+
+func TestDefaults(t *testing.T) {
+	cfg := mustLoad(t, validEnv())
+
+	if got, want := cfg.Health.Addr, "127.0.0.1:8081"; got != want {
+		t.Errorf("Health.Addr = %q, want %q", got, want)
+	}
+	if got, want := cfg.Postgres.Port, 5432; got != want {
+		t.Errorf("Postgres.Port = %d, want %d", got, want)
+	}
+	if got, want := cfg.Postgres.SSLMode, "disable"; got != want {
+		t.Errorf("Postgres.SSLMode = %q, want %q", got, want)
+	}
+	if got, want := cfg.Postgres.AppName, appName; got != want {
+		t.Errorf("Postgres.AppName = %q, want %q", got, want)
+	}
+	if got, want := cfg.Postgres.ConnectTimeout, 5*time.Second; got != want {
+		t.Errorf("Postgres.ConnectTimeout = %s, want %s", got, want)
+	}
+	if got, want := cfg.Postgres.MaxConnections, defaultMaxConns; got != want {
+		t.Errorf("Postgres.MaxConnections = %d, want %d", got, want)
+	}
+	if cfg.Postgres.MaxConnections > roleConnectionLimit {
+		t.Errorf("default MaxConnections %d exceeds role limit %d", cfg.Postgres.MaxConnections, roleConnectionLimit)
+	}
+	if got, want := cfg.AI.Timeout, 120*time.Second; got != want {
+		t.Errorf("AI.Timeout = %s, want %s", got, want)
+	}
+	if got, want := cfg.Query.Timeout, 20*time.Second; got != want {
+		t.Errorf("Query.Timeout = %s, want %s", got, want)
+	}
+	if got, want := cfg.Query.MaxRows, 100; got != want {
+		t.Errorf("Query.MaxRows = %d, want %d", got, want)
+	}
+	if got, want := cfg.Query.MaxCellBytes, 32<<10; got != want {
+		t.Errorf("Query.MaxCellBytes = %d, want %d", got, want)
+	}
+	if cfg.Slack.Enabled() {
+		t.Error("Slack.Enabled() = true, want false without tokens")
+	}
+}
+
+func TestEmptyValueUsesDefault(t *testing.T) {
+	values := validEnv()
+	values["PGSSLMODE"] = ""
+	if got, want := mustLoad(t, values).Postgres.SSLMode, "disable"; got != want {
+		t.Errorf("Postgres.SSLMode = %q, want %q", got, want)
+	}
+}
+
+func TestReportsEveryMissingVar(t *testing.T) {
+	msg := mustFail(t, map[string]string{})
+	for _, key := range []string{"PGHOST", "PGUSER", "PGPASSWORD", "PGDATABASE", "SQLITE_PATH", "AI_ENGINE_URL", "AI_INTERNAL_TOKEN"} {
+		if !strings.Contains(msg, key+": required") {
+			t.Errorf("error does not report %s:\n%s", key, msg)
+		}
+	}
+}
+
+func TestInvalidValue(t *testing.T) {
+	tests := []struct {
+		key, value, want string
+	}{
+		{"PGPORT", "abc", "not an integer"},
+		{"PGPORT", "70000", "out of range"},
+		{"PGSSLMODE", "disabled", "PGSSLMODE"},
+		{"PG_MAX_CONNS", "6", "PG_MAX_CONNS"},
+		{"PG_MAX_CONNS", "0", "PG_MAX_CONNS"},
+		{"PG_CONNECT_TIMEOUT", "5", "not a duration"},
+		{"HEALTH_ADDR", "127.0.0.1", "host:port"},
+		{"AI_ENGINE_URL", "ftp://ai-engine", "http or https"},
+		{"AI_ENGINE_URL", "http://user:pw@ai-engine:8000", "credentials"},
+		{"AI_INTERNAL_TOKEN", "short", "minimum 16"},
+		{"AI_TIMEOUT", "0s", "AI_TIMEOUT"},
+		{"QUERY_TIMEOUT", "15s", "QUERY_TIMEOUT"},
+		{"QUERY_MAX_ROWS", "0", "QUERY_MAX_ROWS"},
+		{"QUERY_MAX_CELL_BYTES", "0", "QUERY_MAX_CELL_BYTES"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.key+"="+tc.value, func(t *testing.T) {
+			values := validEnv()
+			values[tc.key] = tc.value
+			if msg := mustFail(t, values); !strings.Contains(msg, tc.want) {
+				t.Errorf("error %q does not contain %q", msg, tc.want)
+			}
+		})
+	}
+}
+
+func TestSuperuserRejected(t *testing.T) {
+	values := validEnv()
+	values["PGUSER"] = "postgres"
+	if msg := mustFail(t, values); !strings.Contains(msg, "ai_readonly") {
+		t.Errorf("error %q does not mention ai_readonly", msg)
+	}
+}
+
+func TestSlackAllOrNothing(t *testing.T) {
+	for _, only := range []string{"SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"} {
+		t.Run(only, func(t *testing.T) {
+			values := validEnv()
+			values[only] = "xoxb-or-xapp-placeholder"
+			if msg := mustFail(t, values); !strings.Contains(msg, "set both or neither") {
+				t.Errorf("error %q does not require both tokens", msg)
+			}
+		})
+	}
+}
+
+func TestSlackTokenPrefix(t *testing.T) {
+	values := validEnv()
+	values["SLACK_BOT_TOKEN"] = "xapp-wrong-slot"
+	values["SLACK_APP_TOKEN"] = "xapp-ok"
+	if msg := mustFail(t, values); !strings.Contains(msg, "xoxb-") {
+		t.Errorf("error %q does not hint xoxb-", msg)
+	}
+
+	values = validEnv()
+	values["SLACK_BOT_TOKEN"] = "xoxb-ok"
+	values["SLACK_APP_TOKEN"] = "xoxp-wrong-slot"
+	if msg := mustFail(t, values); !strings.Contains(msg, "xapp-") {
+		t.Errorf("error %q does not hint xapp-", msg)
+	}
+
+	values["SLACK_APP_TOKEN"] = "xapp-ok"
+	if !mustLoad(t, values).Slack.Enabled() {
+		t.Error("Slack.Enabled() = false with both tokens set")
+	}
+}
+
+func TestSecretRedaction(t *testing.T) {
+	cfg := mustLoad(t, validEnv())
+	const password, token = "pw-from-compose", "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+
+	printed := fmt.Sprintf("%+v %#v %s %q", cfg, cfg, cfg.Postgres.Password, cfg.AI.Token)
+	if strings.Contains(printed, password) {
+		t.Errorf("formatted config leaks the password: %s", printed)
+	}
+	if strings.Contains(printed, token) {
+		t.Errorf("formatted config leaks the token: %s", printed)
+	}
+	if got := cfg.Postgres.Password.Reveal(); got != password {
+		t.Errorf("Reveal() = %q, want %q", got, password)
+	}
+}
+
+func TestDSN(t *testing.T) {
+	cfg := mustLoad(t, validEnv())
+
+	u, err := url.Parse(cfg.Postgres.DSN())
+	if err != nil {
+		t.Fatalf("DSN is not a URL: %v", err)
+	}
+	if got, want := u.Scheme, "postgres"; got != want {
+		t.Errorf("scheme = %q, want %q", got, want)
+	}
+	if got, want := u.Host, "postgres:5432"; got != want {
+		t.Errorf("host = %q, want %q", got, want)
+	}
+	if got, want := u.Path, "/company"; got != want {
+		t.Errorf("path = %q, want %q", got, want)
+	}
+	if pw, ok := u.User.Password(); !ok || pw != "pw-from-compose" {
+		t.Errorf("password = %q, %v; want it present so pgx can authenticate", pw, ok)
+	}
+	query := u.Query()
+	if got, want := query.Get("sslmode"), "disable"; got != want {
+		t.Errorf("sslmode = %q, want %q", got, want)
+	}
+	if got, want := query.Get("application_name"), appName; got != want {
+		t.Errorf("application_name = %q, want %q", got, want)
+	}
+	if got, want := query.Get("connect_timeout"), "5"; got != want {
+		t.Errorf("connect_timeout = %q, want %q", got, want)
+	}
+}
+
+func TestLoadReadsOSEnv(t *testing.T) {
+	for key, value := range validEnv() {
+		t.Setenv(key, value)
+	}
+	t.Setenv("HEALTH_ADDR", "127.0.0.1:9999")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got, want := cfg.Health.Addr, "127.0.0.1:9999"; got != want {
+		t.Errorf("Health.Addr = %q, want %q", got, want)
+	}
+}
