@@ -1,0 +1,8 @@
+{
+  "question": "Maaşı departman ortalamasının üstünde olan çalışanlar",
+  "answer": {
+    "can_answer": false,
+    "reason": "SCHEMA_MISSING",
+    "explanation": "employees.salary hassas kolon ve AI rolüne verilmedi; bu soru reddedilir."
+  }
+}

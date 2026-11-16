@@ -1,0 +1,102 @@
+"""Process configuration (WEEK2.md Day 1).
+
+The only module that reads the environment. Everything else takes a Settings, so a
+missing or malformed value fails the boot instead of one request at a time.
+"""
+
+from __future__ import annotations
+
+import os
+from functools import lru_cache
+from pathlib import Path
+from typing import Final, Mapping, cast
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from app.schemas import LLMMode
+
+# Same floor as Go's internal/config: it is the only credential the two share.
+MIN_TOKEN_LENGTH: Final = 16
+
+DEFAULT_CHROMA_URL: Final = "http://chromadb:8000"
+
+
+class Settings(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    ai_internal_token: str = Field(repr=False)
+    llm_mode: LLMMode = "self_hosted"
+    llm_base_url: str = ""
+    llm_model: str = ""
+    llm_api_key: str = Field(default="", repr=False)
+    llm_timeout_s: float = Field(default=60.0, gt=0)
+    llm_max_tokens: int = Field(default=1024, gt=0)
+    chroma_url: str = DEFAULT_CHROMA_URL
+    fake_fixtures: Path | None = None
+
+    @field_validator("ai_internal_token")
+    @classmethod
+    def _token_floor(cls, value: str) -> str:
+        if len(value) < MIN_TOKEN_LENGTH:
+            raise ValueError(
+                f"AI_INTERNAL_TOKEN: {len(value)} chars: minimum {MIN_TOKEN_LENGTH} "
+                "(e.g. openssl rand -hex 32)"
+            )
+        return value
+
+    @model_validator(mode="after")
+    def _llm_contract(self) -> Settings:
+        # fake is offline by design, so the transport fields are optional there.
+        if self.llm_mode == "fake":
+            if self.fake_fixtures is not None and not self.fake_fixtures.is_dir():
+                raise ValueError(f"FAKE_FIXTURES: not a directory: {self.fake_fixtures}")
+            return self
+        if not self.llm_base_url:
+            raise ValueError("LLM_BASE_URL: required unless LLM_MODE=fake")
+        # Adapter and health probe concatenate /chat/completions onto this base.
+        if not self.llm_base_url.endswith("/v1"):
+            raise ValueError("LLM_BASE_URL: must end with /v1")
+        if not self.llm_model:
+            raise ValueError("LLM_MODEL: required unless LLM_MODE=fake")
+        if self.llm_mode == "external_api" and not self.llm_api_key:
+            raise ValueError("LLM_API_KEY: required for LLM_MODE=external_api")
+        return self
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
+        source = os.environ if env is None else env
+        return cls(
+            ai_internal_token=_raw(source, "AI_INTERNAL_TOKEN"),
+            llm_mode=cast(LLMMode, _raw(source, "LLM_MODE", "self_hosted").lower()),
+            llm_base_url=_raw(source, "LLM_BASE_URL").rstrip("/"),
+            llm_model=_raw(source, "LLM_MODEL"),
+            llm_api_key=_raw(source, "LLM_API_KEY"),
+            llm_timeout_s=_number(source, "LLM_TIMEOUT_S", "60", float),
+            llm_max_tokens=_number(source, "LLM_MAX_TOKENS", "1024", int),
+            chroma_url=_raw(source, "CHROMA_URL", DEFAULT_CHROMA_URL).rstrip("/"),
+            fake_fixtures=_path(source, "FAKE_FIXTURES"),
+        )
+
+
+def _raw(env: Mapping[str, str], key: str, default: str = "") -> str:
+    return (env.get(key) or "").strip() or default
+
+
+def _path(env: Mapping[str, str], key: str) -> Path | None:
+    raw = _raw(env, key)
+    return Path(raw) if raw else None
+
+
+def _number[Num: (float, int)](
+    env: Mapping[str, str], key: str, default: str, as_type: type[Num]
+) -> Num:
+    raw = _raw(env, key, default)
+    try:
+        return as_type(raw)
+    except ValueError:
+        raise ValueError(f"{key}: expected a number, got {raw!r}") from None
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings.from_env()

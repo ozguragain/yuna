@@ -1,0 +1,8 @@
+{
+  "question": "2025 Haziran ayında adet bazında en çok satan 5 ürün hangileri?",
+  "answer": {
+    "can_answer": true,
+    "sql": "SELECT p.name, SUM(oi.quantity) AS units FROM order_items oi JOIN products p ON p.id = oi.product_id JOIN orders o ON o.id = oi.order_id WHERE o.order_date >= DATE '2025-06-01' AND o.order_date < DATE '2025-07-01' GROUP BY p.name ORDER BY units DESC LIMIT 5",
+    "explanation": "Haziran 2025 sipariş satırlarında ürün başına toplam adet."
+  }
+}

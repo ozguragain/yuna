@@ -1,0 +1,115 @@
+"""Offline adapter: scripted answers for tests, fixture replay for evals (WEEK2.md Day 2).
+
+Nothing here touches the network, so the 502/503/504 paths are produced by the
+same code that runs in CI.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from pathlib import Path
+from typing import Final
+
+from app.llm.base import Completion, LLMError, LLMSettings, Message, Provider
+
+# Valid per the answer contract in WEEK2.md, so a demo run needs no fixtures.
+DEFAULT_ANSWER: Final = (
+    '{"can_answer": true, "sql": "SELECT 1 AS ok", '
+    '"explanation": "fake mode: no fixture matched"}'
+)
+
+
+class FakeClient:
+    name: Provider = "fake"
+
+    def __init__(
+        self, cfg: LLMSettings, *, script: list[str | LLMError] | None = None
+    ) -> None:
+        self._model = cfg.llm_model or "fake"
+        self._script = None if script is None else list(script)
+        # The sync client runs in FastAPI's threadpool; a queue pop is shared state.
+        self._lock = threading.Lock()
+        self._replay = (
+            _load_fixtures(cfg.fake_fixtures) if cfg.fake_fixtures is not None else {}
+        )
+
+    def complete(
+        self, messages: list[Message], *, json_mode: bool, timeout_s: float
+    ) -> Completion:
+        return Completion(text=self._text(messages), provider="fake", model=self._model)
+
+    def close(self) -> None:
+        pass
+
+    def check_models(self, timeout_s: float = 3.0) -> None:
+        # Fixtures are validated in __init__; there is no target to reach.
+        pass
+
+    def probe(self, timeout_s: float = 30.0) -> None:
+        pass
+
+    def _text(self, messages: list[Message]) -> str:
+        if self._script is not None:
+            with self._lock:
+                if not self._script:
+                    raise RuntimeError("fake script exhausted")
+                step = self._script.pop(0)
+            if isinstance(step, LLMError):
+                raise step
+            return step
+
+        if self._replay:
+            question = _last_user(messages)
+            if question not in self._replay:
+                raise RuntimeError(f"no fixture for question: {question[:80]!r}")
+            return self._replay[question]
+
+        return DEFAULT_ANSWER
+
+
+def _last_user(messages: list[Message]) -> str:
+    for message in reversed(messages):
+        if message["role"] == "user":
+            return " ".join(message["content"].split())
+    raise RuntimeError("fake: prompt has no user message")
+
+
+def _load_fixtures(root: Path) -> dict[str, str]:
+    if not root.is_dir():
+        raise RuntimeError(f"FAKE_FIXTURES: not a directory: {root}")
+
+    replay: dict[str, str] = {}
+    for path in sorted(root.glob("*.json")):
+        question, text = _read_fixture(path)
+        if question in replay:
+            raise RuntimeError(f"{path.name}: duplicate question: {question[:80]!r}")
+        replay[question] = text
+
+    # An empty directory silently answering DEFAULT_ANSWER would fake a passing eval.
+    if not replay:
+        raise RuntimeError(f"FAKE_FIXTURES: no *.json files in {root}")
+    return replay
+
+
+def _read_fixture(path: Path) -> tuple[str, str]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"{path.name}: invalid JSON: {exc}") from None
+    if not isinstance(data, dict):
+        raise RuntimeError(f"{path.name}: expected a JSON object")
+
+    question = data.get("question")
+    if not isinstance(question, str) or not question.strip():
+        raise RuntimeError(f"{path.name}: 'question' must be a non-empty string")
+
+    answer = data.get("answer")
+    if isinstance(answer, dict):
+        text = json.dumps(answer, ensure_ascii=False)
+    elif isinstance(answer, str) and answer.strip():
+        text = answer
+    else:
+        raise RuntimeError(f"{path.name}: 'answer' must be an object or a non-empty string")
+
+    return " ".join(question.split()), text

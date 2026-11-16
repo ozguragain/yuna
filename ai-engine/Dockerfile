@@ -15,6 +15,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
+COPY scripts ./scripts
 
 # Root olmayan kullanıcı (slim imajda zaten "app" yok, kendimiz yaratıyoruz).
 RUN useradd --create-home --uid 10001 app

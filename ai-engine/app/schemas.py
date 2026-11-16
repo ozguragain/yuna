@@ -1,0 +1,132 @@
+"""Wire contract between the Go orchestrator and this engine (plan.md §3).
+
+Only what crosses the process boundary lives here; retrieval and prompt types
+stay in rag/ and llm/.
+"""
+
+from __future__ import annotations
+
+from typing import Annotated, Final, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+Dialect = Literal["postgresql"]  # second dialect = widen this, not the handlers
+ArtifactKind = Literal["sql"]
+Verdict = Literal["approved", "rejected"]
+LLMMode = Literal["self_hosted", "external_api", "fake"]
+ErrorCode = Literal[
+    "NO_RELEVANT_SCHEMA",
+    "LLM_UNAVAILABLE",
+    "LLM_TIMEOUT",
+    "INVALID_OUTPUT",
+    "UNAUTHORIZED",
+    "INVALID_REQUEST",
+]
+
+# plan.md §3.1 fixes these pairings; owning them here stops a route from
+# inventing a status for a code the Go client does not branch on.
+ERROR_STATUS: Final[dict[str, int]] = {
+    "NO_RELEVANT_SCHEMA": 422,
+    "LLM_UNAVAILABLE": 503,
+    "LLM_TIMEOUT": 504,
+    "INVALID_OUTPUT": 502,
+    "UNAUTHORIZED": 401,
+    "INVALID_REQUEST": 422,
+}
+
+RequestID = Annotated[str, Field(pattern=r"^req_[A-Za-z0-9]{6,64}$")]
+Question = Annotated[str, Field(min_length=3, max_length=2000)]
+SQLText = Annotated[str, Field(min_length=1, max_length=20_000)]
+Locale = Annotated[str, Field(pattern=r"^[a-z]{2}(-[A-Za-z0-9]{2,8})*$")]
+
+
+class Wire(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        frozen=True,
+        str_strip_whitespace=True,
+        protected_namespaces=(),  # "model" is a contract field (plan.md §3.1)
+    )
+
+
+class UserContext(Wire):
+    # Retries omit it (plan.md §3.1), so the field is optional rather than required.
+    slack_user_id: Annotated[str, Field(min_length=1, max_length=32)] | None = None
+    locale: Locale = "tr"
+
+
+class GenerateOptions(Wire):
+    top_k_examples: int = Field(default=3, ge=0, le=10)  # 0 disables few-shot: one ablation arm
+    max_rows_hint: int = Field(default=100, ge=1, le=1000)  # sizing hint only; Go caps rows
+
+
+class PreviousAttempt(Wire):
+    sql: SQLText
+    error: Annotated[str, Field(min_length=1, max_length=2000)]
+
+
+class GenerateRequest(Wire):
+    request_id: RequestID
+    question: Question
+    dialect: Dialect = "postgresql"
+    user_context: UserContext | None = None  # omitted on retry (plan.md §3.1)
+    options: GenerateOptions = Field(default_factory=GenerateOptions)
+    previous_attempt: PreviousAttempt | None = None
+
+
+class ContextRefs(Wire):
+    glossary: list[str] = Field(default_factory=list)
+    tables: list[str] = Field(default_factory=list)
+    examples: list[str] = Field(default_factory=list)
+
+
+class ModelInfo(Wire):
+    provider: LLMMode
+    name: Annotated[str, Field(min_length=1, max_length=128)]
+
+
+class GenerateResponse(Wire):
+    request_id: RequestID
+    kind: ArtifactKind = "sql"
+    sql: SQLText
+    explanation: str = ""
+    context_refs: ContextRefs = Field(default_factory=ContextRefs)
+    model: ModelInfo
+    latency_ms: int = Field(ge=0)
+
+
+class ErrorDetail(Wire):
+    code: ErrorCode
+    message: Annotated[str, Field(min_length=1, max_length=2000)]
+
+
+class ErrorResponse(Wire):
+    request_id: RequestID
+    error: ErrorDetail
+
+
+class Execution(Wire):
+    # Counts only: row values never cross this seam (plan.md §0).
+    success: bool
+    row_count: int = Field(ge=0)
+    duration_ms: int = Field(ge=0)
+
+
+class FeedbackRequest(Wire):
+    request_id: RequestID
+    question: Question
+    sql: SQLText
+    verdict: Verdict
+    execution: Execution | None = None  # rejected verdicts arrive before any run
+
+
+class FeedbackResponse(Wire):
+    stored: bool
+    example_id: Annotated[str, Field(pattern=r"^ex_[A-Za-z0-9]{4,32}$")] | None = None
+
+
+class HealthResponse(Wire):
+    status: Literal["ok", "degraded"]
+    chroma: Literal["up", "down", "disabled"]  # Hafta 2: retrieval yok
+    llm: Literal["up", "down"]
+    llm_mode: LLMMode

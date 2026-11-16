@@ -11,6 +11,7 @@ credentials.json
 *.mdx
 !README.md
 !**/README.md
+!eval/*.md
 
 .commandcode/
 .agents/
