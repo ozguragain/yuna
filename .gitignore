@@ -7,11 +7,7 @@
 secrets/
 credentials.json
 
-*.md
 *.mdx
-!README.md
-!**/README.md
-!eval/*.md
 
 .commandcode/
 .agents/
@@ -103,3 +99,6 @@ tmp/
 *.orig
 *.rej
 .cache/
+
+# Local planning docs (plan.md, WEEK*.md) stay outside the repository.
+.sprints/
