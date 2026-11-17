@@ -1,7 +1,7 @@
 COMPOSE ?= docker compose
 PSQL = $(COMPOSE) exec -T postgres sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -f -'
 
-.PHONY: up down db-rebuild seed psql verify-db test fmt
+.PHONY: up down db-rebuild seed psql verify-db test test-go test-ai check-schema smoke ask rebuild-ai fmt
 
 up:
 	$(COMPOSE) up -d
@@ -28,8 +28,28 @@ psql:
 verify-db:
 	COMPOSE="$(COMPOSE)" bash infra/postgres/verify_db.sh
 
-test:
+test: test-go test-ai
+
+test-go:
 	cd orchestrator && go test ./...
+
+test-ai:
+	cd ai-engine && .venv/bin/pytest
+
+check-schema:
+	ai-engine/.venv/bin/python ai-engine/scripts/check_schema_prompt.py
+
+# Golden set against the running service; the container has no published port.
+smoke:
+	$(COMPOSE) run --rm -T ai-engine python scripts/smoke.py --base-url http://ai-engine:8000
+
+# Q is quoted so Turkish apostrophes survive the shell; pass flags via EXTRA.
+ask:
+	@$(COMPOSE) exec -T ai-engine python scripts/ask.py $(EXTRA) "$(Q)"
+
+rebuild-ai:
+	$(COMPOSE) build ai-engine
+	$(COMPOSE) up -d ai-engine
 
 fmt:
 	cd orchestrator && gofmt -w .

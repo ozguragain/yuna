@@ -1,0 +1,184 @@
+"""OpenAI-compatible transport.
+
+self_hosted and external_api share this code path: both speak
+POST {LLM_BASE_URL}/chat/completions, only base URL, model and key differ.
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+import httpx
+
+from app.llm.base import (
+    Completion,
+    FailureReason,
+    LLMError,
+    LLMSettings,
+    Message,
+    Provider,
+)
+
+CONNECT_TIMEOUT_S = 5.0
+
+# Boot must fail in seconds, not after the full question timeout. Cold start pays the
+# model load (~6s for qwen2.5-coder:7b), so the completion ping gets its own budget.
+PROBE_TIMEOUT_S = 3.0
+MODEL_LOAD_TIMEOUT_S = 30.0
+
+DEFAULT_RETRY_DELAY_S = 0.5
+
+# A blocking retry longer than this turns a fast 503 into a Slack-visible hang;
+# Retry-After is honoured only inside this budget.
+MAX_RETRY_DELAY_S = 2.0
+
+
+class OpenAICompatClient:
+    name: Provider
+
+    def __init__(self, cfg: LLMSettings, *, transport: httpx.BaseTransport | None = None) -> None:
+        self.name = cfg.llm_mode
+        self._model = cfg.llm_model
+        self._max_tokens = cfg.llm_max_tokens
+        self._base_url = cfg.llm_base_url
+        self._url = f"{cfg.llm_base_url}/chat/completions"
+
+        headers = {"Content-Type": "application/json"}
+        if cfg.llm_api_key:
+            headers["Authorization"] = f"Bearer {cfg.llm_api_key}"
+
+        # One pooled client for the process: a fresh client per call pays a TLS
+        # handshake against the GPU box on every question.
+        self._client = httpx.Client(
+            headers=headers,
+            timeout=httpx.Timeout(cfg.llm_timeout_s, connect=CONNECT_TIMEOUT_S),
+            transport=transport,
+        )
+
+    def complete(self, messages: list[Message], *, json_mode: bool, timeout_s: float) -> Completion:
+        payload: dict[str, Any] = {
+            "model": self._model,
+            "messages": messages,
+            "stream": False,
+            "temperature": 0,
+            "max_tokens": self._max_tokens,
+        }
+        if json_mode:
+            payload["response_format"] = {"type": "json_object"}
+
+        response = self._post(payload, httpx.Timeout(timeout_s, connect=min(CONNECT_TIMEOUT_S, timeout_s)))
+        return self._completion(response)
+
+    def close(self) -> None:
+        self._client.close()
+
+    def check_models(self, timeout_s: float = PROBE_TIMEOUT_S) -> None:
+        timeout = httpx.Timeout(timeout_s)
+        try:
+            response = self._client.get(f"{self._base_url}/models", timeout=timeout)
+        except httpx.TimeoutException as exc:
+            raise LLMError("LLM_TIMEOUT", "timeout", f"/models timed out: {exc}") from exc
+        except httpx.RequestError as exc:
+            raise LLMError("LLM_UNAVAILABLE", "connect", f"LLM unreachable: {exc}") from exc
+        if not response.is_success:
+            raise _response_error(response)
+
+        try:
+            served = [entry["id"] for entry in response.json()["data"]]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise LLMError("LLM_UNAVAILABLE", "malformed", f"not a model list: {exc}") from exc
+        if self._model not in served:
+            raise LLMError(
+                "LLM_UNAVAILABLE",
+                "model_not_found",
+                f"{self._model} not served (have: {', '.join(served[:5])})",
+            )
+
+    def probe(self, timeout_s: float = MODEL_LOAD_TIMEOUT_S) -> None:
+        self.check_models()
+        # A model can be listed and still refuse to run (unloaded weights, per-route auth).
+        self._completion(
+            self._post(_ping_payload(self._model), httpx.Timeout(timeout_s))
+        )
+
+    def _post(self, payload: dict[str, Any], timeout: httpx.Timeout) -> httpx.Response:
+        retried = False
+        while True:
+            try:
+                response = self._client.post(self._url, json=payload, timeout=timeout)
+            except httpx.TimeoutException as exc:
+                raise LLMError("LLM_TIMEOUT", "timeout", f"LLM timed out: {exc}") from exc
+            except httpx.RequestError as exc:
+                raise LLMError("LLM_UNAVAILABLE", "connect", f"LLM unreachable: {exc}") from exc
+
+            if response.is_success:
+                return response
+            # One transport retry, only where the request provably did not run: a
+            # chat completion is pure, so re-sending 429/5xx cannot duplicate work.
+            if retried or not _retryable(response.status_code):
+                raise _response_error(response)
+            retried = True
+            time.sleep(_retry_delay(response))
+
+    def _completion(self, response: httpx.Response) -> Completion:
+        try:
+            body = response.json()
+            text = body["choices"][0]["message"]["content"]
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            # 200 without a chat completion is a broken upstream, not model output;
+            # the caller's JSON-schema complaints are a different code (INVALID_OUTPUT).
+            raise LLMError("LLM_UNAVAILABLE", "malformed", f"not a chat completion: {exc}") from exc
+        if not isinstance(text, str):
+            raise LLMError("LLM_UNAVAILABLE", "malformed", "completion content is not text")
+
+        reported = body.get("model") if isinstance(body, dict) else None
+        return Completion(
+            text=text,
+            provider=self.name,
+            # The server's id is the truth; LLM_MODEL is only what we asked for.
+            model=reported if isinstance(reported, str) and reported else self._model,
+        )
+
+
+def _ping_payload(model: str) -> dict[str, Any]:
+    return {
+        "model": model,
+        "messages": [{"role": "user", "content": "ping"}],
+        "stream": False,
+        "temperature": 0,
+        "max_tokens": 1,
+    }
+
+
+def _retryable(status: int) -> bool:
+    return status == 429 or status >= 500
+
+
+def _retry_delay(response: httpx.Response) -> float:
+    try:
+        delay = float(response.headers.get("Retry-After", DEFAULT_RETRY_DELAY_S))
+    except ValueError:
+        delay = DEFAULT_RETRY_DELAY_S
+    return min(max(delay, 0.0), MAX_RETRY_DELAY_S)
+
+
+def _response_error(response: httpx.Response) -> LLMError:
+    status = response.status_code
+    reason: FailureReason = (
+        "auth"
+        if status in (401, 403)
+        else "model_not_found"
+        if status == 404
+        else "model_retired"
+        if status == 410
+        else "rate_limited"
+        if status == 429
+        else "server"
+        if status >= 500
+        else "bad_request"
+    )
+    # Body is not echoed: vLLM-style errors can quote the prompt back.
+    return LLMError(
+        "LLM_UNAVAILABLE", reason, f"LLM replied {status} {response.reason_phrase}"
+    )

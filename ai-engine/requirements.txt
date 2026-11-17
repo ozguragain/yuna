@@ -2,3 +2,8 @@
 # Sürümler pinli: tezde "aynı imajla aynı sonuç" için.
 fastapi==0.162.0
 uvicorn==0.54.0
+httpx==0.28.1
+pyyaml==6.0.3
+pytest==8.4.2
+# starlette 1.10's TestClient deprecates httpx; tests only, not imported by app/.
+httpx2==2.16.2

@@ -4,13 +4,13 @@ FROM golang:1.25-alpine AS build
 
 WORKDIR /src
 
-# go.sum henüz olmayabilir (Hafta 1'de dış bağımlılık yok) → yalnız go.mod.
-COPY go.mod ./
+# Copy both files before downloading so module verification is reproducible.
+COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
 
-# modernc.org/sqlite saf Go olduğu için CGO gerekmez (plan.md §0).
+# modernc.org/sqlite saf Go olduğu için CGO gerekmez.
 RUN CGO_ENABLED=0 GOOS=linux go build \
      -trimpath -buildvcs=false -ldflags="-s -w" \
      -o orchestrator ./cmd/server

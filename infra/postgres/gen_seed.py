@@ -10,7 +10,7 @@
 Neden üreteç?
   * 100+ siparişte `orders.total_amount = SUM(order_items.quantity * unit_price)`
     tutarlılığını elle korumak hataya açık. Aynı şey ödeme/fatura tutarları için de geçerli.
-  * Aynı tohumla her koşuda aynı dosya üretilir (WEEK1 B-2: tekrarlanabilirlik).
+  * Aynı tohumla her koşuda aynı dosya üretilir (tekrarlanabilirlik).
   * Golden set'in ihtiyaç duyduğu pencereler şansa bırakılmaz, kasten doldurulur:
       q001 Haziran 2025 adet sıralaması (belirgin top-5, eşitlik yok)
       q003 Nisan 2025 iadeleri (platform dağılımı)

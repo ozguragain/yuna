@@ -1,13 +1,12 @@
-// Hafta 1 iskeleti: yalnız healthz. Slack/Socket Mode, SQLite store ve DB
-// yürütücü sonraki haftalarda buraya bağlanacak (plan.md §2).
 package main
 
 import (
 	"encoding/json"
 	"log"
 	"net/http"
-	"os"
 	"time"
+
+	"github.com/ozguragain/yuna/orchestrator/internal/config"
 )
 
 type healthResponse struct {
@@ -15,9 +14,9 @@ type healthResponse struct {
 }
 
 func main() {
-	addr := os.Getenv("HEALTH_ADDR")
-	if addr == "" {
-		addr = "127.0.0.1:8081"
+	cfg, err := config.Load()
+	if err != nil {
+		log.Fatalf("config: %v", err)
 	}
 
 	mux := http.NewServeMux()
@@ -28,12 +27,12 @@ func main() {
 	})
 
 	srv := &http.Server{
-		Addr:              addr,
+		Addr:              cfg.Health.Addr,
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
-	log.Printf("orchestrator healthz: http://%s/healthz", addr)
+	log.Printf("orchestrator healthz: http://%s/healthz", cfg.Health.Addr)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
 	}
