@@ -1,5 +1,3 @@
-// Hafta 1 iskeleti: yalnız healthz. Slack/Socket Mode, SQLite store ve DB
-// yürütücü sonraki haftalarda buraya bağlanacak (plan.md §2).
 package main
 
 import (

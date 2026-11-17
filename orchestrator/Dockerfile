@@ -10,7 +10,7 @@ RUN go mod download
 
 COPY . .
 
-# modernc.org/sqlite saf Go olduğu için CGO gerekmez (plan.md §0).
+# modernc.org/sqlite saf Go olduğu için CGO gerekmez.
 RUN CGO_ENABLED=0 GOOS=linux go build \
      -trimpath -buildvcs=false -ldflags="-s -w" \
      -o orchestrator ./cmd/server
