@@ -100,5 +100,5 @@ tmp/
 *.rej
 .cache/
 
-# Local planning docs (plan.md, WEEK*.md) stay outside the repository.
+# Local planning documents stay outside the repository.
 .sprints/
