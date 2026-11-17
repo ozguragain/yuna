@@ -1,4 +1,4 @@
-"""Guard shape rules (WEEK2.md Day 3): fences are stripped, non-SELECT and multi-statement fail."""
+"""Guard shape rules: fences are stripped, non-SELECT and multi-statement fail."""
 
 from __future__ import annotations
 

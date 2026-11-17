@@ -1,4 +1,4 @@
-"""OpenAI-compatible transport (WEEK2.md Day 2).
+"""OpenAI-compatible transport.
 
 self_hosted and external_api share this code path: both speak
 POST {LLM_BASE_URL}/chat/completions, only base URL, model and key differ.

@@ -1,4 +1,4 @@
-"""Process wiring: one settings object and one LLM client per process (WEEK2.md Day 2)."""
+"""Process wiring: one settings object and one LLM client per process."""
 
 from __future__ import annotations
 

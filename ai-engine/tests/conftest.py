@@ -1,4 +1,4 @@
-"""Shared fixtures: a fake-mode app and scripted LLM answers (WEEK2.md Day 5)."""
+"""Shared fixtures: a fake-mode app and scripted LLM answers."""
 
 from __future__ import annotations
 

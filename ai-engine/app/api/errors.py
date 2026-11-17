@@ -1,4 +1,4 @@
-"""One error envelope for the whole surface (WEEK2.md Day 1)."""
+"""One error envelope for the whole surface."""
 
 from __future__ import annotations
 

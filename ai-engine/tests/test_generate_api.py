@@ -1,4 +1,4 @@
-"""POST /v1/sql/generate (WEEK2.md Day 5): one test per response path in ERROR_STATUS."""
+"""POST /v1/sql/generate: one test per response path in ERROR_STATUS."""
 
 from __future__ import annotations
 

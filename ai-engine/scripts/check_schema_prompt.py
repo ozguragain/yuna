@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Fail when schema_prompt.md drifts from the ai views (WEEK2.md D-6).
+"""Fail when the prompt drifts from the ai views.
 
-Reads SQL files only: the engine never talks to Postgres (plan.md invariant).
+Reads SQL files only: the engine never talks to Postgres.
 """
 
 from __future__ import annotations

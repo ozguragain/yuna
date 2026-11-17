@@ -1,4 +1,4 @@
-"""Prompt shape (WEEK2.md Day 3): no hidden columns, verbatim question, locale scope."""
+"""Prompt shape: no hidden columns, verbatim question, locale scope."""
 
 from __future__ import annotations
 

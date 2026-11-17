@@ -1,6 +1,6 @@
 # ai-engine — FastAPI servisi (yalnız SQL üretir, DB'ye bağlanmaz).
 # Taban imaj: python:3.12-slim. Yerel Python 3.14 DEĞİL (chromadb/onnxruntime
-# wheel'leri 3.14 için yok) — WEEK1 "bilinen tuzaklar".
+# wheel'leri 3.14 için yok).
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \

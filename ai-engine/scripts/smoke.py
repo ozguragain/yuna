@@ -1,7 +1,7 @@
-"""Golden-set smoke test for POST /v1/sql/generate (WEEK2.md Day 4).
+"""Golden-set smoke test for POST /v1/sql/generate.
 
 Runs inside the ai-engine container against 127.0.0.1:8000, so it works before the
-service is reachable from the host. Prints a markdown table for eval/baseline_*.md.
+service is reachable from the host. Prints a markdown table for the eval baseline.
 
     docker compose run --rm ai-engine python scripts/smoke.py --out /eval/baseline.md
 """

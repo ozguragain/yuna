@@ -1,4 +1,4 @@
-"""Request auth seam (WEEK2.md Day 1): the only thing between the network and the LLM."""
+"""Request auth seam: the only thing between the network and the LLM."""
 
 from __future__ import annotations
 

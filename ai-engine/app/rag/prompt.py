@@ -1,4 +1,4 @@
-"""Flat-schema prompt builder (WEEK2.md Day 3, D-7).
+"""Flat-schema prompt builder.
 
 The skeleton is English because 7B-class models follow English instructions more
 reliably and Turkish costs ~1.5-2x tokens; only `explanation` follows the locale.

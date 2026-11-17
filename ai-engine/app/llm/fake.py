@@ -1,4 +1,4 @@
-"""Offline adapter: scripted answers for tests, fixture replay for evals (WEEK2.md Day 2).
+"""Offline adapter: scripted answers for tests, fixture replay for evals.
 
 Nothing here touches the network, so the 502/503/504 paths are produced by the
 same code that runs in CI.
@@ -13,7 +13,7 @@ from typing import Final
 
 from app.llm.base import Completion, LLMError, LLMSettings, Message, Provider
 
-# Valid per the answer contract in WEEK2.md, so a demo run needs no fixtures.
+# Valid per the answer contract, so a demo run needs no fixtures.
 DEFAULT_ANSWER: Final = (
     '{"can_answer": true, "sql": "SELECT 1 AS ok", '
     '"explanation": "fake mode: no fixture matched"}'

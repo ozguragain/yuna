@@ -1,4 +1,4 @@
-"""The AI engine must be unable to reach Postgres (WEEK1 isolation rule).
+"""The AI engine must be unable to reach Postgres.
 
 A column grant only helps if the engine cannot bypass the views: no driver in the
 image, and no import that could grow into one later.

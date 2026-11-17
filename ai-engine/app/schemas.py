@@ -1,4 +1,4 @@
-"""Wire contract between the Go orchestrator and this engine (plan.md §3).
+"""Wire contract between the Go orchestrator and this engine.
 
 Only what crosses the process boundary lives here; retrieval and prompt types
 stay in rag/ and llm/.
@@ -23,8 +23,8 @@ ErrorCode = Literal[
     "INVALID_REQUEST",
 ]
 
-# plan.md §3.1 fixes these pairings; owning them here stops a route from
-# inventing a status for a code the Go client does not branch on.
+# Owning these pairings here stops a route from inventing a status for a code
+# the Go client does not branch on.
 ERROR_STATUS: Final[dict[str, int]] = {
     "NO_RELEVANT_SCHEMA": 422,
     "LLM_UNAVAILABLE": 503,
@@ -45,12 +45,12 @@ class Wire(BaseModel):
         extra="forbid",
         frozen=True,
         str_strip_whitespace=True,
-        protected_namespaces=(),  # "model" is a contract field (plan.md §3.1)
+        protected_namespaces=(),  # "model" is a contract field
     )
 
 
 class UserContext(Wire):
-    # Retries omit it (plan.md §3.1), so the field is optional rather than required.
+    # Retries omit it, so the field is optional rather than required.
     slack_user_id: Annotated[str, Field(min_length=1, max_length=32)] | None = None
     locale: Locale = "tr"
 
@@ -69,7 +69,7 @@ class GenerateRequest(Wire):
     request_id: RequestID
     question: Question
     dialect: Dialect = "postgresql"
-    user_context: UserContext | None = None  # omitted on retry (plan.md §3.1)
+    user_context: UserContext | None = None  # omitted on retry
     options: GenerateOptions = Field(default_factory=GenerateOptions)
     previous_attempt: PreviousAttempt | None = None
 
@@ -106,7 +106,7 @@ class ErrorResponse(Wire):
 
 
 class Execution(Wire):
-    # Counts only: row values never cross this seam (plan.md §0).
+    # Counts only: row values never cross this seam.
     success: bool
     row_count: int = Field(ge=0)
     duration_ms: int = Field(ge=0)

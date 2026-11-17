@@ -1,4 +1,4 @@
-"""Process configuration (WEEK2.md Day 1).
+"""Process configuration.
 
 The only module that reads the environment. Everything else takes a Settings, so a
 missing or malformed value fails the boot instead of one request at a time.

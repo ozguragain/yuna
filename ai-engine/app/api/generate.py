@@ -1,4 +1,4 @@
-"""POST /v1/sql/generate (WEEK2.md Day 4): prompt -> LLM -> guard -> SqlAnswer."""
+"""POST /v1/sql/generate: prompt -> LLM -> guard -> SqlAnswer."""
 
 from __future__ import annotations
 
@@ -94,7 +94,7 @@ def generate(
     except LLMError as exc:
         raise llm_failure(exc, body.request_id) from exc # The body carries the canonical id; the header is only a fallback.
     finally:
-        log.info(json.dumps(fields, separators=(",", ":"), default=str)) # One line per attempt; the question and the SQL stay out of the log (plan.md §3.1).
+        log.info(json.dumps(fields, separators=(",", ":"), default=str)) # One line per attempt; the question and the SQL stay out of the log.
 
 
 def _parse(text: str, request_id: str) -> _Answer:

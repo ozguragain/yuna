@@ -1,4 +1,4 @@
-"""LLM adapter seam (WEEK2.md Day 2).
+"""LLM adapter seam.
 
 Every deployment speaks the same OpenAI-compatible transport, so the mode is a
 label on the response rather than a branch in the code path.
@@ -16,7 +16,7 @@ Role = Literal["system", "user"]
 # Subset of schemas.ErrorCode that a transport may raise; routes own the HTTP status.
 TransportErrorCode = Literal["LLM_UNAVAILABLE", "LLM_TIMEOUT"]
 
-# Log-only labels; the wire contract stays free of failure taxonomy (WEEK2.md Day 2).
+# Log-only labels; the wire contract stays free of failure taxonomy.
 FailureReason = Literal[
     "auth",
     "model_not_found",

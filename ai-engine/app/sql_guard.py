@@ -1,4 +1,4 @@
-"""Shape-only SQL check (WEEK2.md Day 3).
+"""Shape-only SQL check.
 
 This is not a policy layer: permissions live in Postgres, so a column whitelist here
 would be a second source of truth that drifts. Only malformed model output is rejected.
