@@ -4,8 +4,8 @@ FROM golang:1.25-alpine AS build
 
 WORKDIR /src
 
-# go.sum henüz olmayabilir (Hafta 1'de dış bağımlılık yok) → yalnız go.mod.
-COPY go.mod ./
+# Copy both files before downloading so module verification is reproducible.
+COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
