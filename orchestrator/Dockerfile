@@ -13,7 +13,10 @@ COPY . .
 # modernc.org/sqlite saf Go olduğu için CGO gerekmez.
 RUN CGO_ENABLED=0 GOOS=linux go build \
      -trimpath -buildvcs=false -ldflags="-s -w" \
-     -o orchestrator ./cmd/server
+     -o orchestrator ./cmd/server \
+ && CGO_ENABLED=0 GOOS=linux go build \
+     -trimpath -buildvcs=false -ldflags="-s -w" \
+     -o schemadump ./cmd/schemadump
 
 FROM alpine:3.20
 
@@ -25,6 +28,8 @@ RUN apk add --no-cache ca-certificates tzdata \
 
 WORKDIR /app
 COPY --from=build /src/orchestrator /app/orchestrator
+# Operator tool: writes /data/schema_dump.json on an explicit `make dump-schema`.
+COPY --from=build /src/schemadump /app/schemadump
 
 USER app
 
