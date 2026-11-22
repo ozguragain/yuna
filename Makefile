@@ -1,7 +1,7 @@
 COMPOSE ?= docker compose
 PSQL = $(COMPOSE) exec -T postgres sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -f -'
 
-.PHONY: up down db-rebuild seed psql verify-db test test-go test-ai check-dump dump-schema ingest reset smoke ask rebuild-ai fmt
+.PHONY: up down db-rebuild seed psql verify-db test test-go test-ai check-dump dump-schema ingest reset smoke ask ask-sql rebuild-ai fmt
 
 up:
 	$(COMPOSE) up -d
@@ -58,6 +58,9 @@ smoke:
 
 # Q is quoted so Turkish apostrophes survive the shell; pass flags via EXTRA.
 ask:
+	@$(COMPOSE) run --rm -T --entrypoint /app/ask orchestrator -q "$(Q)" $(EXTRA)
+
+ask-sql:
 	@$(COMPOSE) exec -T ai-engine python scripts/ask.py $(EXTRA) "$(Q)"
 
 rebuild-ai:
