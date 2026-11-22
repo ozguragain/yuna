@@ -57,6 +57,18 @@ def test_rejects_write_statement(client: TestClient, script: Script) -> None:
     assert "single SELECT or WITH" in reply.json()["error"]["message"]
 
 
+def test_maps_unavailable_upstream_to_503(client: TestClient, script: Script) -> None:
+    # The boot probe passed, so the upstream died after startup: 503, not a boot failure.
+    script(LLMError("LLM_UNAVAILABLE", "connect", "connection refused"))
+
+    reply = client.post("/v1/sql/generate", json=BODY, headers=AUTH)
+
+    assert reply.status_code == 503
+    body = reply.json()
+    assert body["error"] == {"code": "LLM_UNAVAILABLE", "message": "LLM connect"}
+    assert body["request_id"] == BODY["request_id"]
+
+
 def test_maps_timeout_to_504(client: TestClient, script: Script) -> None:
     script(LLMError("LLM_TIMEOUT", "timeout", "read timed out"))
 
