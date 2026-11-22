@@ -124,6 +124,8 @@ def generate(
                 glossary=retrieved.glossary,
                 examples=retrieved.examples,
             ),
+            retrieval_fallback=retrieved.fallback,
+            prompt_chars=len(messages[0]["content"]),
             latency_ms=latency_ms or 0,
         )
     except LLMError as exc:

@@ -55,8 +55,13 @@ The Python half runs `ai-engine/.venv/bin/pytest`, so the virtualenv must exist.
 | `make test-go` | Run `go test ./...` inside `orchestrator/` |
 | `make test-ai` | Run the ai-engine pytest suite from `ai-engine/.venv` |
 | `make rebuild-ai` | Rebuild the ai-engine image and restart it |
-| `make ask Q="…"` | Ask one question through the full pipeline inside the container |
+| `make ask Q="…"` | Ask one question through the Go CLI: generate, execute, print the table |
+| `make ask-sql Q="…"` | The Week 2 Python path: SQL only, no execution |
 | `make smoke` | Run the 17 golden questions and print a markdown table |
+| `make ingest` | Dump the catalog, then index tables, glossary and examples into chroma |
+| `make reset` | Drop every volume and rebuild, then ingest |
+| `make ablation` | Run the four retrieval arms and write `eval/smoke_*.jsonl` and `eval/ask_*.jsonl` |
+| `make dump-schema` | Write `data/schema_dump.json` from the live catalog |
 | `make check-dump` | Check `data/schema_dump.json` against the SQL view files, no database |
 | `make fmt` | Run `gofmt -w` in `orchestrator/` |
 
@@ -81,9 +86,8 @@ serves only `/healthz`; the store is not wired to it yet.
 ## SQL generation
 
 `POST /v1/sql/generate` turns one question into one `SELECT`. The engine never
-touches Postgres: it reads the schema from a flat prompt file
-(built from the schema dump) and returns SQL plus an explanation in the
-requested language.
+touches Postgres: it reads `data/schema_dump.json` (written by
+`cmd/schemadump`) and returns SQL plus an explanation in the requested language.
 
 ```sh
 curl -s -X POST http://ai-engine:8000/v1/sql/generate \
@@ -147,6 +151,34 @@ LLM_API_KEY=sk-...
 self-test (`/v1/models` plus a one-token completion) and exits when the target
 cannot serve, so a bad `.env` fails the deploy instead of the first question.
 
+### Retrieval
+
+`RETRIEVAL_MODE` picks how much context the prompt gets:
+
+| Mode | Prompt contains |
+| --- | --- |
+| `flat` | every table in the dump, no retrieval (the Week 2 behaviour) |
+| `ddl` | the top 5 table documents, plus their foreign-key parents |
+| `ddl+glossary` | the above, plus the matching Turkish glossary terms |
+| `full` | the above, plus up to `top_k_examples` approved query examples |
+
+Three chroma collections back this: `ddl` (one document per table), `glossary`
+(one per term) and `examples` (one per verified question/SQL pair). Every
+collection carries `embed_model`, `dim` and `space` metadata; the retriever
+refuses an index whose metadata disagrees with the running embedder, because a
+mismatched index returns plausible neighbours and looks like a bad prompt.
+Embeddings are computed in `ai-engine` with fastembed
+(`paraphrase-multilingual-MiniLM-L12-v2`, 384d) and stored explicitly, so
+chroma never downloads a model of its own. The space is `cosine`: chroma
+defaults to `l2`, and a distance threshold means nothing in an unbounded space.
+
+Chroma is an optimisation, not a dependency. A timeout (2s), a dead service or
+an empty collection falls back to the flat schema, `retrieval_fallback=true` in
+the log, and `/healthz` reports `chroma: "down"` with `status: "degraded"` while
+still answering 200. A *contradictory* index (wrong model, wrong space, empty
+when it should not be) is a `RetrievalError`: it fails loudly instead of quietly
+answering with worse context.
+
 ### Evaluation
 
 `make smoke` sends the 17 questions in `eval/golden_set.yaml` through the API and
@@ -154,6 +186,12 @@ prints a markdown table. `eval/baseline_flat_schema.md` is the baseline of that
 run: 13/17 answered, 4/4 correct rejects, three hallucinated columns.
 `make check-dump` fails when `data/schema_dump.json` drifts from the views in
 `infra/postgres/03_ai_views.sql`, and needs no database.
+
+`make ablation` walks the four arms, restarting `ai-engine` for each: the mode is
+server environment, so a client cannot switch it, and `smoke.py --label` exits 2
+when the server reports a different mode than the one being measured. Raw output
+lands in `eval/smoke_<arm>.jsonl` and `eval/ask_<arm>.jsonl`; the comparison table
+is `eval/matrix_week3.md`.
 
 ## Layout
 

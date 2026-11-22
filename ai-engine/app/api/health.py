@@ -43,6 +43,10 @@ def healthz(request: Request) -> HealthResponse:
         chroma=chroma,
         retrieval_mode=settings.retrieval_mode,
         embed_model=MODEL_NAME,
+        # The ablation harness reads these back: a stale dump silently changes what
+        # the prompt sees, and the run would look like a retrieval regression.
+        dump_fingerprint=request.app.state.dump.fingerprint,
+        dump_tables=len(request.app.state.dump.tables),
         llm=llm,
         llm_mode=request.app.state.llm.name,
     )

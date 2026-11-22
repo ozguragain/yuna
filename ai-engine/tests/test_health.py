@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from fastapi.testclient import TestClient
 
 from app.config import Settings
 from app.llm.base import LLMError
 from app.rag.embed import MODEL_NAME
+from app.rag.schema import load_dump
+
+DUMP = load_dump(Path(__file__).with_name("fixtures") / "schema_dump.json")
 
 
 def test_reports_the_serving_client(client: TestClient) -> None:
@@ -18,6 +23,8 @@ def test_reports_the_serving_client(client: TestClient) -> None:
         "chroma": "disabled",
         "retrieval_mode": "flat",
         "embed_model": MODEL_NAME,
+        "dump_fingerprint": DUMP.fingerprint,
+        "dump_tables": len(DUMP.tables),
         "llm": "up",
         "llm_mode": "fake",
     }
