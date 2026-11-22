@@ -137,6 +137,20 @@ def test_ddl_mode_skips_the_glossary_and_examples(dump):
     assert result.tables == ["orders", "customers"]
 
 
+def test_glossary_mode_skips_the_examples(dump):
+    # ddl+glossary and full must differ: gating examples on "has a glossary" made the
+    # two arms byte-identical, and the ablation measured the same prompt twice.
+    fake = chroma(
+        ddl_hits=[ddl("orders", 0.2)],
+        glossary_hits=[term("aktif müşteri", "customers", 0.1)],
+        example_hits=[example(1, 0.2)],
+    )
+    result = run(dump, mode="ddl+glossary", top_k_examples=3, client=fake)
+
+    assert fake.stores["examples"].calls == []
+    assert result.examples == []
+
+
 def test_glossary_term_below_the_threshold_adds_its_tables(dump):
     result = run(
         dump,

@@ -197,7 +197,10 @@ def retrieve(
         return Retrieved(tables=sorted(t.name for t in dump.tables), glossary=[], examples=[])
 
     with_glossary = mode != "ddl"
-    examples_k = max(0, min(int(top_k_examples), EXAMPLES_MAX)) if with_glossary else 0
+    # Only `full` carries few-shot: gating on glossary made ddl+glossary and full the
+    # same arm, and the ablation then measured one thing twice under two labels.
+    with_examples = mode == "full"
+    examples_k = max(0, min(int(top_k_examples), EXAMPLES_MAX)) if with_examples else 0
     try:
         stores = {name: collection(chroma_client or client(settings), name) for name in COLLECTIONS}
         _check_index(stores)
