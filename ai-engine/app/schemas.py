@@ -127,6 +127,11 @@ class FeedbackResponse(Wire):
 
 class HealthResponse(Wire):
     status: Literal["ok", "degraded"]
-    chroma: Literal["up", "down", "disabled"]  # Hafta 2: retrieval yok
+    # "disabled" means RETRIEVAL_MODE=flat: no index is consulted, so a down chroma
+    # is not a degradation. The ablation harness reads these two fields back to
+    # prove which arm actually ran.
+    chroma: Literal["up", "down", "disabled"]
+    retrieval_mode: Literal["flat", "ddl", "ddl+glossary", "full"]
+    embed_model: str
     llm: Literal["up", "down"]
     llm_mode: LLMMode

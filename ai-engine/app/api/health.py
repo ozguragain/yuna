@@ -8,6 +8,8 @@ from typing import Final
 from fastapi import APIRouter, Request
 
 from app.llm.base import LLMError
+from app.rag.chroma import heartbeat
+from app.rag.embed import MODEL_NAME
 from app.schemas import HealthResponse
 
 log = logging.getLogger(__name__)
@@ -28,9 +30,19 @@ def healthz(request: Request) -> HealthResponse:
         log.warning("health: llm down (%s)", exc.reason)
         llm = "down"
 
+    settings = request.app.state.settings
+    if settings.retrieval_mode == "flat":
+        chroma = "disabled"
+    else:
+        chroma = "up" if heartbeat(settings, timeout_s=HEALTH_TIMEOUT_S) else "down"
+        if chroma == "down":
+            log.warning("health: chroma down; requests fall back to the flat schema")
+
     return HealthResponse(
-        status="ok" if llm == "up" else "degraded",
-        chroma="disabled",  # Hafta 2: retrieval yok
+        status="ok" if llm == "up" and chroma in ("up", "disabled") else "degraded",
+        chroma=chroma,
+        retrieval_mode=settings.retrieval_mode,
+        embed_model=MODEL_NAME,
         llm=llm,
         llm_mode=request.app.state.llm.name,
     )

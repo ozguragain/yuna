@@ -5,6 +5,7 @@ from __future__ import annotations
 from functools import lru_cache
 from urllib.parse import urlsplit
 
+import httpx
 import chromadb
 from chromadb.api import ClientAPI
 from chromadb.config import Settings as ChromaSettings
@@ -36,6 +37,19 @@ def client(settings: Settings) -> ClientAPI:
         ssl=parts.scheme == "https",
         settings=ChromaSettings(anonymized_telemetry=False),
     )
+
+
+def heartbeat(settings: Settings, *, timeout_s: float = 2.0) -> bool:
+    """True when chroma answers.
+
+    A plain GET, not `client.heartbeat()`: the chromadb session is built with
+    timeout=None, so a wedged server would hang the health probe forever.
+    """
+    try:
+        reply = httpx.get(f"{settings.chroma_url}/api/v2/heartbeat", timeout=timeout_s)
+    except httpx.HTTPError:
+        return False
+    return reply.status_code == 200
 
 
 def collection(client: ClientAPI, name: str):
