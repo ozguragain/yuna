@@ -47,12 +47,17 @@ services:
       LLM_TIMEOUT_S: ${LLM_TIMEOUT_S:-60}
       LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-1024}
       FAKE_FIXTURES: ${FAKE_FIXTURES:-}
+      DUMP_PATH: /data/schema_dump.json
+      RETRIEVAL_MODE: ${RETRIEVAL_MODE:-full}
+      SQL_GUARD_IDENTIFIERS: ${SQL_GUARD_IDENTIFIERS:-log}
       AI_INTERNAL_TOKEN: ${AI_INTERNAL_TOKEN:?gerekli}
       TZ: Europe/Istanbul
     # Fixtures are eval artefacts, not image content: dev-only read-only mount.
     volumes:
       - ./eval/fixtures:/fixtures:ro
       - ./eval:/eval:ro
+      # Catalog mirror written by `make dump-schema`; the engine never dials Postgres.
+      - ./data:/data:ro
     # Geliştirme: host'taki OpenAI-uyumlu uç (ör. Ollama /v1). Üretimde gerekmez.
     extra_hosts:
       - "host.docker.internal:host-gateway"
