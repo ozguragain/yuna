@@ -97,6 +97,26 @@ class Dump(_Model):
         return next((t for t in self.tables if t.name == name), None)
 
 
+def render_table(table: Table) -> str:
+    """One table as the prompt and the index both see it: the same bytes."""
+    lines = [f"{table.name} — {table.comment}" if table.comment else table.name]
+    for column in table.columns:
+        flags = []
+        if column.pk:
+            flags.append("pk")
+        if not column.nullable:
+            flags.append("not null")
+        if column.fk is not None:
+            flags.append(f"-> {column.fk.table}.{column.fk.column}")
+        head = f"  {column.name} {column.type}"
+        if flags:
+            head += " " + " ".join(flags)
+        if column.comment:
+            head += f"  -- {column.comment}"
+        lines.append(head)
+    return "\n".join(lines)
+
+
 def load_dump(path: Path) -> Dump:
     try:
         raw = json.loads(path.read_text())

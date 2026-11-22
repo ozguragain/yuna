@@ -1,7 +1,7 @@
 COMPOSE ?= docker compose
 PSQL = $(COMPOSE) exec -T postgres sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -f -'
 
-.PHONY: up down db-rebuild seed psql verify-db test test-go test-ai check-schema check-dump dump-schema smoke ask rebuild-ai fmt
+.PHONY: up down db-rebuild seed psql verify-db test test-go test-ai check-schema check-dump dump-schema ingest reset smoke ask rebuild-ai fmt
 
 up:
 	$(COMPOSE) up -d
@@ -45,6 +45,15 @@ dump-schema:
 
 check-dump:
 	ai-engine/.venv/bin/python ai-engine/scripts/check_dump.py
+
+# Chroma writes are the loaders' job; the service itself only reads.
+ingest: dump-schema
+	$(COMPOSE) run --rm -T ai-engine python scripts/index_schema.py
+	$(COMPOSE) run --rm -T ai-engine python scripts/load_glossary.py
+	$(COMPOSE) run --rm -T ai-engine python scripts/load_examples.py
+
+# `down -v` drops the chroma volume too, so ingest rebuilds from the seed files.
+reset: db-rebuild ingest
 
 # Golden set against the running service; the container has no published port.
 smoke:

@@ -1,0 +1,87 @@
+# Few-shot örnekleri — hepsi `make psql` (ai_readonly) ile elle doğrulandı.
+# Baseline'dan kopyalanmaz: baseline'ın üç SQL'i uydurulmuş kolon içeriyor.
+# Kural: tek SELECT, `now()` yok, sorgular 2025 takvim yılı varsayımını kullanır.
+examples:
+  - question: 2025 Haziran ayında en çok satan 5 ürün?
+    sql: |
+      SELECT p.name, SUM(oi.quantity) AS adet
+      FROM orders o
+      JOIN order_items oi ON oi.order_id = o.id
+      JOIN products p ON p.id = oi.product_id
+      WHERE o.order_date >= DATE '2025-06-01' AND o.order_date < DATE '2025-07-01'
+      GROUP BY p.name
+      ORDER BY adet DESC
+      LIMIT 5
+
+  - question: Kategori bazında 2025 cirosu nedir?
+    sql: |
+      SELECT c.name AS kategori, SUM(oi.quantity * oi.unit_price) AS ciro
+      FROM orders o
+      JOIN order_items oi ON oi.order_id = o.id
+      JOIN products p ON p.id = oi.product_id
+      JOIN categories c ON c.id = p.category_id
+      WHERE o.order_date >= DATE '2025-01-01' AND o.order_date < DATE '2026-01-01'
+      GROUP BY c.name
+      ORDER BY ciro DESC
+
+  - question: 2025'te aylık sipariş adedi ve ortalama sepet tutarı?
+    sql: |
+      SELECT date_trunc('month', o.order_date)::date AS ay,
+             COUNT(*) AS siparis_adedi,
+             ROUND(AVG(o.total_amount), 2) AS ortalama_sepet
+      FROM orders o
+      WHERE o.order_date >= DATE '2025-01-01' AND o.order_date < DATE '2026-01-01'
+      GROUP BY ay
+      ORDER BY ay
+
+  - question: En çok harcayan 10 müşteri kimler?
+    sql: |
+      SELECT c.full_name, SUM(o.total_amount) AS toplam_harcama
+      FROM customers c
+      JOIN orders o ON o.customer_id = c.id
+      GROUP BY c.full_name
+      ORDER BY toplam_harcama DESC
+      LIMIT 10
+
+  - question: Hangi çalışan kime bağlı?
+    sql: |
+      SELECT e.full_name AS calisan, m.full_name AS yonetici
+      FROM employees e
+      JOIN employees m ON m.id = e.manager_id
+      ORDER BY m.full_name, e.full_name
+
+  - question: İade oranı en yüksek 5 ürün hangileri?
+    sql: |
+      WITH sold AS (
+        SELECT product_id, SUM(quantity) AS adet
+        FROM order_items
+        GROUP BY product_id
+      ), returned AS (
+        SELECT oi.product_id, SUM(r.quantity) AS iade_adet
+        FROM returns r
+        JOIN order_items oi ON oi.order_id = r.order_id
+        GROUP BY oi.product_id
+      )
+      SELECT p.name, ROUND(returned.iade_adet::numeric / NULLIF(sold.adet, 0), 3) AS iade_orani
+      FROM returned
+      JOIN sold ON sold.product_id = returned.product_id
+      JOIN products p ON p.id = sold.product_id
+      ORDER BY iade_orani DESC
+      LIMIT 5
+
+  - question: Teslim edilen siparişlerin tutarı kargo firmasına göre nedir?
+    sql: |
+      SELECT s.carrier, COUNT(*) AS siparis_adedi, SUM(o.total_amount) AS toplam_tutar
+      FROM shipments s
+      JOIN orders o ON o.id = s.order_id
+      WHERE s.delivered_at IS NOT NULL
+      GROUP BY s.carrier
+      ORDER BY toplam_tutar DESC
+
+  - question: Platforma göre ortalama sipariş tutarı nedir?
+    sql: |
+      SELECT o.platform, COUNT(*) AS siparis_adedi, ROUND(AVG(o.total_amount), 2) AS ortalama_tutar
+      FROM orders o
+      WHERE o.order_date >= DATE '2025-01-01' AND o.order_date < DATE '2026-01-01'
+      GROUP BY o.platform
+      ORDER BY ortalama_tutar DESC

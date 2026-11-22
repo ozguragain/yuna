@@ -20,6 +20,8 @@ MIN_TOKEN_LENGTH: Final = 16
 
 DEFAULT_CHROMA_URL: Final = "http://chromadb:8000"
 DEFAULT_DUMP_PATH: Final = Path("/data/schema_dump.json")
+DEFAULT_GLOSSARY_PATH: Final = Path("/data/glossary.yaml")
+DEFAULT_EXAMPLES_PATH: Final = Path("/data/seed_examples.yaml")
 
 RetrievalMode = Literal["flat", "ddl", "ddl+glossary", "full"]
 IdentifierMode = Literal["off", "log", "enforce"]
@@ -37,6 +39,8 @@ class Settings(BaseModel):
     llm_max_tokens: int = Field(default=1024, gt=0)
     chroma_url: str = DEFAULT_CHROMA_URL
     dump_path: Path = DEFAULT_DUMP_PATH
+    glossary_path: Path = DEFAULT_GLOSSARY_PATH
+    examples_path: Path = DEFAULT_EXAMPLES_PATH
     retrieval_mode: RetrievalMode = "full"
     sql_guard_identifiers: IdentifierMode = "log"
     fake_fixtures: Path | None = None
@@ -82,6 +86,8 @@ class Settings(BaseModel):
             llm_max_tokens=_number(source, "LLM_MAX_TOKENS", "1024", int),
             chroma_url=_raw(source, "CHROMA_URL", DEFAULT_CHROMA_URL).rstrip("/"),
             dump_path=_path(source, "DUMP_PATH") or DEFAULT_DUMP_PATH,
+            glossary_path=_path(source, "GLOSSARY_PATH") or DEFAULT_GLOSSARY_PATH,
+            examples_path=_path(source, "EXAMPLES_PATH") or DEFAULT_EXAMPLES_PATH,
             retrieval_mode=cast(
                 RetrievalMode, _raw(source, "RETRIEVAL_MODE", "full").lower()
             ),
