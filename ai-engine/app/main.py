@@ -14,6 +14,7 @@ from app.api.generate import router as generate_router
 from app.api.health import router as health_router
 from app.config import get_settings
 from app.llm.base import LLMError, build_client
+from app.rag.schema import load_dump
 
 # uvicorn only configures its own loggers; without this the JSON request lines in
 # app/api/* land on a WARNING-level root logger and never reach docker logs.
@@ -28,6 +29,9 @@ PROBE_TIMEOUT_S: Final = 30.0
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     settings = get_settings()
+    # Read once per process: the file is written by `make dump-schema`, and a
+    # missing or stale dump is a deploy error, not a per-request surprise.
+    dump = load_dump(settings.dump_path)
     client = build_client(settings)
     try:
         client.probe(PROBE_TIMEOUT_S)
@@ -39,6 +43,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     app.state.settings = settings
     app.state.llm = client
+    app.state.dump = dump
+    log.info("dump ready: tables=%d fingerprint=%s", len(dump.tables), dump.fingerprint)
     log.info("llm ready: mode=%s model=%s", client.name, settings.llm_model or "-")
     try:
         yield

@@ -7,7 +7,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi.testclient import TestClient
 
+from app.config import get_settings
+from app.main import app
 from app.rag.schema import Dump, DumpError, load_dump
 
 
@@ -96,3 +99,19 @@ def test_validates_without_touching_the_filesystem() -> None:
     dump = Dump.model_validate(_dump())
 
     assert dump.table("missing") is None
+
+
+def test_boot_fails_when_the_dump_is_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("LLM_MODE", "fake")
+    monkeypatch.setenv("AI_INTERNAL_TOKEN", "t" * 32)
+    monkeypatch.setenv("DUMP_PATH", str(tmp_path / "absent.json"))
+    get_settings.cache_clear()
+
+    try:
+        with pytest.raises(DumpError, match="make dump-schema"):
+            with TestClient(app):
+                pass
+    finally:
+        get_settings.cache_clear()
