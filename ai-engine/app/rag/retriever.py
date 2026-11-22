@@ -57,6 +57,8 @@ class Retrieved:
     examples: list[str]
     fallback: bool = False
     distances: dict[str, float] = field(default_factory=dict)
+    # The prompt shows the examples verbatim; the ids stay for context_refs.
+    example_docs: tuple[str, ...] = ()
 
 
 _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="chroma")
@@ -87,8 +89,11 @@ def _check_index(stores: dict[str, Any]) -> None:
                 f"{name}: indexed with {meta.get('embed_model')}/{meta.get('dim')}, "
                 f"this process embeds with {MODEL_NAME}/{DIM}; run `make ingest`"
             )
-        if meta.get("space") != SPACE:
-            raise RetrievalError(f"{name}: space {meta.get('space')!r}, want {SPACE!r}")
+        # Chroma stores the space under its configuration key, whatever name the
+        # creator used, so accept both spellings.
+        space = meta.get("space") or meta.get("hnsw:space")
+        if space != SPACE:
+            raise RetrievalError(f"{name}: space {space!r}, want {SPACE!r}")
 
 
 def _fetch(
@@ -116,7 +121,7 @@ def _fetch(
             out["examples"] = stores["examples"].query(
                 query_embeddings=[vector],
                 n_results=examples_k,
-                include=["distances"],
+                include=["documents", "distances"],
             )
         return out
 
@@ -158,6 +163,22 @@ def _close_over(dump: Dump, selected: Sequence[str]) -> dict[str, float]:
             if column.fk is not None and column.fk.table in known:
                 ranked.setdefault(column.fk.table, 1.0)
     return ranked
+
+
+def validate_index(
+    dump: Dump, settings: Settings, *, chroma_client: ClientAPI | None = None
+) -> None:
+    """Boot-time gate: an untrusted or empty index is a deploy error, not a surprise."""
+    del dump  # the dump only matters for the flat fallback
+
+    def run() -> None:
+        stores = {name: collection(chroma_client or client(settings), name) for name in COLLECTIONS}
+        _check_index(stores)
+        for name, store in stores.items():
+            if store.count() == 0:
+                raise RetrievalError(f"{name}: empty; run `make ingest`")
+
+    _bounded(run)
 
 
 def retrieve(
@@ -218,9 +239,11 @@ def retrieve(
     ranked = _close_over(dump, selected)
     ordered = sorted(ranked, key=lambda name: (distances.get(name, ranked[name]), name))
     examples = list(_first(result.get("examples", {}).get("ids"))) if examples_k else []
+    example_docs = tuple(_first(result.get("examples", {}).get("documents"))) if examples_k else ()
     return Retrieved(
         tables=ordered[:MAX_TABLES],
         glossary=terms,
         examples=examples,
         distances={**distances, **glossary_distances},
+        example_docs=example_docs,
     )

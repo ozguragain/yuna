@@ -14,6 +14,8 @@ from app.api.generate import router as generate_router
 from app.api.health import router as health_router
 from app.config import get_settings
 from app.llm.base import LLMError, build_client
+from app.rag.glossary import load_glossary
+from app.rag.retriever import RetrievalUnavailable, validate_index
 from app.rag.schema import load_dump
 
 # uvicorn only configures its own loggers; without this the JSON request lines in
@@ -32,6 +34,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Read once per process: the file is written by `make dump-schema`, and a
     # missing or stale dump is a deploy error, not a per-request surprise.
     dump = load_dump(settings.dump_path)
+    glossary = load_glossary(settings.glossary_path)
     client = build_client(settings)
     try:
         client.probe(PROBE_TIMEOUT_S)
@@ -44,7 +47,18 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     app.state.settings = settings
     app.state.llm = client
     app.state.dump = dump
+    app.state.glossary = glossary
     log.info("dump ready: tables=%d fingerprint=%s", len(dump.tables), dump.fingerprint)
+    log.info("glossary ready: terms=%d", len(glossary))
+    if settings.retrieval_mode != "flat":
+        # A wrong model or an empty collection must fail here, not turn every answer
+        # into a silent flat one; an unreachable chroma is only a warning, because
+        # the request path already degrades and says so.
+        try:
+            validate_index(dump, settings)
+            log.info("index ready: mode=%s", settings.retrieval_mode)
+        except RetrievalUnavailable as exc:
+            log.warning("chroma unreachable at boot, requests fall back to flat: %s", exc)
     log.info("llm ready: mode=%s model=%s", client.name, settings.llm_model or "-")
     try:
         yield

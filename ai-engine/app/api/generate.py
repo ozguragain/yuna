@@ -11,8 +11,9 @@ from fastapi import APIRouter, Depends, Request
 from app.api.deps import require_internal_token
 from app.api.errors import ApiError, llm_failure
 from app.llm.base import LLMClient, LLMError
-from app.rag.prompt import DEFAULT_LOCALE, build_messages, load_schema
-from app.schemas import GenerateRequest, GenerateResponse, ModelInfo
+from app.rag.prompt import DEFAULT_LOCALE, build_messages
+from app.rag.retriever import RetrievalError, Retrieved, retrieve
+from app.schemas import ContextRefs, GenerateRequest, GenerateResponse, ModelInfo
 from app.sql_guard import check_sql
 
 log = logging.getLogger(__name__)
@@ -39,11 +40,29 @@ def generate(
 ) -> GenerateResponse:
     settings = request.app.state.settings
     client: LLMClient = request.app.state.llm
+    dump = request.app.state.dump
+    locale = body.user_context.locale if body.user_context else DEFAULT_LOCALE
+
+    try:
+        retrieved = retrieve(
+            body.question,
+            mode=settings.retrieval_mode,
+            top_k_examples=body.options.top_k_examples,
+            dump=dump,
+            settings=settings,
+        )
+    except RetrievalError as exc:
+        # The index is unusable (foreign model, wrong space): the request still gets a
+        # flat answer, and the log says why this row must not count as an arm.
+        log.error("retrieval index unusable, using the flat schema: %s", exc)
+        retrieved = Retrieved(tables=sorted(t.name for t in dump.tables), glossary=[], examples=[], fallback=True)
 
     messages = build_messages(  # prompt.py
-        schema=load_schema(),
+        dump=dump,
+        retrieved=retrieved,
+        glossary=request.app.state.glossary,
         question=body.question,
-        locale=body.user_context.locale if body.user_context else DEFAULT_LOCALE,
+        locale=locale,
         previous_attempt=body.previous_attempt,
     )
 
@@ -58,6 +77,13 @@ def generate(
         "reason": None,
         "latency_ms": None,
         "sql_len": 0,
+        "retrieval_mode": settings.retrieval_mode,
+        "retrieval_fallback": retrieved.fallback,
+        "tables_n": len(retrieved.tables),
+        "glossary_n": len(retrieved.glossary),
+        "examples_n": len(retrieved.examples),
+        "prompt_chars": len(messages[0]["content"]),
+        "guard_unknown": 0,
     }
     try:
         completion = client.complete(
@@ -79,9 +105,13 @@ def generate(
             )
 
         try:
-            sql = check_sql(answer.sql or "")  # sql_guard.py
+            checked = check_sql(
+                answer.sql or "", dump=dump, mode=settings.sql_guard_identifiers
+            )  # sql_guard.py
         except ApiError as exc:
             raise ApiError(exc.code, exc.message, body.request_id) from exc
+        sql = checked.sql
+        fields["guard_unknown"] = len(checked.unknown)
         fields["sql_len"] = len(sql)
 
         return GenerateResponse(
@@ -89,6 +119,11 @@ def generate(
             sql=sql,
             explanation=answer.explanation[:EXPLANATION_MAX],
             model=ModelInfo(provider=client.name, name=completion.model or "unknown"),
+            context_refs=ContextRefs(
+                tables=retrieved.tables,
+                glossary=retrieved.glossary,
+                examples=retrieved.examples,
+            ),
             latency_ms=latency_ms or 0,
         )
     except LLMError as exc:

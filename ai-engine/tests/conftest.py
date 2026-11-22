@@ -32,6 +32,9 @@ def client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
     monkeypatch.setenv("LLM_MODE", "fake")
     monkeypatch.setenv("AI_INTERNAL_TOKEN", TOKEN)
     monkeypatch.setenv("DUMP_PATH", str(FIXTURES / "schema_dump.json"))
+    monkeypatch.setenv("GLOSSARY_PATH", str(FIXTURES / "glossary.yaml"))
+    # No test talks to a vector store: retrieval has its own tests with fakes.
+    monkeypatch.setenv("RETRIEVAL_MODE", "flat")
     get_settings.cache_clear()
     with TestClient(app) as test_client:
         yield test_client

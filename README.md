@@ -20,7 +20,7 @@ No host ports are published. Use `make psql` for database access and
 
 - Docker Engine or Docker Desktop with Compose v2
 - Go 1.25 for local tests and builds
-- Python 3.12 plus a virtualenv at `ai-engine/.venv` for `make test` and `make check-schema`
+- Python 3.12 plus a virtualenv at `ai-engine/.venv` for `make test` and `make check-dump`
 
 ## Setup
 
@@ -57,7 +57,7 @@ The Python half runs `ai-engine/.venv/bin/pytest`, so the virtualenv must exist.
 | `make rebuild-ai` | Rebuild the ai-engine image and restart it |
 | `make ask Q="…"` | Ask one question through the full pipeline inside the container |
 | `make smoke` | Run the 17 golden questions and print a markdown table |
-| `make check-schema` | Check `schema_prompt.md` against the SQL view files, no database |
+| `make check-dump` | Check `data/schema_dump.json` against the SQL view files, no database |
 | `make fmt` | Run `gofmt -w` in `orchestrator/` |
 
 `make db-rebuild` is the only schema path; `01_schema.sql` is the source of
@@ -82,7 +82,7 @@ serves only `/healthz`; the store is not wired to it yet.
 
 `POST /v1/sql/generate` turns one question into one `SELECT`. The engine never
 touches Postgres: it reads the schema from a flat prompt file
-(`ai-engine/app/rag/schema_prompt.md`) and returns SQL plus an explanation in the
+(built from the schema dump) and returns SQL plus an explanation in the
 requested language.
 
 ```sh
@@ -152,7 +152,7 @@ cannot serve, so a bad `.env` fails the deploy instead of the first question.
 `make smoke` sends the 17 questions in `eval/golden_set.yaml` through the API and
 prints a markdown table. `eval/baseline_flat_schema.md` is the baseline of that
 run: 13/17 answered, 4/4 correct rejects, three hallucinated columns.
-`make check-schema` fails when the prompt drifts from the views in
+`make check-dump` fails when `data/schema_dump.json` drifts from the views in
 `infra/postgres/03_ai_views.sql`, and needs no database.
 
 ## Layout

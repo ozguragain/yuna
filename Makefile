@@ -1,7 +1,7 @@
 COMPOSE ?= docker compose
 PSQL = $(COMPOSE) exec -T postgres sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -f -'
 
-.PHONY: up down db-rebuild seed psql verify-db test test-go test-ai check-schema check-dump dump-schema ingest reset smoke ask rebuild-ai fmt
+.PHONY: up down db-rebuild seed psql verify-db test test-go test-ai check-dump dump-schema ingest reset smoke ask rebuild-ai fmt
 
 up:
 	$(COMPOSE) up -d
@@ -35,9 +35,6 @@ test-go:
 
 test-ai:
 	cd ai-engine && .venv/bin/pytest
-
-check-schema:
-	ai-engine/.venv/bin/python ai-engine/scripts/check_schema_prompt.py
 
 # One-shot write, not a service: the running orchestrator has no /data write access.
 dump-schema:
