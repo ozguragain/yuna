@@ -40,6 +40,7 @@ type Config struct {
 	AI       AI
 	Slack    Slack
 	Query    Query
+	Dump     Dump
 }
 
 type Health struct{ Addr string }
@@ -70,6 +71,9 @@ func (p Postgres) DSN() string {
 }
 
 type Store struct{ Path string }
+
+// Dump is the catalog mirror the engine reads; written by cmd/schemadump.
+type Dump struct{ Path string }
 
 type AI struct {
 	BaseURL *url.URL
@@ -121,6 +125,7 @@ func load(get func(string) (string, bool)) (Config, error) {
 			MaxConnections: e.int("PG_MAX_CONNS", defaultMaxConns),
 		},
 		Store: Store{Path: e.required("SQLITE_PATH")},
+		Dump:  Dump{Path: e.str("SCHEMADUMP_PATH", "/data/schema_dump.json")},
 		AI: AI{
 			BaseURL: e.url("AI_ENGINE_URL"),
 			Token:   e.secretRequired("AI_INTERNAL_TOKEN"),
@@ -150,6 +155,7 @@ func (c Config) Validate() error {
 	errs = append(errs, c.AI.validate()...)
 	errs = append(errs, c.Slack.validate()...)
 	errs = append(errs, c.Query.validate()...)
+	errs = append(errs, c.Dump.validate()...)
 	return errors.Join(errs...)
 }
 
@@ -178,6 +184,13 @@ func (p Postgres) validate() []error {
 		errs = append(errs, fmt.Errorf("PG_MAX_CONNS: %d: want 1..%d (role CONNECTION LIMIT, 04_ai_role.sql)", p.MaxConnections, roleConnectionLimit))
 	}
 	return errs
+}
+
+func (d Dump) validate() []error {
+	if strings.TrimSpace(d.Path) == "" {
+		return []error{errors.New("SCHEMADUMP_PATH: empty")}
+	}
+	return nil
 }
 
 func (a AI) validate() []error {

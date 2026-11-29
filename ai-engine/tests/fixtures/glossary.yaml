@@ -1,0 +1,9 @@
+terms:
+  - term: aktif müşteri
+    definition: Son 12 ayda en az bir siparişi olan müşteri.
+    aliases: [çalışan müşteri]
+    tables: [customers, orders]
+
+  - term: teslim edilen sipariş
+    definition: shipments.delivered_at dolu olan siparişler.
+    tables: [shipments, orders]

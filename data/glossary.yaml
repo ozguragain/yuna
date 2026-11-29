@@ -1,0 +1,104 @@
+# Şema sözlüğü — Türkçe iş terimleri.
+# Embed metni "term — definition" (sorgu da Türkçe, model çok dilli).
+# `aliases` yalnız insan içindir, embedding'e girmez; `tables` retrieval'ın
+# ikinci tablo yoludur: eşleşen terim bu tabloları bağlama ekler.
+terms:
+  - term: teslim edilen sipariş
+    definition: shipments.delivered_at dolu olan siparişler; sipariş tutarı orders.total_amount'tır.
+    aliases: [kargolanan sipariş, teslim edilmiş sipariş]
+    tables: [shipments, orders]
+
+  - term: ciro
+    definition: Sipariş tutarlarının toplamı, orders.total_amount; kategori kırılımı için order_items.quantity * order_items.unit_price.
+    aliases: [hasılat, gelir]
+    tables: [orders, order_items]
+
+  - term: aktif müşteri
+    definition: Son 12 ayda en az bir siparişi olan müşteri; customers ile orders join edilir.
+    aliases: [çalışan müşteri]
+    tables: [customers, orders]
+
+  - term: iade oranı
+    definition: İade edilen sipariş kalemi adedinin satılan adede oranı; returns ile order_items.
+    aliases: [geri dönüş oranı]
+    tables: [returns, order_items]
+
+  - term: stok
+    definition: Ürün başına depodaki güncel adet, inventory.quantity; ürün adı products.name.
+    aliases: [envanter, depo mevcudu]
+    tables: [inventory, products]
+
+  - term: tedarikçi
+    definition: Satın alma yapılan firma; suppliers.name, purchases üzerinden ürüne bağlanır.
+    aliases: [satıcı firma]
+    tables: [suppliers, purchases]
+
+  - term: vadesi geçen fatura
+    definition: invoices.due_at geçmiş ve invoices.status ödenmemiş faturalar; tutar invoices.total_amount.
+    aliases: [gecikmiş fatura, ödenmemiş fatura]
+    tables: [invoices]
+
+  - term: en iyi müşteri
+    definition: Varsayılan ölçüt toplam sipariş tutarıdır (orders.total_amount toplamı); adet istenirse sipariş sayısı kullanılır.
+    aliases: [en çok harcayan müşteri, en değerli müşteri]
+    tables: [customers, orders]
+
+  - term: satışlar nasıl gidiyor
+    definition: Varsayılan dönem içinde bulunulan takvim yılıdır (2025); ölçüt orders.total_amount toplamı ve sipariş adedi.
+    aliases: [satış özeti, satış performansı]
+    tables: [orders]
+
+  - term: ödeme yöntemi
+    definition: payments.method dağılımı; tutar payments.amount, başarısız ödemeler payments.status.
+    aliases: [ödeme tipi, kart mı nakit mi]
+    tables: [payments]
+
+  - term: satın alma
+    definition: Tedarikçiden alınan ürün hareketi; purchases.quantity ve purchases.unit_cost, tarih purchases.purchased_at.
+    aliases: [alım, tedarik]
+    tables: [purchases, suppliers]
+
+  - term: ürün kategorisi
+    definition: products.category_id ile categories.name; kategori cirosu order_items üzerinden hesaplanır.
+    aliases: [kategori, ürün grubu]
+    tables: [categories, products, order_items]
+
+  - term: sipariş kalemi
+    definition: Bir siparişteki tek ürün satırı; order_items.quantity, order_items.unit_price.
+    aliases: [sepet satırı, kalem]
+    tables: [order_items]
+
+  - term: sevkiyat
+    definition: Siparişin kargo hareketi; shipments.carrier, shipments.shipped_at, shipments.delivered_at, shipments.status.
+    aliases: [kargo, gönderi]
+    tables: [shipments]
+
+  - term: fatura
+    definition: Sipariş için kesilen invoice kaydı; invoices.invoice_number, invoices.total_amount, invoices.issued_at.
+    aliases: [fatura kesimi]
+    tables: [invoices]
+
+  - term: çalışan
+    definition: employees tablosundaki kişi; employees.department, employees.title, employees.hire_date.
+    aliases: [personel, eleman]
+    tables: [employees]
+
+  - term: departman
+    definition: employees.department dağılımı; yönetici hiyerarşisi employees.manager_id self-join'idir.
+    aliases: [birim, bölüm]
+    tables: [employees]
+
+  - term: denetim kaydı
+    definition: audit_trail; kim neyi ne zaman değiştirdi. Operasyonel kayıt, analitik sorularda kullanılmaz.
+    aliases: [audit log, işlem kaydı]
+    tables: [audit_trail]
+
+  - term: tedarikçi sözleşmesi
+    definition: Şemada sözleşme tablosu veya sözleşme tutarı kolonu yok; bu soru cevaplanamaz.
+    aliases: [sözleşme bedeli, ihale]
+    tables: []
+
+  - term: risk skoru
+    definition: Şemada risk skoru, kredi notu veya skor kolonu yok; bu soru cevaplanamaz.
+    aliases: [kredi notu, skor]
+    tables: []

@@ -23,6 +23,9 @@ def test_generates_sql(client: TestClient) -> None:
     assert body["model"] == {"provider": "fake", "name": "fake"}
     assert body["latency_ms"] >= 0
     assert set(body["context_refs"]) == {"glossary", "tables", "examples"}
+    # RETRIEVAL_MODE=flat in the tests: every table is in scope, nothing is retrieved.
+    assert body["context_refs"]["tables"] == ["customers", "order_items", "orders", "products"]
+    assert body["context_refs"]["glossary"] == []
 
 
 def test_rejects_question_outside_schema(client: TestClient, script: Script) -> None:
@@ -57,6 +60,18 @@ def test_rejects_write_statement(client: TestClient, script: Script) -> None:
     assert "single SELECT or WITH" in reply.json()["error"]["message"]
 
 
+def test_maps_unavailable_upstream_to_503(client: TestClient, script: Script) -> None:
+    # The boot probe passed, so the upstream died after startup: 503, not a boot failure.
+    script(LLMError("LLM_UNAVAILABLE", "connect", "connection refused"))
+
+    reply = client.post("/v1/sql/generate", json=BODY, headers=AUTH)
+
+    assert reply.status_code == 503
+    body = reply.json()
+    assert body["error"] == {"code": "LLM_UNAVAILABLE", "message": "LLM connect"}
+    assert body["request_id"] == BODY["request_id"]
+
+
 def test_maps_timeout_to_504(client: TestClient, script: Script) -> None:
     script(LLMError("LLM_TIMEOUT", "timeout", "read timed out"))
 
@@ -84,3 +99,12 @@ def test_validates_request_body(client: TestClient) -> None:
     body = reply.json()
     assert body["error"]["code"] == "INVALID_REQUEST"
     assert body["error"]["message"].startswith("body.question:")
+
+
+def test_a_hallucinated_column_still_returns_200_in_log_mode(client: TestClient, script: Script) -> None:
+    script(_answer("SELECT oi.order_date FROM order_items oi"))
+
+    reply = client.post("/v1/sql/generate", json=BODY, headers=AUTH)
+
+    assert reply.status_code == 200
+    assert reply.json()["sql"] == "SELECT oi.order_date FROM order_items oi"

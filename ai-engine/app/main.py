@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from typing import Final
 
 from fastapi import FastAPI
 
@@ -14,6 +13,9 @@ from app.api.generate import router as generate_router
 from app.api.health import router as health_router
 from app.config import get_settings
 from app.llm.base import LLMError, build_client
+from app.rag.glossary import load_glossary
+from app.rag.retriever import RetrievalUnavailable, validate_index
+from app.rag.schema import load_dump
 
 # uvicorn only configures its own loggers; without this the JSON request lines in
 # app/api/* land on a WARNING-level root logger and never reach docker logs.
@@ -21,16 +23,17 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message
 
 log = logging.getLogger(__name__)
 
-# The self-test is the first call after a restart and pays the model load: 6s for
-# qwen2.5-coder:7b cold, <100ms warm. 3s failed every boot.
-PROBE_TIMEOUT_S: Final = 30.0
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     settings = get_settings()
+    # Read once per process: the file is written by `make dump-schema`, and a
+    # missing or stale dump is a deploy error, not a per-request surprise.
+    dump = load_dump(settings.dump_path)
+    glossary = load_glossary(settings.glossary_path)
     client = build_client(settings)
     try:
-        client.probe(PROBE_TIMEOUT_S)
+        client.probe(settings.llm_probe_timeout_s)
     except LLMError as exc:
         client.close()
         # A target that cannot serve is a deploy error: fail the boot instead of
@@ -39,6 +42,19 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     app.state.settings = settings
     app.state.llm = client
+    app.state.dump = dump
+    app.state.glossary = glossary
+    log.info("dump ready: tables=%d fingerprint=%s", len(dump.tables), dump.fingerprint)
+    log.info("glossary ready: terms=%d", len(glossary))
+    if settings.retrieval_mode != "flat":
+        # A wrong model or an empty collection must fail here, not turn every answer
+        # into a silent flat one; an unreachable chroma is only a warning, because
+        # the request path already degrades and says so.
+        try:
+            validate_index(dump, settings)
+            log.info("index ready: mode=%s", settings.retrieval_mode)
+        except RetrievalUnavailable as exc:
+            log.warning("chroma unreachable at boot, requests fall back to flat: %s", exc)
     log.info("llm ready: mode=%s model=%s", client.name, settings.llm_model or "-")
     try:
         yield

@@ -17,8 +17,17 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY app ./app
 COPY scripts ./scripts
 
+# The weights must land in the image: the default cache is /tmp/fastembed_cache and
+# /tmp never reaches a layer, so every container start would re-download ~0.2 GB.
+ENV FASTEMBED_CACHE_PATH=/app/.cache/fastembed
+RUN python -c "from fastembed import TextEmbedding; \
+    TextEmbedding('sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2')" && \
+    python -c "from fastembed import TextEmbedding; \
+    TextEmbedding('sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2', \
+        local_files_only=True)"
+
 # Root olmayan kullanıcı (slim imajda zaten "app" yok, kendimiz yaratıyoruz).
-RUN useradd --create-home --uid 10001 app
+RUN useradd --create-home --uid 10001 app && chmod -R a+rX /app/.cache
 USER app
 
 # 0.0.0.0: ağ içindeki diğer container'lar erişebilsin. Host'a publish YOK.

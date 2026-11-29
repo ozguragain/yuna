@@ -91,6 +91,9 @@ class GenerateResponse(Wire):
     sql: SQLText
     explanation: str = ""
     context_refs: ContextRefs = Field(default_factory=ContextRefs)
+    # Diagnostics the eval reads back; a caller that does not care can ignore them.
+    retrieval_fallback: bool = False
+    prompt_chars: int = Field(default=0, ge=0)
     model: ModelInfo
     latency_ms: int = Field(ge=0)
 
@@ -127,6 +130,13 @@ class FeedbackResponse(Wire):
 
 class HealthResponse(Wire):
     status: Literal["ok", "degraded"]
-    chroma: Literal["up", "down", "disabled"]  # Hafta 2: retrieval yok
+    # "disabled" means RETRIEVAL_MODE=flat: no index is consulted, so a down chroma
+    # is not a degradation. The ablation harness reads these two fields back to
+    # prove which arm actually ran.
+    chroma: Literal["up", "down", "disabled"]
+    retrieval_mode: Literal["flat", "ddl", "ddl+glossary", "full"]
+    embed_model: str
+    dump_fingerprint: str
+    dump_tables: int
     llm: Literal["up", "down"]
     llm_mode: LLMMode

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any, Protocol
 
 import pytest
@@ -13,6 +14,7 @@ from app.llm.base import LLMError
 from app.llm.fake import FakeClient
 from app.main import app
 
+FIXTURES = Path(__file__).with_name("fixtures")
 TOKEN = "t" * 32
 AUTH = {"X-Internal-Token": TOKEN}
 BODY: dict[str, Any] = {
@@ -29,6 +31,10 @@ class Script(Protocol):
 def client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
     monkeypatch.setenv("LLM_MODE", "fake")
     monkeypatch.setenv("AI_INTERNAL_TOKEN", TOKEN)
+    monkeypatch.setenv("DUMP_PATH", str(FIXTURES / "schema_dump.json"))
+    monkeypatch.setenv("GLOSSARY_PATH", str(FIXTURES / "glossary.yaml"))
+    # No test talks to a vector store: retrieval has its own tests with fakes.
+    monkeypatch.setenv("RETRIEVAL_MODE", "flat")
     get_settings.cache_clear()
     with TestClient(app) as test_client:
         yield test_client

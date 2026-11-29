@@ -96,11 +96,17 @@ class OpenAICompatClient:
             )
 
     def probe(self, timeout_s: float = MODEL_LOAD_TIMEOUT_S) -> None:
-        self.check_models()
-        # A model can be listed and still refuse to run (unloaded weights, per-route auth).
-        self._completion(
-            self._post(_ping_payload(self._model), httpx.Timeout(timeout_s))
-        )
+        self.check_models(timeout_s)
+        # A 200 carrying a choice proves the route serves the model. Content is not
+        # required here: a reasoning model spends a one-token budget on thinking and
+        # returns null, which is still a working endpoint.
+        try:
+            body = self._post(_ping_payload(self._model), httpx.Timeout(timeout_s)).json()
+            body["choices"][0]
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            raise LLMError(
+                "LLM_UNAVAILABLE", "malformed", f"not a chat completion: {exc}"
+            ) from exc
 
     def _post(self, payload: dict[str, Any], timeout: httpx.Timeout) -> httpx.Response:
         retried = False
@@ -130,6 +136,15 @@ class OpenAICompatClient:
             # the caller's JSON-schema complaints are a different code (INVALID_OUTPUT).
             raise LLMError("LLM_UNAVAILABLE", "malformed", f"not a chat completion: {exc}") from exc
         if not isinstance(text, str):
+            # Reasoning models bill thinking to the same cap: an exhausted budget comes
+            # back as null content with finish_reason "length", not as an error.
+            if body["choices"][0].get("finish_reason") == "length":
+                raise LLMError(
+                    "LLM_UNAVAILABLE",
+                    "budget",
+                    f"no answer within {self._max_tokens} tokens: the budget went to "
+                    "reasoning; raise LLM_MAX_TOKENS",
+                )
             raise LLMError("LLM_UNAVAILABLE", "malformed", "completion content is not text")
 
         reported = body.get("model") if isinstance(body, dict) else None

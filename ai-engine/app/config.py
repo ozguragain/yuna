@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 from functools import lru_cache
 from pathlib import Path
-from typing import Final, Mapping, cast
+from typing import Final, Literal, Mapping, cast
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -19,6 +19,12 @@ from app.schemas import LLMMode
 MIN_TOKEN_LENGTH: Final = 16
 
 DEFAULT_CHROMA_URL: Final = "http://chromadb:8000"
+DEFAULT_DUMP_PATH: Final = Path("/data/schema_dump.json")
+DEFAULT_GLOSSARY_PATH: Final = Path("/data/glossary.yaml")
+DEFAULT_EXAMPLES_PATH: Final = Path("/data/seed_examples.yaml")
+
+RetrievalMode = Literal["flat", "ddl", "ddl+glossary", "full"]
+IdentifierMode = Literal["off", "log", "enforce"]
 
 
 class Settings(BaseModel):
@@ -31,7 +37,15 @@ class Settings(BaseModel):
     llm_api_key: str = Field(default="", repr=False)
     llm_timeout_s: float = Field(default=60.0, gt=0)
     llm_max_tokens: int = Field(default=1024, gt=0)
+    # External providers load weights on the first request: 110s cold on NIM, 1s
+    # warm. The boot self-test needs its own budget, separate from the question path.
+    llm_probe_timeout_s: float = Field(default=30.0, gt=0)
     chroma_url: str = DEFAULT_CHROMA_URL
+    dump_path: Path = DEFAULT_DUMP_PATH
+    glossary_path: Path = DEFAULT_GLOSSARY_PATH
+    examples_path: Path = DEFAULT_EXAMPLES_PATH
+    retrieval_mode: RetrievalMode = "full"
+    sql_guard_identifiers: IdentifierMode = "log"
     fake_fixtures: Path | None = None
 
     @field_validator("ai_internal_token")
@@ -73,7 +87,17 @@ class Settings(BaseModel):
             llm_api_key=_raw(source, "LLM_API_KEY"),
             llm_timeout_s=_number(source, "LLM_TIMEOUT_S", "60", float),
             llm_max_tokens=_number(source, "LLM_MAX_TOKENS", "1024", int),
+            llm_probe_timeout_s=_number(source, "LLM_PROBE_TIMEOUT_S", "30", float),
             chroma_url=_raw(source, "CHROMA_URL", DEFAULT_CHROMA_URL).rstrip("/"),
+            dump_path=_path(source, "DUMP_PATH") or DEFAULT_DUMP_PATH,
+            glossary_path=_path(source, "GLOSSARY_PATH") or DEFAULT_GLOSSARY_PATH,
+            examples_path=_path(source, "EXAMPLES_PATH") or DEFAULT_EXAMPLES_PATH,
+            retrieval_mode=cast(
+                RetrievalMode, _raw(source, "RETRIEVAL_MODE", "full").lower()
+            ),
+            sql_guard_identifiers=cast(
+                IdentifierMode, _raw(source, "SQL_GUARD_IDENTIFIERS", "log").lower()
+            ),
             fake_fixtures=_path(source, "FAKE_FIXTURES"),
         )
 

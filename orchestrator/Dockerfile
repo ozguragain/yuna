@@ -1,6 +1,6 @@
 # orchestrator — Slack/Socket Mode + DB yürütücü (Go).
 # İki aşama: golang ile derle, alpine ile çalıştır (imaj ~20MB).
-FROM golang:1.25-alpine AS build
+FROM golang:1.26-alpine AS build
 
 WORKDIR /src
 
@@ -13,7 +13,13 @@ COPY . .
 # modernc.org/sqlite saf Go olduğu için CGO gerekmez.
 RUN CGO_ENABLED=0 GOOS=linux go build \
      -trimpath -buildvcs=false -ldflags="-s -w" \
-     -o orchestrator ./cmd/server
+     -o orchestrator ./cmd/server \
+ && CGO_ENABLED=0 GOOS=linux go build \
+     -trimpath -buildvcs=false -ldflags="-s -w" \
+     -o schemadump ./cmd/schemadump \
+ && CGO_ENABLED=0 GOOS=linux go build \
+     -trimpath -buildvcs=false -ldflags="-s -w" \
+     -o ask ./cmd/ask
 
 FROM alpine:3.20
 
@@ -25,6 +31,10 @@ RUN apk add --no-cache ca-certificates tzdata \
 
 WORKDIR /app
 COPY --from=build /src/orchestrator /app/orchestrator
+# Operator tool: writes /data/schema_dump.json on an explicit `make dump-schema`.
+COPY --from=build /src/schemadump /app/schemadump
+# Measurement tool: one question, one statement, one table. Not the product path.
+COPY --from=build /src/ask /app/ask
 
 USER app
 

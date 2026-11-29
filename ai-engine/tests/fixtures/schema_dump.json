@@ -1,0 +1,149 @@
+{
+  "version": 1,
+  "generated_at": "2026-11-22T09:00:00Z",
+  "source": {
+    "database": "company",
+    "schema": "ai",
+    "tool": "schemadump"
+  },
+  "fingerprint": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "tables": [
+    {
+      "name": "customers",
+      "comment": "Müşteriler",
+      "columns": [
+        {
+          "name": "id",
+          "type": "integer",
+          "nullable": false,
+          "pk": true,
+          "fk": null,
+          "comment": ""
+        },
+        {
+          "name": "full_name",
+          "type": "character varying(120)",
+          "nullable": false,
+          "pk": false,
+          "fk": null,
+          "comment": "Müşterinin tam adı"
+        }
+      ]
+    },
+    {
+      "name": "orders",
+      "comment": "Siparişler",
+      "columns": [
+        {
+          "name": "id",
+          "type": "integer",
+          "nullable": false,
+          "pk": true,
+          "fk": null,
+          "comment": ""
+        },
+        {
+          "name": "customer_id",
+          "type": "integer",
+          "nullable": false,
+          "pk": false,
+          "fk": {
+            "table": "customers",
+            "column": "id"
+          },
+          "comment": ""
+        },
+        {
+          "name": "order_date",
+          "type": "timestamp without time zone",
+          "nullable": false,
+          "pk": false,
+          "fk": null,
+          "comment": "Siparişin verildiği zaman"
+        },
+        {
+          "name": "total_amount",
+          "type": "numeric(14,2)",
+          "nullable": false,
+          "pk": false,
+          "fk": null,
+          "comment": "Sipariş toplamı"
+        }
+      ]
+    },
+    {
+      "name": "products",
+      "comment": "Ürünler",
+      "columns": [
+        {
+          "name": "id",
+          "type": "integer",
+          "nullable": false,
+          "pk": true,
+          "fk": null,
+          "comment": ""
+        },
+        {
+          "name": "name",
+          "type": "character varying(160)",
+          "nullable": false,
+          "pk": false,
+          "fk": null,
+          "comment": "Ürün adı"
+        }
+      ]
+    },
+    {
+      "name": "order_items",
+      "comment": "Sipariş kalemleri",
+      "columns": [
+        {
+          "name": "id",
+          "type": "integer",
+          "nullable": false,
+          "pk": true,
+          "fk": null,
+          "comment": ""
+        },
+        {
+          "name": "order_id",
+          "type": "integer",
+          "nullable": false,
+          "pk": false,
+          "fk": {
+            "table": "orders",
+            "column": "id"
+          },
+          "comment": ""
+        },
+        {
+          "name": "product_id",
+          "type": "integer",
+          "nullable": false,
+          "pk": false,
+          "fk": {
+            "table": "products",
+            "column": "id"
+          },
+          "comment": ""
+        },
+        {
+          "name": "quantity",
+          "type": "integer",
+          "nullable": false,
+          "pk": false,
+          "fk": null,
+          "comment": ""
+        },
+        {
+          "name": "unit_price",
+          "type": "numeric(12,2)",
+          "nullable": false,
+          "pk": false,
+          "fk": null,
+          "comment": ""
+        }
+      ]
+    }
+  ]
+}

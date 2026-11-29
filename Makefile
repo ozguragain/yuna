@@ -1,7 +1,7 @@
 COMPOSE ?= docker compose
 PSQL = $(COMPOSE) exec -T postgres sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -f -'
 
-.PHONY: up down db-rebuild seed psql verify-db test test-go test-ai check-schema smoke ask rebuild-ai fmt
+.PHONY: up down db-rebuild seed psql verify-db test test-go test-ai check-dump dump-schema ingest reset smoke ablation ask ask-sql rebuild-ai fmt
 
 up:
 	$(COMPOSE) up -d
@@ -36,15 +36,47 @@ test-go:
 test-ai:
 	cd ai-engine && .venv/bin/pytest
 
-check-schema:
-	ai-engine/.venv/bin/python ai-engine/scripts/check_schema_prompt.py
+# One-shot write, not a service: the running orchestrator has no /data write access.
+dump-schema:
+	$(COMPOSE) run --rm -v "$(CURDIR)/data:/data" --entrypoint /app/schemadump orchestrator
+
+check-dump:
+	ai-engine/.venv/bin/python ai-engine/scripts/check_dump.py
+
+# Chroma writes are the loaders' job; the service itself only reads.
+ingest: dump-schema
+	$(COMPOSE) run --rm -T ai-engine python scripts/index_schema.py
+	$(COMPOSE) run --rm -T ai-engine python scripts/load_glossary.py
+	$(COMPOSE) run --rm -T ai-engine python scripts/load_examples.py
+
+# `down -v` drops the chroma volume too, so ingest rebuilds from the seed files.
+reset: db-rebuild ingest
 
 # Golden set against the running service; the container has no published port.
 smoke:
 	$(COMPOSE) run --rm -T ai-engine python scripts/smoke.py --base-url http://ai-engine:8000
 
 # Q is quoted so Turkish apostrophes survive the shell; pass flags via EXTRA.
+# Retrieval mode is server env, so each arm restarts the service; smoke.py asserts the
+# label it reads back matches, which is the only way to notice a stale container.
+ablation:
+	@mkdir -p eval
+	@for m in flat ddl ddl+glossary full; do \
+	  echo "== $$m"; \
+	  RETRIEVAL_MODE=$$m $(COMPOSE) up -d --wait ai-engine >/dev/null || exit 1; \
+	  $(COMPOSE) run --rm -T ai-engine python scripts/smoke.py \
+	    --base-url http://ai-engine:8000 --label $$m --json > eval/smoke_$$m.jsonl || exit 1; \
+	  ai-engine/.venv/bin/python -c "import yaml; [print(q['id']+'\t'+q['question']) for q in yaml.safe_load(open('eval/golden_set.yaml'))]" > /tmp/yuna_questions.tsv; \
+	  test -s /tmp/yuna_questions.tsv || { echo "no questions"; exit 1; }; \
+	  while IFS=$$'\t' read -r id question; do \
+	    $(COMPOSE) exec -T orchestrator /app/ask -q "$$question" -id "$$id" -json < /dev/null || true; \
+	  done < /tmp/yuna_questions.tsv > eval/ask_$$m.jsonl; \
+	done
+
 ask:
+	@$(COMPOSE) run --rm -T --entrypoint /app/ask orchestrator -q "$(Q)" $(EXTRA)
+
+ask-sql:
 	@$(COMPOSE) exec -T ai-engine python scripts/ask.py $(EXTRA) "$(Q)"
 
 rebuild-ai:
