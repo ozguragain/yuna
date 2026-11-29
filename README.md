@@ -19,7 +19,7 @@ No host ports are published. Use `make psql` for database access and
 ## Prerequisites
 
 - Docker Engine or Docker Desktop with Compose v2
-- Go 1.25 for local tests and builds
+- Go 1.26 for local tests and builds (slack-go v0.36 requires it)
 - Python 3.12 plus a virtualenv at `ai-engine/.venv` for `make test` and `make check-dump`
 
 ## Setup

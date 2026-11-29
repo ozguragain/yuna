@@ -1,0 +1,30 @@
+{
+  "display_information": {
+    "name": "yuna",
+    "description": "Ask the analytics schema in plain language"
+  },
+  "features": {
+    "bot_user": {
+      "display_name": "yuna",
+      "always_online": true
+    },
+    "slash_commands": [
+      {
+        "command": "/ask",
+        "description": "Ask a question; get PostgreSQL back",
+        "usage_hint": "2025 Haziran'da en çok satan 5 ürün?",
+        "should_escape": false
+      }
+    ]
+  },
+  "oauth_config": {
+    "scopes": {
+      "bot": ["chat:write", "commands"]
+    }
+  },
+  "settings": {
+    "socket_mode_enabled": true,
+    "token_rotation_enabled": false,
+    "org_deploy_enabled": false
+  }
+}

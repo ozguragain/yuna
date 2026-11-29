@@ -1,6 +1,6 @@
 # orchestrator — Slack/Socket Mode + DB yürütücü (Go).
 # İki aşama: golang ile derle, alpine ile çalıştır (imaj ~20MB).
-FROM golang:1.25-alpine AS build
+FROM golang:1.26-alpine AS build
 
 WORKDIR /src
 
