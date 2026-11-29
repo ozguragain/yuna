@@ -128,7 +128,11 @@ def generate(
             prompt_chars=len(messages[0]["content"]),
             latency_ms=latency_ms or 0,
         )
+    except ApiError as exc:
+        fields["error"] = exc.code
+        raise
     except LLMError as exc:
+        fields["error"] = exc.reason
         raise llm_failure(exc, body.request_id) from exc # The body carries the canonical id; the header is only a fallback.
     finally:
         log.info(json.dumps(fields, separators=(",", ":"), default=str)) # One line per attempt; the question and the SQL stay out of the log.

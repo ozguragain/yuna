@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from typing import Final
 
 from fastapi import FastAPI
 
@@ -24,9 +23,6 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message
 
 log = logging.getLogger(__name__)
 
-# The self-test is the first call after a restart and pays the model load: 6s for
-# qwen2.5-coder:7b cold, <100ms warm. 3s failed every boot.
-PROBE_TIMEOUT_S: Final = 30.0
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
@@ -37,7 +33,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     glossary = load_glossary(settings.glossary_path)
     client = build_client(settings)
     try:
-        client.probe(PROBE_TIMEOUT_S)
+        client.probe(settings.llm_probe_timeout_s)
     except LLMError as exc:
         client.close()
         # A target that cannot serve is a deploy error: fail the boot instead of

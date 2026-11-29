@@ -26,6 +26,7 @@ FailureReason = Literal[
     "connect",
     "bad_request",
     "malformed",
+    "budget",
     "server",
 ]
 
