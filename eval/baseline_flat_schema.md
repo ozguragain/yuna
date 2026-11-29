@@ -1,4 +1,4 @@
-# Baseline — flat schema prompt (WEEK2, Gün 4)
+# Baseline — flat schema prompt
 
 Ölçüm: 2026-11-16 · model `qwen2.5-coder:7b` (Ollama 0.40.16, `LLM_MODE=self_hosted`)
 Prompt: `ai-engine/app/rag/schema_prompt.md` — 14 view, 74 kolon, 3 075 karakter (~1 004 token) + 6 kural
