@@ -19,7 +19,10 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
      -o schemadump ./cmd/schemadump \
  && CGO_ENABLED=0 GOOS=linux go build \
      -trimpath -buildvcs=false -ldflags="-s -w" \
-     -o ask ./cmd/ask
+     -o ask ./cmd/ask \
+ && CGO_ENABLED=0 GOOS=linux go build \
+     -trimpath -buildvcs=false -ldflags="-s -w" \
+     -o slackprobe ./cmd/slackprobe
 
 FROM alpine:3.20
 
@@ -35,6 +38,9 @@ COPY --from=build /src/orchestrator /app/orchestrator
 COPY --from=build /src/schemadump /app/schemadump
 # Measurement tool: one question, one statement, one table. Not the product path.
 COPY --from=build /src/ask /app/ask
+# Transport probe: auth.test plus one socket, so the socket path is observable
+# before any handler exists.
+COPY --from=build /src/slackprobe /app/slackprobe
 
 USER app
 
