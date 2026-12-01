@@ -15,20 +15,12 @@ import (
 )
 
 const (
-	appName = "yuna-orchestrator" // pg_stat_activity owner tag
-
-	// 04_ai_role.sql caps the role at 5 sessions and pgxpool defaults to
-	// max(4, NumCPU), which overflows that cap on any machine above 4 cores.
-	roleConnectionLimit = 5
-	defaultMaxConns     = 4
-
-	// 04_ai_role.sql sets statement_timeout=15s. The Go deadline must be later:
-	// on ctx cancellation pgx drops the connection and the SQLSTATE message with it.
+	appName              = "yuna-orchestrator" // pg_stat_activity owner tag
+	roleConnectionLimit  = 5
+	defaultMaxConns      = 4
 	roleStatementTimeout = 15 * time.Second
 	minQueryTimeout      = roleStatementTimeout + time.Second
-
-	// AI_INTERNAL_TOKEN is the only credential shared by Go and Python.
-	minTokenLength = 16
+	minTokenLength       = 16
 )
 
 var sslModes = []string{"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}
