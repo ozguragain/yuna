@@ -2,6 +2,7 @@ package dbexec
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"strconv"
@@ -14,8 +15,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// Limits are the caller's policy: the CLI reads one screen, the server reads a
-// Slack message. The executor does not pick either.
 type Limits struct {
 	MaxRows      int
 	MaxCellBytes int
@@ -26,39 +25,76 @@ type Postgres struct {
 	limits Limits
 }
 
-// New wraps a pool the caller owns and sizes; sharing the role's CONNECTION LIMIT
-// is a decision for the process that also talks to Postgres elsewhere.
 func New(pool *pgxpool.Pool, limits Limits) *Postgres {
 	return &Postgres{pool: pool, limits: limits}
 }
 
-func (p *Postgres) Preview(ctx context.Context, a Artifact) (Preview, error) {
-	// EXPLAIN without ANALYZE: the plan must not run the query, or the row cap and
-	// the read-only role would both be tested by accident.
-	rows, err := p.pool.Query(ctx, "EXPLAIN (FORMAT TEXT) "+a.SQL)
-	if err != nil {
-		return Preview{}, fmt.Errorf("explain: %w", err)
-	}
-	defer rows.Close()
+type explainDocument struct {
+	Plan explainNode `json:"Plan"`
+}
 
-	var lines []string
-	for rows.Next() {
-		var line string
-		if err := rows.Scan(&line); err != nil {
-			return Preview{}, fmt.Errorf("explain: %w", err)
-		}
-		lines = append(lines, line)
-	}
-	if err := rows.Err(); err != nil {
+type explainNode struct {
+	NodeType     string        `json:"Node Type"`
+	RelationName string        `json:"Relation Name"`
+	Alias        string        `json:"Alias"`
+	IndexName    string        `json:"Index Name"`
+	TotalCost    float64       `json:"Total Cost"`
+	PlanRows     int64         `json:"Plan Rows"`
+	Plans        []explainNode `json:"Plans"`
+}
+
+func parsePreview(raw []byte) (Preview, error) {
+	var docs []explainDocument
+	if err := json.Unmarshal(raw, &docs); err != nil {
 		return Preview{}, fmt.Errorf("explain: %w", err)
 	}
-	return Preview{Plan: strings.Join(lines, "\n")}, nil
+	if len(docs) != 1 {
+		return Preview{}, fmt.Errorf("explain: want one document, got %d", len(docs))
+	}
+	root := docs[0].Plan
+	var lines []string
+	summarizeNode(&root, 0, &lines)
+	return Preview{
+		Plan:     strings.Join(lines, "\n"),
+		EstCost:  root.TotalCost,
+		PlanRows: root.PlanRows,
+		RawJSON:  string(raw),
+	}, nil
+}
+
+func summarizeNode(node *explainNode, depth int, lines *[]string) {
+	label := node.NodeType
+	if node.RelationName != "" {
+		label += " on " + node.RelationName
+	}
+	if node.IndexName != "" {
+		label += " using " + node.IndexName
+	}
+	if node.Alias != "" && node.Alias != node.RelationName {
+		label += " " + node.Alias
+	}
+	*lines = append(*lines, fmt.Sprintf("%s%s (cost=%g rows=%d)", strings.Repeat("  ", depth), label, node.TotalCost, node.PlanRows))
+	for i := range node.Plans {
+		summarizeNode(&node.Plans[i], depth+1, lines)
+	}
+}
+
+func (p *Postgres) Preview(ctx context.Context, a Artifact) (Preview, error) {
+	tx, err := p.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return Preview{}, fmt.Errorf("begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var raw []byte
+	if err := tx.QueryRow(ctx, "EXPLAIN (FORMAT JSON) "+a.SQL).Scan(&raw); err != nil {
+		return Preview{}, fmt.Errorf("explain: %w", err)
+	}
+	return parsePreview(raw)
 }
 
 func (p *Postgres) Execute(ctx context.Context, a Artifact) (Result, error) {
 	started := time.Now()
-	// Read-only transaction, not a manual BEGIN: a pooled connection may hand the
-	// SELECT to a different session, which then runs outside the transaction.
 	tx, err := p.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return Result{}, fmt.Errorf("begin: %w", err)
@@ -79,8 +115,6 @@ func (p *Postgres) Execute(ctx context.Context, a Artifact) (Result, error) {
 
 	for rows.Next() {
 		if len(out.Rows) == p.limits.MaxRows {
-			// One row past the cap proves there is more; LIMIT is never added to the
-			// SQL, so the approved text and the executed text stay the same.
 			out.Truncated = true
 			break
 		}
@@ -113,15 +147,12 @@ func formatNumeric(n pgtype.Numeric) string {
 	if f, err := n.Float64Value(); err == nil && f.Valid && !math.IsInf(f.Float64, 0) {
 		return strconv.FormatFloat(f.Float64, 'f', -1, 64)
 	}
-	// Beyond float64 precision the exact decimal is the point; keep the source.
 	if n.Int != nil {
 		return n.Int.String()
 	}
 	return "NUMERIC"
 }
 
-// formatCell renders a pgx value as text. NULL stays NULL: an empty string is a
-// value the user can see, and confusing the two corrupts every aggregate review.
 func formatCell(value any, maxBytes int) string {
 	var text string
 	switch v := value.(type) {
@@ -140,8 +171,6 @@ func formatCell(value any, maxBytes int) string {
 	case bool:
 		text = strconv.FormatBool(v)
 	case pgtype.Numeric:
-		// SUM() over numeric arrives as pgtype.Numeric; fmt.Sprint would print the
-		// struct, and an aggregate column full of braces reads as a bug.
 		text = formatNumeric(v)
 	default:
 		text = fmt.Sprint(v)
@@ -149,7 +178,6 @@ func formatCell(value any, maxBytes int) string {
 	if len(text) <= maxBytes {
 		return text
 	}
-	// Cut on a rune boundary; a half rune renders as a replacement box.
 	cut := maxBytes
 	for cut > 0 && !utf8.RuneStart(text[cut]) {
 		cut--

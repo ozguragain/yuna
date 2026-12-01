@@ -1,9 +1,3 @@
-// Command ask is the measurement tool: one question in, one SQL statement and its
-// rows out.
-//
-// It is not the product path — no Slack, no approval, no store (D-12). The point is
-// a repeatable run per retrieval arm, with the answer printed in a shape the
-// evaluation script can consume.
 package main
 
 import (
@@ -25,25 +19,29 @@ import (
 
 const (
 	exitOK      = 0
-	exitUsage   = 2 // bad flags, bad config
-	exitReject  = 3 // the engine refused: the question is outside the schema
-	exitEngine  = 4 // generation failed: 502, 503, 504, transport
+	exitUsage   = 2
+	exitReject  = 3
+	exitEngine  = 4
 	exitDBError = 5
 )
 
 type output struct {
-	ID           string     `json:"id,omitempty"`
-	Question     string     `json:"question"`
-	Status       string     `json:"status"`
-	SQL          string     `json:"sql,omitempty"`
-	Explanation  string     `json:"explanation,omitempty"`
-	Columns      []string   `json:"columns,omitempty"`
-	Rows         [][]string `json:"rows,omitempty"`
-	RowCount     int        `json:"row_count"`
-	Truncated    bool       `json:"truncated"`
-	DBDurationMS int64      `json:"db_duration_ms"`
-	Model        string     `json:"model,omitempty"`
-	LatencyMS    int        `json:"latency_ms"`
+	ID           string          `json:"id,omitempty"`
+	Question     string          `json:"question"`
+	Status       string          `json:"status"`
+	SQL          string          `json:"sql,omitempty"`
+	Explanation  string          `json:"explanation,omitempty"`
+	Columns      []string        `json:"columns,omitempty"`
+	Rows         [][]string      `json:"rows,omitempty"`
+	RowCount     int             `json:"row_count"`
+	Truncated    bool            `json:"truncated"`
+	DBDurationMS int64           `json:"db_duration_ms"`
+	Model        string          `json:"model,omitempty"`
+	LatencyMS    int             `json:"latency_ms"`
+	Plan         string          `json:"plan,omitempty"`
+	EstCost      float64         `json:"est_cost,omitempty"`
+	PlanRows     int64           `json:"plan_rows,omitempty"`
+	RawPlan      json.RawMessage `json:"raw_plan,omitempty"`
 }
 
 func main() { os.Exit(run()) }
@@ -78,7 +76,6 @@ func run() int {
 		fmt.Fprintf(os.Stderr, "ask: dsn: %v\n", err)
 		return exitUsage
 	}
-	// One connection: this CLI shares the role's CONNECTION LIMIT with the server.
 	poolConfig.MaxConns = 1
 	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
 	if err != nil {
@@ -92,7 +89,6 @@ func run() int {
 	if sql == "" {
 		client := ai.New(cfg.AI)
 		reply, err := client.Generate(ctx, ai.Request{
-			// The engine validates req_ + 12 hex; a golden id must not be smuggled in.
 			Question: *question,
 			UserContext: func() *ai.UserContext {
 				if *locale == "" {
@@ -134,6 +130,16 @@ func run() int {
 			fmt.Fprintf(os.Stderr, "ask: %v\n", err)
 			return exitDBError
 		}
+		if *asJSON {
+			out.Status = "preview"
+			out.Plan = plan.Plan
+			out.EstCost = plan.EstCost
+			out.PlanRows = plan.PlanRows
+			out.RawPlan = json.RawMessage(plan.RawJSON)
+			emit(out, true)
+			return exitOK
+		}
+		fmt.Printf("est_cost=%g plan_rows=%d\n", plan.EstCost, plan.PlanRows)
 		fmt.Println(plan.Plan)
 		return exitOK
 	}
@@ -161,7 +167,7 @@ func run() int {
 func emit(out output, asJSON bool) {
 	if asJSON {
 		encoder := json.NewEncoder(os.Stdout)
-		encoder.SetEscapeHTML(false) // keep < and > readable in SQL
+		encoder.SetEscapeHTML(false)
 		_ = encoder.Encode(out)
 		return
 	}
