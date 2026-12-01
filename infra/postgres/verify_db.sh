@@ -67,6 +67,7 @@ must_fail "temp blocked" "CREATE TEMP TABLE verify_temp (id int)"
 
 expect_eq "read-only" "SHOW default_transaction_read_only" "on"
 expect_eq "statement timeout" "SHOW statement_timeout" "15s"
+expect_eq "lock timeout" "SHOW lock_timeout" "2s"
 expect_eq "idle timeout" "SHOW idle_in_transaction_session_timeout" "10s"
 expect_eq "search path" "SHOW search_path" "ai, pg_catalog, pg_temp"
 

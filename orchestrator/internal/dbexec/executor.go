@@ -23,10 +23,12 @@ type Result struct {
 type Preview struct {
 	Plan     string
 	EstCost  float64
+	PlanRows int64
+	RawJSON  string
 	Warnings []string
 }
 
 type Executor interface {
-	Preview(ctx context.Context, a Artifact) (Preview, error) // Explain no return
-	Execute(ctx context.Context, a Artifact) (Result, error)  // Timeout and row cap
+	Preview(ctx context.Context, a Artifact) (Preview, error)
+	Execute(ctx context.Context, a Artifact) (Result, error)
 }

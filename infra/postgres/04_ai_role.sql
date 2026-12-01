@@ -20,6 +20,7 @@ ALTER ROLE ai_readonly LOGIN CONNECTION LIMIT 5;
 ALTER ROLE ai_readonly PASSWORD :'pwd';
 ALTER ROLE ai_readonly SET default_transaction_read_only = on;
 ALTER ROLE ai_readonly SET statement_timeout = '15s';
+ALTER ROLE ai_readonly SET lock_timeout = '2s';
 ALTER ROLE ai_readonly SET idle_in_transaction_session_timeout = '10s';
 ALTER ROLE ai_readonly SET search_path = ai, pg_catalog, pg_temp;
 

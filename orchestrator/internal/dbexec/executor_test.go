@@ -126,6 +126,38 @@ func TestExecuteCapsRows(t *testing.T) {
 	}
 }
 
+func TestParsePreview(t *testing.T) {
+	raw := []byte(`[{"Plan":{"Node Type":"Aggregate","Total Cost":10.5,"Plan Rows":1,"Plans":[{"Node Type":"Seq Scan","Relation Name":"orders","Total Cost":2.77,"Plan Rows":118}]}}]`)
+	preview, err := parsePreview(raw)
+	if err != nil {
+		t.Fatalf("parsePreview: %v", err)
+	}
+	if preview.EstCost != 10.5 {
+		t.Fatalf("EstCost = %g, want 10.5", preview.EstCost)
+	}
+	if preview.PlanRows != 1 {
+		t.Fatalf("PlanRows = %d, want 1", preview.PlanRows)
+	}
+	if preview.RawJSON != string(raw) {
+		t.Fatalf("RawJSON = %q, want original document", preview.RawJSON)
+	}
+	if !strings.Contains(preview.Plan, "Aggregate (cost=10.5 rows=1)") {
+		t.Fatalf("root summary missing: %q", preview.Plan)
+	}
+	if !strings.Contains(preview.Plan, "Seq Scan on orders (cost=2.77 rows=118)") {
+		t.Fatalf("child summary missing: %q", preview.Plan)
+	}
+}
+
+func TestParsePreviewRejectsBadJSON(t *testing.T) {
+	if _, err := parsePreview([]byte(`not json`)); err == nil {
+		t.Fatal("bad JSON parsed without error")
+	}
+	if _, err := parsePreview([]byte(`[]`)); err == nil {
+		t.Fatal("empty document parsed without error")
+	}
+}
+
 func TestPreviewDoesNotRunTheQuery(t *testing.T) {
 	pool := testPool(t)
 	executor := New(pool, Limits{MaxRows: 5, MaxCellBytes: 256})
@@ -139,6 +171,15 @@ func TestPreviewDoesNotRunTheQuery(t *testing.T) {
 	}
 	if !strings.Contains(preview.Plan, "cost=") {
 		t.Fatalf("unexpected plan: %q", preview.Plan)
+	}
+	if preview.EstCost <= 0 {
+		t.Fatalf("EstCost = %g, want positive", preview.EstCost)
+	}
+	if preview.PlanRows <= 0 {
+		t.Fatalf("PlanRows = %d, want positive", preview.PlanRows)
+	}
+	if !strings.Contains(preview.RawJSON, `"Node Type"`) {
+		t.Fatalf("RawJSON missing plan node: %q", preview.RawJSON)
 	}
 	// "actual time" only appears with ANALYZE, which would have run the query.
 	if strings.Contains(preview.Plan, "actual time") {

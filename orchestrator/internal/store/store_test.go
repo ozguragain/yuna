@@ -230,11 +230,12 @@ func TestMigrationVersionGuard(t *testing.T) {
 
 func TestArtifactHash(t *testing.T) {
 	a := testArtifact("select 1")
-	if a.Hash() != a.Hash() {
+	h1, h2 := a.Hash(), a.Hash()
+	if h1 != h2 {
 		t.Fatal("Artifact.Hash is not deterministic")
 	}
-	if !strings.HasPrefix(a.Hash(), "sha256:") || len(a.Hash()) != len("sha256:")+64 {
-		t.Fatalf("unexpected hash shape: %q", a.Hash())
+	if !strings.HasPrefix(h1, "sha256:") || len(h1) != len("sha256:")+64 {
+		t.Fatalf("unexpected hash shape: %q", h1)
 	}
 
 	b := a
