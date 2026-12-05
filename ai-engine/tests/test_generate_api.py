@@ -29,13 +29,14 @@ def test_generates_sql(client: TestClient) -> None:
 
 
 def test_rejects_question_outside_schema(client: TestClient, script: Script) -> None:
-    script('{"can_answer": false, "reason": "SCHEMA_MISSING", "explanation": "salary yok"}')
+    script('{"can_answer": false, "reason": "SCHEMA_MISSING", "explanation": "Verilen şemada maaş bilgisi yok."}')
 
     reply = client.post("/v1/sql/generate", json=BODY, headers=AUTH)
 
     assert reply.status_code == 422
     body = reply.json()
     assert body["error"]["code"] == "NO_RELEVANT_SCHEMA"
+    assert body["error"]["message"] == "Verilen şemada maaş bilgisi yok."
     assert body["request_id"] == BODY["request_id"]
 
 
