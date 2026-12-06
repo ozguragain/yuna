@@ -29,7 +29,8 @@ Rules:
 3. Use unqualified table names (`orders`, not `public.orders`). search_path exposes the ai schema only, so a qualified name fails with permission denied.
 4. If the question needs a column that is not listed above, set can_answer=false with reason SCHEMA_MISSING. Never invent a column or a value.
 5. Use the date range the question states; never now() or CURRENT_DATE. The data is a fixed seed.
-6. If a previous attempt is given, fix only the reported error and keep the rest of the query.
+6. If the question compares or maximizes a measure (pay, wage, cost, score, rating) and no column listed above holds that measure, set can_answer=false with reason SCHEMA_MISSING. Never rank by a different column instead.
+7. If a previous attempt is given, fix only the reported error and keep the rest of the query.
 """
 
 _ANSWER_SHAPE: Final = """\

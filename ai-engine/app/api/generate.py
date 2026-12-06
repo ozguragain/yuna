@@ -100,7 +100,8 @@ def generate(
         if not answer.can_answer:
             raise ApiError(
                 "NO_RELEVANT_SCHEMA",
-                "the question needs data outside the exposed schema",
+                answer.explanation
+                or "the question needs data outside the exposed schema",
                 body.request_id,
             )
 

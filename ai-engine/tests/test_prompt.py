@@ -77,7 +77,7 @@ def test_unknown_locale_falls_back_with_a_warning(dump, glossary, caplog):
 
 def test_locale_does_not_touch_the_rules(dump, glossary):
     def rules(text: str) -> list[str]:
-        return [line for line in text.splitlines() if line[:2] in {"1.", "2.", "3.", "4.", "5.", "6."}]
+        return [line for line in text.splitlines() if re.match(r"\d+\.", line)]
 
     assert rules(system(dump, glossary, locale="tr")) == rules(system(dump, glossary, locale="en"))
 
