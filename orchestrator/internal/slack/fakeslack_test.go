@@ -22,17 +22,28 @@ type fakeSlack struct {
 
 	// acks records every ack frame the client wrote, with its arrival time.
 	acks chan ack
+	// posts records every chat.postMessage call that succeeded.
+	posts chan postedMessage
 
 	mu          sync.Mutex
 	writeMu     sync.Mutex
 	conns       []*websocket.Conn
 	openCalls   int
 	authCount   int
+	postCalls   int
 	failAuth    int32
 	failOpen429 int32
+	failPost429 int32
+	failPostErr string
 	closed      bool
 
 	closeOnce sync.Once
+}
+
+// postedMessage is one chat.postMessage payload received by the fake.
+type postedMessage struct {
+	Channel string
+	Text    string
 }
 
 // ack is one ack frame plus when the fake received it.
@@ -46,7 +57,8 @@ func newFakeSlack(t *testing.T) *fakeSlack {
 	t.Helper()
 
 	f := &fakeSlack{
-		acks: make(chan ack, 64),
+		acks:  make(chan ack, 64),
+		posts: make(chan postedMessage, 64),
 		up: websocket.Upgrader{
 			CheckOrigin: func(*http.Request) bool { return true },
 		},
@@ -55,6 +67,7 @@ func newFakeSlack(t *testing.T) *fakeSlack {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/auth.test", f.handleAuthTest)
 	mux.HandleFunc("/api/apps.connections.open", f.handleOpen)
+	mux.HandleFunc("/api/chat.postMessage", f.handlePostMessage)
 	mux.HandleFunc("/socket", f.handleSocket)
 
 	f.srv = httptest.NewServer(mux)
@@ -117,6 +130,44 @@ func (f *fakeSlack) handleOpen(w http.ResponseWriter, _ *http.Request) {
 
 	ws := "ws" + strings.TrimPrefix(f.srv.URL, "http")
 	writeJSON(w, map[string]any{"ok": true, "url": ws + "/socket"})
+}
+
+func (f *fakeSlack) handlePostMessage(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": "invalid_form"})
+		return
+	}
+
+	f.mu.Lock()
+	f.postCalls++
+	fail429 := f.failPost429 > 0
+	if fail429 {
+		f.failPost429--
+	}
+	failErr := f.failPostErr
+	f.mu.Unlock()
+
+	if fail429 {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"ok":false,"error":"ratelimited"}`))
+		return
+	}
+	if failErr != "" {
+		writeJSON(w, map[string]any{"ok": false, "error": failErr})
+		return
+	}
+
+	msg := postedMessage{
+		Channel: r.FormValue("channel"),
+		Text:    r.FormValue("text"),
+	}
+	select {
+	case f.posts <- msg:
+	default:
+	}
+	writeJSON(w, map[string]any{"ok": true, "channel": msg.Channel, "ts": "1700000000.000100"})
 }
 
 func (f *fakeSlack) handleSocket(w http.ResponseWriter, r *http.Request) {
@@ -232,6 +283,43 @@ func (f *fakeSlack) nextAck(t *testing.T, within time.Duration) ack {
 		t.Fatalf("no ack on the wire within %s", within)
 		return ack{}
 	}
+}
+
+// sendSlashCommand pushes a slash_commands envelope for /ask.
+func (f *fakeSlack) sendSlashCommand(t *testing.T, id string, retry int, channel, user, text string) {
+	t.Helper()
+
+	f.send(t, map[string]any{
+		"type":          "slash_commands",
+		"envelope_id":   id,
+		"retry_attempt": retry,
+		"payload": map[string]any{
+			"command":    "/ask",
+			"text":       text,
+			"channel_id": channel,
+			"user_id":    user,
+			"team_id":    "T1",
+		},
+	})
+}
+
+// nextPost waits for the next chat.postMessage call.
+func (f *fakeSlack) nextPost(t *testing.T, within time.Duration) postedMessage {
+	t.Helper()
+
+	select {
+	case p := <-f.posts:
+		return p
+	case <-time.After(within):
+		t.Fatalf("no chat.postMessage received within %s", within)
+		return postedMessage{}
+	}
+}
+
+func (f *fakeSlack) postCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.postCalls
 }
 
 func (f *fakeSlack) opens() int {
