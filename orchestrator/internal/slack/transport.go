@@ -40,6 +40,7 @@ type Conn struct {
 // Stats counts connection lifecycle events. It is only ever read through
 // Snapshot; copying it would fork the counters.
 type Stats struct {
+	online        atomic.Bool
 	connected     atomic.Int32
 	hello         atomic.Int32
 	authFailed    atomic.Int32
@@ -53,6 +54,7 @@ type Stats struct {
 // Snapshot is a point-in-time copy of Stats.
 type Snapshot struct {
 	Name           string
+	Online         bool
 	Connected      int32
 	Hello          int32
 	AuthFailed     int32
@@ -112,15 +114,21 @@ func (c *Conn) Run(ctx context.Context) error {
 		}
 	}
 
-	for {
+	for attempt := 0; ; attempt++ {
+		hellosBefore := c.stats.hello.Load()
 		err := c.client.RunContext(ctx)
+		c.stats.online.Store(false)
 		if ctx.Err() != nil {
 			return nil
 		}
+		if c.stats.hello.Load() > hellosBefore {
+			attempt = 0
+		}
 
 		c.stats.restarts.Add(1)
-		log.Printf("slack socket stopped conn=%s err=%v", c.name, err)
-		if !sleep(ctx, c.backoff(0)) {
+		wait := c.backoff(attempt)
+		log.Printf("slack socket stopped conn=%s err=%v retry_in=%s", c.name, err, wait)
+		if !sleep(ctx, wait) {
 			return nil
 		}
 	}
@@ -148,6 +156,7 @@ func (c *Conn) Consume(ctx context.Context, handle func(context.Context, socketm
 func (c *Conn) Snapshot() Snapshot {
 	s := Snapshot{
 		Name:           c.name,
+		Online:         c.stats.online.Load(),
 		Connected:      c.stats.connected.Load(),
 		Hello:          c.stats.hello.Load(),
 		AuthFailed:     c.stats.authFailed.Load(),
@@ -164,21 +173,34 @@ func (c *Conn) Snapshot() Snapshot {
 
 func (c *Conn) observe(evt socketmode.Event) {
 	switch evt.Type {
+	case socketmode.EventTypeConnecting:
+		c.stats.online.Store(false)
 	case socketmode.EventTypeConnected:
 		c.stats.connected.Add(1)
 	case socketmode.EventTypeHello:
+		c.stats.online.Store(true)
 		c.stats.hello.Add(1)
 		c.stats.lastHello.Store(time.Now().UnixNano())
 		if evt.Request != nil {
 			log.Printf("slack hello conn=%s num_connections=%d", c.name, evt.Request.NumConnections)
 		}
 	case socketmode.EventTypeConnectionError:
+		c.stats.online.Store(false)
 		c.stats.connectFailed.Add(1)
 		log.Printf("slack connect failed conn=%s detail=%v", c.name, evt.Data)
+	case socketmode.EventTypeIncomingError:
+		c.stats.online.Store(false)
+		log.Printf("slack incoming error conn=%s detail=%v", c.name, evt.Data)
+	case socketmode.EventTypeDisconnect:
+		c.stats.online.Store(false)
+		if evt.Request != nil {
+			log.Printf("slack disconnect conn=%s reason=%q", c.name, evt.Request.Reason)
+		}
 	case socketmode.EventTypeInvalidAuth:
+		c.stats.online.Store(false)
 		c.stats.authFailed.Add(1)
 		log.Printf("slack invalid auth conn=%s", c.name)
-	case socketmode.EventTypeEventsAPI:
+	case socketmode.EventTypeEventsAPI, socketmode.EventTypeSlashCommand, socketmode.EventTypeInteractive:
 		if evt.Request != nil && evt.Request.RetryAttempt > 0 {
 			c.stats.retryEnvelope.Add(1)
 		}

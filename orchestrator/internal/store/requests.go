@@ -359,6 +359,33 @@ func (s *Store) FailGeneration(ctx context.Context, id string, now time.Time) er
 	return stateError(req.Status)
 }
 
+// FailDelivery marks a PENDING_APPROVAL request as FAILED when the approval
+// message could not be delivered to the channel (e.g. not_in_channel).
+func (s *Store) FailDelivery(ctx context.Context, id string, now time.Time) error {
+	now = utc(now)
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE requests
+		   SET status = ?, decided_at = ?
+		 WHERE id = ? AND status = ?`,
+		string(StatusFailed), formatTime(now), id, string(StatusPendingApproval))
+	if err != nil {
+		return fmt.Errorf("store: fail delivery: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: fail delivery rows: %w", err)
+	}
+	if n == 1 {
+		return nil
+	}
+
+	req, err := s.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+	return stateError(req.Status)
+}
+
 func (s *Store) SweepExpired(ctx context.Context, now time.Time) (int, error) {
 	now = utc(now)
 	count := 0

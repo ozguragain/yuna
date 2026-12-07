@@ -74,8 +74,8 @@ func TestOpenMigrateAndRoundTrip(t *testing.T) {
 	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("read user_version: %v", err)
 	}
-	if version != 1 {
-		t.Fatalf("user_version = %d, want 1", version)
+	if version != 2 {
+		t.Fatalf("user_version = %d, want 2", version)
 	}
 
 	var journal string
@@ -176,8 +176,8 @@ func TestMigrateCreatesSchema(t *testing.T) {
 	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("read user_version: %v", err)
 	}
-	if version != 1 {
-		t.Fatalf("user_version = %d, want 1", version)
+	if version != 2 {
+		t.Fatalf("user_version = %d, want 2", version)
 	}
 
 	if _, err := db.ExecContext(ctx, `
@@ -217,7 +217,7 @@ func TestMigrationVersionGuard(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "state.db")
 	s := openStoreAt(t, path)
-	if _, err := s.db.ExecContext(ctx, "PRAGMA user_version = 2"); err != nil {
+	if _, err := s.db.ExecContext(ctx, "PRAGMA user_version = 3"); err != nil {
 		t.Fatalf("set user_version: %v", err)
 	}
 	if err := s.Close(); err != nil {
@@ -801,5 +801,57 @@ func TestInvalidArguments(t *testing.T) {
 	}
 	if err := s.FailExecution(ctx, req.ID, Execution{Duration: -1}, testNow); !errors.Is(err, ErrInvalidExecution) {
 		t.Fatalf("FailExecution with negative duration error = %v, want ErrInvalidExecution", err)
+	}
+}
+
+func TestMarkSeenAndPruneEnvelopes(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	if _, err := s.MarkSeen(ctx, "", "slash", testNow); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("MarkSeen empty id error = %v, want ErrInvalidArgument", err)
+	}
+	if _, err := s.MarkSeen(ctx, "env_bad", "unknown", testNow); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("MarkSeen invalid source error = %v, want ErrInvalidArgument", err)
+	}
+
+	fresh, err := s.MarkSeen(ctx, "env_1", "slash", testNow.Add(-25*time.Hour))
+	if err != nil || !fresh {
+		t.Fatalf("first MarkSeen = (%v, %v), want (true, nil)", fresh, err)
+	}
+	fresh, err = s.MarkSeen(ctx, "env_1", "slash", testNow)
+	if err != nil || fresh {
+		t.Fatalf("duplicate MarkSeen = (%v, %v), want (false, nil)", fresh, err)
+	}
+
+	fresh, err = s.MarkSeen(ctx, "env_2", "interactive", testNow.Add(-24*time.Hour))
+	if err != nil || !fresh {
+		t.Fatalf("second MarkSeen = (%v, %v), want (true, nil)", fresh, err)
+	}
+	fresh, err = s.MarkSeen(ctx, "env_3", "slash", testNow.Add(-time.Hour))
+	if err != nil || !fresh {
+		t.Fatalf("third MarkSeen = (%v, %v), want (true, nil)", fresh, err)
+	}
+
+	pruned, err := s.PruneEnvelopes(ctx, testNow.Add(-24*time.Hour))
+	if err != nil {
+		t.Fatalf("PruneEnvelopes: %v", err)
+	}
+	if pruned != 1 {
+		t.Fatalf("pruned = %d, want 1", pruned)
+	}
+
+	// Pruned envelope can be seen again; kept envelopes are still deduplicated.
+	fresh, err = s.MarkSeen(ctx, "env_1", "slash", testNow)
+	if err != nil || !fresh {
+		t.Fatalf("MarkSeen after prune = (%v, %v), want (true, nil)", fresh, err)
+	}
+	fresh, err = s.MarkSeen(ctx, "env_2", "interactive", testNow)
+	if err != nil || fresh {
+		t.Fatalf("MarkSeen at cutoff = (%v, %v), want (false, nil)", fresh, err)
+	}
+	fresh, err = s.MarkSeen(ctx, "env_3", "slash", testNow)
+	if err != nil || fresh {
+		t.Fatalf("MarkSeen recent = (%v, %v), want (false, nil)", fresh, err)
 	}
 }
