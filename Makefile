@@ -1,7 +1,7 @@
 COMPOSE ?= docker compose
 PSQL = $(COMPOSE) exec -T postgres sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -f -'
 
-.PHONY: up down db-rebuild seed psql verify-db test test-go test-ai check-dump dump-schema ingest reset smoke ablation ask ask-sql slack-check rebuild-ai fmt
+.PHONY: up down db-rebuild seed psql verify-db test test-go test-ai check-dump dump-schema ingest reset smoke ablation ask ask-sql slack-check slack-smoke rebuild-ai fmt
 
 up:
 	$(COMPOSE) up -d
@@ -10,7 +10,8 @@ down:
 	$(COMPOSE) down
 
 db-rebuild:
-	$(COMPOSE) down -v
+	$(COMPOSE) rm -sfv postgres
+	docker volume rm -f yuna_pgdata
 	$(COMPOSE) up -d postgres
 	@until $(COMPOSE) exec -T postgres sh -c 'pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"' >/dev/null 2>&1; do sleep 1; done
 	$(PSQL) < infra/postgres/01_schema.sql
@@ -49,8 +50,11 @@ ingest: dump-schema
 	$(COMPOSE) run --rm -T ai-engine python scripts/load_glossary.py
 	$(COMPOSE) run --rm -T ai-engine python scripts/load_examples.py
 
-# `down -v` drops the chroma volume too, so ingest rebuilds from the seed files.
-reset: db-rebuild ingest
+# Full clean slate: drops every volume (including chroma and orchestrator-state).
+reset:
+	$(COMPOSE) down -v
+	$(MAKE) db-rebuild
+	$(MAKE) ingest
 
 # Golden set against the running service; the container has no published port.
 smoke:
@@ -78,6 +82,15 @@ ask:
 
 slack-check:
 	@$(COMPOSE) run --rm -T --entrypoint /app/slackprobe orchestrator $(EXTRA)
+
+slack-smoke:
+	@ch=$$(grep -E '^SLACK_TEST_CHANNEL=' .env 2>/dev/null | head -n1 | cut -d= -f2-); \
+	ch=$${SLACK_TEST_CHANNEL:-$$ch}; \
+	if [ -z "$$ch" ]; then \
+	  echo "skip: SLACK_TEST_CHANNEL is not set"; \
+	  exit 0; \
+	fi; \
+	$(COMPOSE) run --rm -T --entrypoint /app/slackprobe orchestrator -channel "$$ch" -post "yuna: smoke"
 
 ask-sql:
 	@$(COMPOSE) exec -T ai-engine python scripts/ask.py $(EXTRA) "$(Q)"

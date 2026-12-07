@@ -3,6 +3,8 @@ name: yuna
 services:
   postgres:
     image: postgres:16-alpine
+    ports:
+      - "127.0.0.1:${PG_HOST_PORT:-5433}:5432"
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?gerekli}
@@ -48,7 +50,7 @@ services:
       LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-1024}
       FAKE_FIXTURES: ${FAKE_FIXTURES:-}
       DUMP_PATH: /data/schema_dump.json
-      RETRIEVAL_MODE: ${RETRIEVAL_MODE:-full}
+      RETRIEVAL_MODE: ${RETRIEVAL_MODE:-ddl+glossary}
       SQL_GUARD_IDENTIFIERS: ${SQL_GUARD_IDENTIFIERS:-log}
       AI_INTERNAL_TOKEN: ${AI_INTERNAL_TOKEN:?gerekli}
       TZ: Europe/Istanbul
