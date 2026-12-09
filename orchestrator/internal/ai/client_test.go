@@ -52,7 +52,7 @@ func TestGenerateSendsTokenAndRequestID(t *testing.T) {
 		}
 		gotID = decodeRequestID(t, r)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"request_id":"` + gotID + `","sql":"SELECT 1","explanation":"x","context_refs":{"tables":[],"glossary":[],"examples":[]},"model":{"provider":"self_hosted","name":"m"},"latency_ms":7}`))
+		_, _ = w.Write([]byte(`{"request_id":"` + gotID + `","sql":"SELECT 1","explanation":"x","context_refs":{"tables":["orders"],"glossary":[],"examples":[]},"retrieval_fallback":true,"prompt_chars":1234,"model":{"provider":"self_hosted","name":"m"},"latency_ms":7}`))
 	})
 
 	reply, err := client.Generate(context.Background(), Request{Question: "kaç sipariş?"})
@@ -64,6 +64,9 @@ func TestGenerateSendsTokenAndRequestID(t *testing.T) {
 	}
 	if reply.SQL != "SELECT 1" || reply.Model.Name != "m" || reply.LatencyMS != 7 {
 		t.Fatalf("response = %+v", reply)
+	}
+	if !reply.RetrievalFallback || reply.PromptChars != 1234 || len(reply.ContextRefs.Tables) != 1 || reply.ContextRefs.Tables[0] != "orders" {
+		t.Fatalf("telemetry = %+v", reply)
 	}
 }
 

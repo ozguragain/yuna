@@ -26,22 +26,28 @@ const (
 )
 
 type output struct {
-	ID           string          `json:"id,omitempty"`
-	Question     string          `json:"question"`
-	Status       string          `json:"status"`
-	SQL          string          `json:"sql,omitempty"`
-	Explanation  string          `json:"explanation,omitempty"`
-	Columns      []string        `json:"columns,omitempty"`
-	Rows         [][]string      `json:"rows,omitempty"`
-	RowCount     int             `json:"row_count"`
-	Truncated    bool            `json:"truncated"`
-	DBDurationMS int64           `json:"db_duration_ms"`
-	Model        string          `json:"model,omitempty"`
-	LatencyMS    int             `json:"latency_ms"`
-	Plan         string          `json:"plan,omitempty"`
-	EstCost      float64         `json:"est_cost,omitempty"`
-	PlanRows     int64           `json:"plan_rows,omitempty"`
-	RawPlan      json.RawMessage `json:"raw_plan,omitempty"`
+	ID                string          `json:"id,omitempty"`
+	Question          string          `json:"question"`
+	Status            string          `json:"status"`
+	SQL               string          `json:"sql,omitempty"`
+	Explanation       string          `json:"explanation,omitempty"`
+	ContextRefs       *ai.ContextRefs `json:"context_refs,omitempty"`
+	RetrievalFallback bool            `json:"retrieval_fallback,omitempty"`
+	PromptChars       int             `json:"prompt_chars,omitempty"`
+	Columns           []string        `json:"columns,omitempty"`
+	Rows              [][]string      `json:"rows,omitempty"`
+	RowCount          int             `json:"row_count"`
+	Truncated         bool            `json:"truncated"`
+	DBDurationMS      int64           `json:"db_duration_ms"`
+	Model             string          `json:"model,omitempty"`
+	LatencyMS         int             `json:"latency_ms"`
+	ErrorCode         string          `json:"error_code,omitempty"`
+	ErrorMessage      string          `json:"error_message,omitempty"`
+	HTTPStatus        int             `json:"http_status,omitempty"`
+	Plan              string          `json:"plan,omitempty"`
+	EstCost           float64         `json:"est_cost,omitempty"`
+	PlanRows          int64           `json:"plan_rows,omitempty"`
+	RawPlan           json.RawMessage `json:"raw_plan,omitempty"`
 }
 
 func main() { os.Exit(run()) }
@@ -99,18 +105,32 @@ func run() int {
 		})
 		if err != nil {
 			var apiErr *ai.APIError
-			if errors.As(err, &apiErr) && apiErr.Code == "NO_RELEVANT_SCHEMA" {
-				out.Status = "rejected"
-				emit(out, *asJSON)
-				fmt.Fprintf(os.Stderr, "ask: rejected: %s\n", apiErr.Message)
-				return exitReject
+			if errors.As(err, &apiErr) {
+				out.ErrorCode = apiErr.Code
+				out.ErrorMessage = apiErr.Message
+				out.HTTPStatus = apiErr.Status
+				if apiErr.Code == "NO_RELEVANT_SCHEMA" {
+					out.Status = "rejected"
+					emit(out, *asJSON)
+					fmt.Fprintf(os.Stderr, "ask: rejected: %s\n", apiErr.Message)
+					return exitReject
+				}
+			} else {
+				out.ErrorCode = "TRANSPORT"
+				out.ErrorMessage = err.Error()
 			}
+			out.Status = "engine_error"
+			emit(out, *asJSON)
 			fmt.Fprintf(os.Stderr, "ask: generate: %v\n", err)
 			return exitEngine
 		}
 		sql = reply.SQL
+		refs := reply.ContextRefs
 		out.SQL = reply.SQL
 		out.Explanation = reply.Explanation
+		out.ContextRefs = &refs
+		out.RetrievalFallback = reply.RetrievalFallback
+		out.PromptChars = reply.PromptChars
 		out.Model = reply.Model.Name
 		out.LatencyMS = reply.LatencyMS
 	} else {
@@ -149,6 +169,7 @@ func run() int {
 	result, err := executor.Execute(queryCtx, dbexec.Artifact{Kind: "sql", SQL: sql})
 	if err != nil {
 		out.Status = "db_error"
+		out.ErrorMessage = err.Error()
 		emit(out, *asJSON)
 		fmt.Fprintf(os.Stderr, "ask: %v\n", err)
 		return exitDBError

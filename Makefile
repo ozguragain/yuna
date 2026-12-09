@@ -1,7 +1,7 @@
 COMPOSE ?= docker compose
 PSQL = $(COMPOSE) exec -T postgres sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -f -'
 
-.PHONY: up down db-rebuild seed psql verify-db test test-go test-ai check-dump dump-schema ingest reset smoke ablation ask ask-sql slack-check slack-smoke rebuild-ai fmt
+.PHONY: up down db-rebuild seed psql verify-db test test-go test-ai check-dump dump-schema ingest reset smoke eval ablation ask ask-sql slack-check slack-smoke rebuild-ai fmt
 
 up:
 	$(COMPOSE) up -d
@@ -59,6 +59,10 @@ reset:
 # Golden set against the running service; the container has no published port.
 smoke:
 	$(COMPOSE) run --rm -T ai-engine python scripts/smoke.py --base-url http://ai-engine:8000
+
+# Execution Accuracy + Retrieval Recall@k via Go cmd/ask (Python never touches Postgres).
+eval:
+	ai-engine/.venv/bin/python eval/run_eval.py $(EXTRA)
 
 # Q is quoted so Turkish apostrophes survive the shell; pass flags via EXTRA.
 # Retrieval mode is server env, so each arm restarts the service; smoke.py asserts the

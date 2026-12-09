@@ -37,12 +37,14 @@ type UserContext struct {
 
 // Response mirrors GenerateResponse in ai-engine/app/schemas.py.
 type Response struct {
-	RequestID   string      `json:"request_id"`
-	SQL         string      `json:"sql"`
-	Explanation string      `json:"explanation"`
-	ContextRefs ContextRefs `json:"context_refs"`
-	Model       Model       `json:"model"`
-	LatencyMS   int         `json:"latency_ms"`
+	RequestID         string      `json:"request_id"`
+	SQL               string      `json:"sql"`
+	Explanation       string      `json:"explanation"`
+	ContextRefs       ContextRefs `json:"context_refs"`
+	RetrievalFallback bool        `json:"retrieval_fallback"`
+	PromptChars       int         `json:"prompt_chars"`
+	Model             Model       `json:"model"`
+	LatencyMS         int         `json:"latency_ms"`
 }
 
 type ContextRefs struct {
