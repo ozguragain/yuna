@@ -136,6 +136,23 @@ def generate(
         fields["cached_tokens"] = cached_tokens
         fields["cache_hit_ratio"] = cache_hit_ratio
 
+    def _ask(prompt_messages: list[Message]) -> tuple[Completion, _Answer]:
+        comp = client.complete(
+            prompt_messages, json_mode=True, timeout_s=settings.llm_timeout_s
+        )
+        _record_usage(comp)
+        fields["model"] = comp.model
+        ans = _parse(comp.text, body.request_id)
+        fields["can_answer"] = ans.can_answer
+        fields["reason"] = ans.reason
+        if not ans.can_answer:
+            raise ApiError(
+                "NO_RELEVANT_SCHEMA",
+                ans.explanation or "the question needs data outside the exposed schema",
+                body.request_id,
+            )
+        return comp, ans
+
     def _validate(sql_text: str) -> Checked:
         return check_sql(
             sql_text,
@@ -145,24 +162,7 @@ def generate(
         )
 
     try:
-        completion = client.complete(
-            messages, json_mode=True, timeout_s=settings.llm_timeout_s
-        )
-        _record_usage(completion)
-        fields["model"] = completion.model
-
-        answer = _parse(completion.text, body.request_id)
-        fields["can_answer"] = answer.can_answer
-        fields["reason"] = answer.reason
-
-        if not answer.can_answer:
-            raise ApiError(
-                "NO_RELEVANT_SCHEMA",
-                answer.explanation
-                or "the question needs data outside the exposed schema",
-                body.request_id,
-            )
-
+        completion, answer = _ask(messages)
         try:
             checked = _validate(answer.sql or "")
         except GuardError as exc:
@@ -185,29 +185,11 @@ def generate(
                     ),
                 },
             ]
-            completion = client.complete(
-                retry_messages, json_mode=True, timeout_s=settings.llm_timeout_s
-            )
-            _record_usage(completion)
-            fields["model"] = completion.model
-
-            answer = _parse(completion.text, body.request_id)
-            fields["can_answer"] = answer.can_answer
-            fields["reason"] = answer.reason
-
-            if not answer.can_answer:
-                raise ApiError(
-                    "NO_RELEVANT_SCHEMA",
-                    answer.explanation
-                    or "the question needs data outside the exposed schema",
-                    body.request_id,
-                )
+            completion, answer = _ask(retry_messages)
             try:
                 checked = _validate(answer.sql or "")
-            except ApiError as retry_exc:
+            except GuardError as retry_exc:
                 raise ApiError(retry_exc.code, retry_exc.message, body.request_id) from retry_exc
-        except ApiError as exc:
-            raise ApiError(exc.code, exc.message, body.request_id) from exc
 
         latency_ms = int((time.perf_counter() - started) * 1000)
         fields["latency_ms"] = latency_ms

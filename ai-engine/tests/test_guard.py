@@ -179,6 +179,26 @@ def test_correlated_subquery_and_union_cte_are_resolved(dump):
     )
     assert check_sql(correlated, dump=dump, mode="enforce").unknown == []
 
+    # Unqualified columns inside IN / NOT IN subqueries must not bubble up as outer-scope errors.
+    not_in = "SELECT full_name FROM customers WHERE id NOT IN (SELECT customer_id FROM orders)"
+    assert check_sql(not_in, dump=dump, mode="enforce").unknown == []
+
+    in_subquery = (
+        "SELECT COUNT(*) FROM orders "
+        "WHERE customer_id IN (SELECT id FROM customers WHERE full_name = 'Ahmet Yılmaz')"
+    )
+    assert check_sql(in_subquery, dump=dump, mode="enforce").unknown == []
+
+    # A real hallucinated column inside a subquery must still be rejected.
+    with pytest.raises(GuardError) as caught:
+        check_sql(
+            "SELECT full_name FROM customers WHERE id NOT IN (SELECT nope_col FROM orders)",
+            dump=dump,
+            mode="enforce",
+        )
+    assert caught.value.retryable is True
+    assert "nope_col" in caught.value.message
+
     union_cte = (
         "WITH u AS (SELECT id FROM orders UNION SELECT id FROM customers) "
         "SELECT u.id FROM u"

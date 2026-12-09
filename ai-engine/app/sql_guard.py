@@ -228,14 +228,17 @@ def _unknown(tree: exp.Expression, dump: Dump) -> list[str]:
     for scope in scopes:
         select_aliases = _select_aliases(scope)
         for column in scope.columns:
+            # sqlglot's scope.columns includes unqualified columns bubbled up from child
+            # subqueries as potential correlated refs; validate each column only in its
+            # owning query (which already walks _accessible_scopes for correlations).
+            if column.find_ancestor(exp.Query) is not scope.expression:
+                continue
             if isinstance(column.this, exp.Star):
-                if column.table:
-                    qual_key = column.table.lower()
-                    if not any(
-                        qual_key in scope_source_cols.get(id(s), {})
-                        for s in _accessible_scopes(scope)
-                    ):
-                        unknown.append(column.table)
+                if column.table and not any(
+                    column.table.lower() in scope_source_cols.get(id(s), {})
+                    for s in _accessible_scopes(scope)
+                ):
+                    unknown.append(column.table)
                 continue
             _check_column(column, scope, scope_source_cols, select_aliases, unknown)
 

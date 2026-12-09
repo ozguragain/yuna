@@ -70,9 +70,7 @@ class OpenAICompatClient:
             payload["response_format"] = {"type": "json_object"}
         if self._thinking is not None:
             payload["chat_template_kwargs"] = {"enable_thinking": self._thinking == "on"}
-            if self._thinking == "on" and self._thinking_budget is not None:
-                payload["reasoning_budget"] = self._thinking_budget
-        elif self._thinking_budget is not None:
+        if self._thinking_budget is not None and self._thinking != "off":
             payload["reasoning_budget"] = self._thinking_budget
 
         response = self._post(payload, httpx.Timeout(timeout_s, connect=min(CONNECT_TIMEOUT_S, timeout_s)))

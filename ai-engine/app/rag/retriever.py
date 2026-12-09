@@ -123,11 +123,6 @@ def _bounded(call: Callable[[], T]) -> T:
     return result
 
 
-# ---------------------------------------------------------------------------
-# Pure-Python Turkish-folded BM25 over schema dump + glossary aliases
-# ---------------------------------------------------------------------------
-
-
 def _tokenize_tr(text: str) -> list[str]:
     folded = text.translate(_TR_FOLD).lower()
     raw = _TOKEN_RE.findall(folded)
@@ -218,11 +213,6 @@ def _rrf_fuse(dense_tables: Sequence[str], lexical_tables: Sequence[str], *, k: 
     return sorted(scores, key=lambda name: (-scores[name], name))
 
 
-# ---------------------------------------------------------------------------
-# Index validation and Chroma querying
-# ---------------------------------------------------------------------------
-
-
 def _check_index(stores: dict[str, Any], *, dump: Dump | None = None) -> None:
     for name, store in stores.items():
         meta = store.metadata or {}
@@ -248,13 +238,12 @@ def _base_locale(locale: str) -> str:
 
 
 def _query_collection(store: Any, *, where: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
-    if where is not None:
-        try:
-            return store.query(where=where, **kwargs)
-        except TypeError:
-            # Backward-compatibility with simple test doubles that do not accept `where`.
-            return store.query(**kwargs)
-    return store.query(**kwargs)
+    if where is None:
+        return store.query(**kwargs)
+    try:
+        return store.query(where=where, **kwargs)
+    except TypeError:
+        return store.query(**kwargs)
 
 
 def _fetch(
@@ -346,11 +335,6 @@ def _example_hits(
     return ids, tuple(docs)
 
 
-# ---------------------------------------------------------------------------
-# Undirected 2-hop FK shortest-path bridge completion + FK parents
-# ---------------------------------------------------------------------------
-
-
 def _undirected_fk_graph(dump: Dump) -> dict[str, set[str]]:
     known = {t.name for t in dump.tables}
     graph: dict[str, set[str]] = {name: set() for name in known}
@@ -415,9 +399,18 @@ def _close_over(dump: Dump, selected: Sequence[str]) -> dict[str, float]:
 def _canonical_full(
     dump: Dump, glossary: Glossary | None, *, locale: str, fallback: bool
 ) -> Retrieved:
-    terms = sorted(entry.term for entry in glossary.terms_for_locale(locale)) if glossary else []
+    dump_tables = {t.name for t in dump.tables}
+    terms = (
+        sorted(
+            entry.term
+            for entry in glossary.terms_for_locale(locale)
+            if not entry.tables or any(t in dump_tables for t in entry.tables)
+        )
+        if glossary
+        else []
+    )
     return Retrieved(
-        tables=sorted(t.name for t in dump.tables),
+        tables=sorted(dump_tables),
         glossary=terms,
         examples=[],
         fallback=fallback,
