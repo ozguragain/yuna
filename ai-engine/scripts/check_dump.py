@@ -22,7 +22,7 @@ DEFAULT_DUMP = REPO_ROOT / "data/schema_dump.json"
 DEFAULT_SCHEMA = REPO_ROOT / "infra/postgres/01_schema.sql"
 DEFAULT_VIEWS = REPO_ROOT / "infra/postgres/03_ai_views.sql"
 
-_TABLE_RE = re.compile(r"create\s+table\s+(\w+)\s*\((.*?)\n\);", re.S | re.I)
+_TABLE_RE = re.compile(r"create\s+table\s+(?:if\s+not\s+exists\s+)?(\w+)\s*\((.*?)\n\);", re.S | re.I)
 _VIEW_RE = re.compile(r"create\s+or\s+replace\s+view\s+ai\.(\w+)\s+as\s+(.*?);", re.S | re.I)
 _NOT_A_COLUMN = ("constraint", "primary", "unique", "check", "foreign")
 _FINGERPRINT_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -140,6 +140,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dump", type=Path, default=DEFAULT_DUMP)
     parser.add_argument("--schema", type=Path, default=DEFAULT_SCHEMA)
     parser.add_argument("--views", type=Path, default=DEFAULT_VIEWS)
+    parser.add_argument("--overlay", type=Path, default=None, help="optional additive overlay SQL")
     args = parser.parse_args(argv)
 
     try:
@@ -148,7 +149,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"FAIL: {exc}", file=sys.stderr)
         return 1
 
-    problems = check(dump, args.schema.read_text(encoding="utf-8"), args.views.read_text(encoding="utf-8"))
+    schema_sql = args.schema.read_text(encoding="utf-8")
+    views_sql = args.views.read_text(encoding="utf-8")
+    if args.overlay is not None:
+        overlay_sql = args.overlay.read_text(encoding="utf-8")
+        schema_sql += "\n" + overlay_sql
+        views_sql += "\n" + overlay_sql
+
+    problems = check(dump, schema_sql, views_sql)
     if problems:
         print(f"FAIL: {args.dump.relative_to(REPO_ROOT)} is out of sync", file=sys.stderr)
         for problem in problems:

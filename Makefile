@@ -1,7 +1,7 @@
 COMPOSE ?= docker compose
 PSQL = $(COMPOSE) exec -T postgres sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -f -'
 
-.PHONY: up down db-rebuild seed psql verify-db test test-go test-ai check-dump dump-schema ingest reset smoke eval ablation ask ask-sql slack-check slack-smoke rebuild-ai fmt
+.PHONY: up down db-rebuild seed psql verify-db test test-go test-ai check-dump dump-schema ingest holding-up holding-down reset smoke eval ablation ask ask-sql slack-check slack-smoke rebuild-ai fmt
 
 up:
 	$(COMPOSE) up -d
@@ -50,6 +50,15 @@ ingest: dump-schema
 	$(COMPOSE) run --rm -T ai-engine python scripts/index_schema.py
 	$(COMPOSE) run --rm -T ai-engine python scripts/load_glossary.py
 	$(COMPOSE) run --rm -T ai-engine python scripts/load_examples.py
+
+# Holding DWH overlay (+42 tables -> 56 tables total) for scale/RAG crossover benchmarks.
+holding-up:
+	$(PSQL) < infra/postgres/05_holding_overlay.sql
+	$(MAKE) ingest
+
+holding-down:
+	$(PSQL) < infra/postgres/05_holding_overlay_drop.sql
+	$(MAKE) ingest
 
 # Full clean slate: drops every volume (including chroma and orchestrator-state).
 reset:

@@ -451,13 +451,25 @@ def test_the_table_cap_is_respected(dump):
     assert len(result.tables) <= MAX_TABLES
 
 
-def test_production_glossary_has_no_negative_traps_or_hardcoded_year():
+def test_production_glossary_has_no_negative_traps_or_leakage():
+    import re
+
     prod = load_glossary(REPO_ROOT / "data/glossary.yaml")
+    schema_sql = (REPO_ROOT / "infra/postgres/01_schema.sql").read_text(encoding="utf-8")
+    overlay = REPO_ROOT / "infra/postgres/05_holding_overlay.sql"
+    if overlay.is_file():
+        schema_sql += "\n" + overlay.read_text(encoding="utf-8")
+    known_tables = {
+        m.group(1).lower()
+        for m in re.finditer(r"create\s+table\s+(?:if\s+not\s+exists\s+)?(\w+)\s*\(", schema_sql, re.I)
+    }
     names = {t.term for t in prod.terms}
     assert "tedarikçi sözleşmesi" not in names
     assert "risk skoru" not in names
+    assert "satışlar nasıl gidiyor" not in names
     for entry in prod.terms:
         assert "(2025)" not in entry.definition
         assert "bu soru cevaplanamaz" not in entry.definition.lower()
-    # sql_hint must exist on key terms for Group 2 ablation.
-    assert any(entry.sql_hint for entry in prod.terms)
+        assert entry.sql_hint == ""
+        for table in entry.tables:
+            assert table in known_tables, f"{entry.term!r} references unknown table {table!r}"

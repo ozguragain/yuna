@@ -1,121 +1,238 @@
-# Şema sözlüğü — Türkçe iş terimleri.
-# Embed metni: "{term} ({aliases}) — {definition}" (aliases varsa).
-# `sql_hint` embedding'e girmez; yalnız GLOSSARY_SQL_HINTS=true ablasyon kolunda prompt'a eklenir.
-# Negatif "cevaplanamaz" tuzak maddeleri burada tutulmaz; şema dışı reddi prompt kuralları ve şema sınırı yönetir.
+# Holding DWH iş sözlüğü — Türkçe terimler (38 terim: 18 çekirdek e-ticaret/ERP + 20 holding/modül).
+# İlkeler:
+#   - Soru sızıntısı (glossary leakage) yok: golden soru cümleleri veya cevap SQL'leri burada tutulmaz.
+#   - Negatif "cevaplanamaz" tuzak maddeleri ve sabit yıl referansları (ör. 2025) yoktur.
+#   - Çakışan holding tabloları (ör. invoices vs supplier_invoices vs proforma_invoices,
+#     orders vs b2b_orders vs order_drafts) nötr iş tanımlarıyla birbirinden ayrılır.
 terms:
+  # --- Çekirdek E-Ticaret / ERP Alanı (18 terim) ---
+
   - term: teslim edilen sipariş
-    definition: shipments.delivered_at dolu olan ve iptal edilmemiş siparişler; sipariş tutarı orders.total_amount'tır.
+    definition: Kargosu teslim edilmiş (shipments.delivered_at dolu) ve iptal edilmemiş bireysel müşteri siparişleri; sipariş tutarı orders.total_amount kolonuyla ölçülür.
     aliases: [kargolanan sipariş, teslim edilmiş sipariş, teslimat]
     tables: [shipments, orders]
-    sql_hint: "JOIN shipments s ON s.order_id = o.id WHERE s.delivered_at IS NOT NULL AND o.status <> 'cancelled'"
     lang: tr
 
   - term: ciro
-    definition: İptal edilmeyen sipariş tutarlarının toplamı (orders.total_amount); kategori kırılımı için order_items.quantity * order_items.unit_price kullanılır.
+    definition: İptal edilmemiş bireysel müşteri siparişlerinin toplam tutarı (orders.total_amount); ürün veya kategori kırılımında sipariş satırları (order_items.quantity * order_items.unit_price) kullanılır.
     aliases: [hasılat, gelir, satış tutarı]
     tables: [orders, order_items]
-    sql_hint: "WHERE o.status <> 'cancelled'; kategori kırılımında SUM(oi.quantity * oi.unit_price)"
     lang: tr
 
   - term: aktif müşteri
-    definition: Referans tarihten geriye son 12 ayda en az bir siparişi olan müşteri; customers ile orders join edilir.
-    aliases: [çalışan müşteri]
+    definition: Referans tarihten geriye son 12 ayda en az bir bireysel siparişi bulunan müşteri; customers ve orders tabloları üzerinden hesaplanır.
+    aliases: [çalışan müşteri, etkin müşteri]
     tables: [customers, orders]
-    sql_hint: "COUNT(DISTINCT o.customer_id) WHERE o.order_date >= DATE '<today-12m>' AND o.order_date < DATE '<today+1d>'"
     lang: tr
 
   - term: iade oranı
-    definition: İade edilen sipariş sayısının toplam iptal edilmemiş sipariş sayısına oranı; returns tablosu sipariş düzeyindedir (order_id), ürün düzeyinde iade kolonu yoktur.
+    definition: İade edilen sipariş adedinin iptal edilmemiş toplam sipariş adedine oranı; returns tablosu sipariş düzeyindedir (order_id) ve ürün satırı düzeyinde iade kaydı tutmaz.
     aliases: [geri dönüş oranı, iade yüzdesi]
     tables: [returns, orders]
-    sql_hint: "LEFT JOIN returns r ON r.order_id = o.id WHERE o.status <> 'cancelled'"
     lang: tr
 
   - term: stok
-    definition: Ürün başına depodaki güncel adet, inventory.quantity; ürün adı products.name, depo adı inventory.warehouse.
+    definition: Ürün başına depodaki güncel mevcut adet (inventory.quantity); depo adı inventory.warehouse, ürün adı products.name kolonundadır.
     aliases: [envanter, depo mevcudu, depo stoku]
     tables: [inventory, products]
     lang: tr
 
   - term: tedarikçi
-    definition: Satın alma yapılan firma; suppliers.name, purchases üzerinden ürüne (products) bağlanır.
+    definition: Ürün satın alımı yapılan tedarikçi firma (suppliers.name); alınan ürünler purchases tablosu üzerinden products ile bağlanır.
     aliases: [satıcı firma, tedarikçi firma]
     tables: [suppliers, purchases]
     lang: tr
 
   - term: vadesi geçen fatura
-    definition: invoices.status = 'overdue' olan faturalar; fatura tutarı invoices.total_amount.
+    definition: Müşterilere kesilen ve vadesi geçmiş satış faturaları (invoices.status = 'overdue'); tutar invoices.total_amount kolonuyla izlenir.
     aliases: [gecikmiş fatura, ödenmemiş fatura, vadesi geçmiş fatura]
     tables: [invoices]
-    sql_hint: "WHERE i.status = 'overdue'"
     lang: tr
 
   - term: en iyi müşteri
-    definition: Varsayılan ölçüt iptal edilmemiş toplam sipariş tutarıdır (orders.total_amount toplamı); ilk 10 müşteri azalan sırayla listelenir.
+    definition: Varsayılan sıralama ölçütü iptal edilmemiş toplam bireysel sipariş tutarıdır (orders.total_amount); varsayılan özet ilk 10 müşteriyi azalan sırada gösterir.
     aliases: [en çok harcayan müşteri, en değerli müşteri]
     tables: [customers, orders]
-    sql_hint: "WHERE o.status <> 'cancelled' GROUP BY c.full_name ORDER BY SUM(o.total_amount) DESC LIMIT 10"
     lang: tr
 
-  - term: satışlar nasıl gidiyor
-    definition: Varsayılan dönem içinde bulunulan takvim yılıdır (Today yılı); ölçüt iptal edilmemiş orders.total_amount toplamı ve sipariş adedidir.
-    aliases: [satış özeti, satış performansı]
+  - term: satış performansı
+    definition: Varsayılan raporlama dönemi içinde bulunulan takvim yılıdır (Today yılı); temel göstergeler iptal edilmemiş orders.total_amount toplamı ve sipariş adedidir.
+    aliases: [satış özeti, satış gidişatı, ciro özeti]
     tables: [orders]
-    sql_hint: "SELECT SUM(o.total_amount), COUNT(*) FROM orders o WHERE o.status <> 'cancelled' AND o.order_date >= DATE '<year>-01-01' AND o.order_date < DATE '<next_year>-01-01'"
     lang: tr
 
   - term: ödeme yöntemi
-    definition: payments.method dağılımı (credit_card, debit_card, bank_transfer, cash); toplam ödeme tutarlarında varsayılan olarak payments.status = 'success' filtrelenir, başarısız ödemeler payments.status = 'failed' ile bulunur.
-    aliases: [ödeme tipi, kart mı nakit mi, ödeme kanalı]
+    definition: Müşteri tahsilatlarının payments.method dağılımı (credit_card, debit_card, bank_transfer, cash); toplam tahsilatlarda başarılı (success), sorunlu işlemlerde başarısız (failed) ödemeler esas alınır.
+    aliases: [ödeme tipi, ödeme kanalı, tahsilat yöntemi]
     tables: [payments]
-    sql_hint: "WHERE p.status = 'success' (başarısız ödemeler sorulduğunda p.status = 'failed')"
     lang: tr
 
   - term: satın alma
-    definition: Tedarikçiden alınan ürün hareketi; purchases.quantity ve purchases.unit_cost, tarih purchases.purchased_at.
-    aliases: [alım, tedarik]
+    definition: Tedarikçiden gerçekleşen ürün alım hareketi; purchases.quantity ve purchases.unit_cost kolonları ile purchases.purchased_at tarihi kullanılır.
+    aliases: [alım, tedarik alımı]
     tables: [purchases, suppliers]
     lang: tr
 
   - term: ürün kategorisi
-    definition: products.category_id ile categories.name; kategori cirosu order_items ve orders üzerinden hesaplanır.
+    definition: Ürünlerin gruplandığı kategori (products.category_id -> categories.name); kategori bazlı gerçekleşen satışlar order_items ve orders üzerinden hesaplanır.
     aliases: [kategori, ürün grubu]
     tables: [categories, products, order_items]
     lang: tr
 
   - term: sipariş kalemi
-    definition: Bir siparişteki tek ürün satırı; order_items.quantity, order_items.unit_price.
-    aliases: [sepet satırı, kalem]
+    definition: Bir müşteri siparişindeki tek ürün satırı; adet order_items.quantity, satış birim fiyatı order_items.unit_price kolonundadır.
+    aliases: [sepet satırı, sipariş satırı]
     tables: [order_items]
     lang: tr
 
   - term: sevkiyat
-    definition: Siparişin kargo hareketi; shipments.carrier (kargo firması), shipments.shipped_at, shipments.delivered_at, shipments.status (preparing, in_transit, delivered, returned).
+    definition: Müşteri siparişinin kargo başlık kaydı; shipments.carrier (kargo firması), shipments.shipped_at, shipments.delivered_at ve shipments.status (preparing, in_transit, delivered, returned) bilgilerini tutar.
     aliases: [kargo, kargo firması, gönderi, gönderim]
     tables: [shipments]
     lang: tr
 
-  - term: fatura
-    definition: Sipariş için kesilen fatura (invoice) kaydı; invoices.invoice_number, invoices.total_amount, invoices.issued_at, invoices.due_at, invoices.status (issued, paid, overdue, cancelled).
-    aliases: [fatura kesimi, invoice, faturalar]
+  - term: müşteri faturası
+    definition: Müşteri siparişi için kesilen resmî satış faturası (invoices); tedarikçi alış faturalarından (supplier_invoices) ve proforma tekliflerden (proforma_invoices) ayrıdır.
+    aliases: [fatura, satış faturası, faturalar]
     tables: [invoices]
-    sql_hint: "WHERE i.status <> 'cancelled'"
     lang: tr
 
   - term: çalışan
-    definition: employees tablosundaki kişi; employees.department, employees.title, employees.hire_date.
-    aliases: [personel, eleman]
+    definition: Şirket personel kaydı (employees); departman (employees.department), unvan (employees.title), işe giriş tarihi ve yönetici ilişkisi (employees.manager_id) bu tablodadır.
+    aliases: [personel, eleman, çalışanlar]
     tables: [employees]
     lang: tr
 
   - term: departman
-    definition: employees.department dağılımı; yönetici hiyerarşisi employees.manager_id LEFT JOIN self-join'idir.
+    definition: Organizasyonel birim; çalışan dağılımı employees.department kolonundan, kurumsal departman kataloğu ve maliyet merkezi eşleşmesi departments tablosundan okunur.
     aliases: [birim, bölüm]
-    tables: [employees]
+    tables: [employees, departments]
     lang: tr
 
   - term: denetim kaydı
-    definition: audit_trail; kim neyi ne zaman değiştirdi. Operasyonel kayıt, analitik sorularda kullanılmaz.
-    aliases: [audit log, işlem kaydı]
+    definition: Sistem düzeyinde teknik değişiklik günlüğü (audit_trail); operasyonel izleme kaydı olup iş analitiği raporlarında kullanılmaz.
+    aliases: [audit log, işlem günlüğü]
     tables: [audit_trail]
+    lang: tr
+
+  # --- Holding Çakışma & Kurumsal ERP Modülleri (20 terim) ---
+
+  - term: toptan bayi siparişi
+    definition: Kurumsal B2B bayilerinden alınan toptan siparişler (b2b_orders ve dealers); bireysel e-ticaret siparişlerinden (orders) ayrı raporlanır.
+    aliases: [b2b sipariş, bayi siparişi, toptan satış]
+    tables: [b2b_orders, dealers]
+    lang: tr
+
+  - term: taslak sipariş
+    definition: Müşterinin henüz onaylamadığı veya terk ettiği taslak sepet kayıtları (order_drafts); gerçekleşmiş satış cirosu hesabına katılmaz.
+    aliases: [terk edilen sepet, onaylanmamış sipariş]
+    tables: [order_drafts]
+    lang: tr
+
+  - term: sipariş indirimi
+    definition: Siparişlere uygulanan kupon ve kampanya indirim satırları (order_discounts.discount_amount).
+    aliases: [kupon indirimi, kampanya indirimi]
+    tables: [order_discounts, orders]
+    lang: tr
+
+  - term: alış faturası
+    definition: Tedarikçilerin şirkete kestiği borç/alış faturaları (supplier_invoices); müşteri satış faturalarıyla (invoices) karıştırılmamalıdır.
+    aliases: [tedarikçi faturası, gider faturası]
+    tables: [supplier_invoices, suppliers]
+    lang: tr
+
+  - term: proforma fatura
+    definition: Kesinleşmemiş teklif niteliğindeki ön fatura kayıtları (proforma_invoices); resmî ciro ve müşteri faturası (invoices) değildir.
+    aliases: [ön fatura, teklif faturası]
+    tables: [proforma_invoices]
+    lang: tr
+
+  - term: tedarikçi ödemesi
+    definition: Şirketin tedarikçilere yaptığı dış ödemeler (supplier_payments); müşteri tahsilatlarını tutan payments tablosundan ayrıdır.
+    aliases: [satıcı ödemesi, cari ödeme]
+    tables: [supplier_payments, supplier_invoices]
+    lang: tr
+
+  - term: tahsilat mutabakatı
+    definition: Banka ve POS kanallarıyla yapılan günlük brüt tahsilat ve komisyon mutabakat özetleri (payment_reconciliations).
+    aliases: [pos mutabakatı, banka mutabakatı]
+    tables: [payment_reconciliations]
+    lang: tr
+
+  - term: depo transferi
+    definition: Depolar arası ürün sevkiyat ve aktarım hareketleri (warehouse_transfers); anlık depo stoku için inventory kullanılır.
+    aliases: [stok transferi, depolar arası nakil]
+    tables: [warehouse_transfers, products]
+    lang: tr
+
+  - term: stok sayım farkı
+    definition: Depo sayımı, hasar veya fire nedeniyle yapılan stok düzeltme fişleri (stock_adjustments.delta_quantity).
+    aliases: [fire kaydı, stok düzeltme]
+    tables: [stock_adjustments, products]
+    lang: tr
+
+  - term: satın alma talebi
+    definition: Departmanların onay sürecindeki iç alım talepleri (purchase_requisitions); gerçekleşmiş tedarikçi alımı (purchases) değildir.
+    aliases: [alım talebi, tedarik talebi]
+    tables: [purchase_requisitions, products]
+    lang: tr
+
+  - term: navlun faturası
+    definition: Kargo ve lojistik firmalarının dönemsel taşıma hizmeti için kestiği faturalar (freight_invoices).
+    aliases: [kargo faturası, taşıma faturası]
+    tables: [freight_invoices]
+    lang: tr
+
+  - term: izin talebi
+    definition: Çalışanların yıllık, hastalık ve mazeret izin kayıtları (leave_requests.days ve leave_requests.status).
+    aliases: [yıllık izin, personel izni]
+    tables: [leave_requests, employees]
+    lang: tr
+
+  - term: puantaj ve fazla mesai
+    definition: Çalışanların günlük çalışma saatleri ve fazla mesai kayıtları (attendance_logs.worked_hours, attendance_logs.overtime_hours).
+    aliases: [mesai kaydı, fazla mesai, puantaj]
+    tables: [attendance_logs, employees]
+    lang: tr
+
+  - term: satış fırsatı
+    definition: CRM kurumsal satış pipeline fırsatları ve beklenen teklif değerleri (crm_opportunities ve crm_leads).
+    aliases: [crm fırsatı, pipeline, kurumsal teklif]
+    tables: [crm_opportunities, crm_leads]
+    lang: tr
+
+  - term: pazarlama kampanyası
+    definition: Dijital ve geleneksel pazarlama kampanyalarının bütçe ve günlük reklam harcama performansı (marketing_campaigns ve campaign_spend).
+    aliases: [reklam harcaması, kampanya bütçesi]
+    tables: [marketing_campaigns, campaign_spend]
+    lang: tr
+
+  - term: destek talebi
+    definition: Müşteri hizmetlerine açılan şikayet ve destek kayıtları (support_tickets.priority, support_tickets.status).
+    aliases: [müşteri şikayeti, çağrı kaydı, ticket]
+    tables: [support_tickets, customers]
+    lang: tr
+
+  - term: yevmiye kaydı
+    definition: Tekdüzen hesap planına (gl_accounts) bağlı genel muhasebe yevmiye fişleri ve borç/alacak satırları (journal_entries ve journal_lines).
+    aliases: [muhasebe fişi, mizan, borç alacak]
+    tables: [journal_entries, journal_lines, gl_accounts]
+    lang: tr
+
+  - term: bütçe ve maliyet merkezi
+    definition: Holding iştirakleri (subsidiaries) altındaki maliyet merkezlerinin (cost_centers) çeyreklik bütçe tahsis ve gerçekleşen harcama kayıtları (budget_allocations).
+    aliases: [bütçe tahsisi, maliyet merkezi, departman bütçesi]
+    tables: [budget_allocations, cost_centers, subsidiaries]
+    lang: tr
+
+  - term: masraf formu
+    definition: Çalışanların seyahat ve operasyonel harcama geri ödeme talepleri (expense_claims).
+    aliases: [harcama formu, çalışan masrafı]
+    tables: [expense_claims, employees, cost_centers]
+    lang: tr
+
+  - term: demirbaş
+    definition: İştirak şirketlerinin aktifleştirilmiş sabit kıymet ve amortisman kayıtları (fixed_assets).
+    aliases: [sabit kıymet, amortisman]
+    tables: [fixed_assets, subsidiaries]
     lang: tr
