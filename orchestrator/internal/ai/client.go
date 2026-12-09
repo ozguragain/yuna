@@ -43,6 +43,14 @@ type Response struct {
 	ContextRefs       ContextRefs `json:"context_refs"`
 	RetrievalFallback bool        `json:"retrieval_fallback"`
 	PromptChars       int         `json:"prompt_chars"`
+	PromptVersion     string      `json:"prompt_version,omitempty"`
+	ReferenceDate     string      `json:"reference_date,omitempty"`
+	MinDistance       *float64    `json:"min_distance,omitempty"`
+	PromptTokens      *int        `json:"prompt_tokens,omitempty"`
+	CachedTokens      *int        `json:"cached_tokens,omitempty"`
+	CacheHitRatio     *float64    `json:"cache_hit_ratio,omitempty"`
+	ASTRetried        bool        `json:"ast_retried,omitempty"`
+	GuardUnknown      int         `json:"guard_unknown,omitempty"`
 	Model             Model       `json:"model"`
 	LatencyMS         int         `json:"latency_ms"`
 }

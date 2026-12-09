@@ -15,6 +15,7 @@ import (
 	"github.com/ozguragain/yuna/orchestrator/internal/ai"
 	"github.com/ozguragain/yuna/orchestrator/internal/config"
 	"github.com/ozguragain/yuna/orchestrator/internal/dbexec"
+	"github.com/ozguragain/yuna/orchestrator/internal/redact"
 )
 
 const (
@@ -34,6 +35,16 @@ type output struct {
 	ContextRefs       *ai.ContextRefs `json:"context_refs,omitempty"`
 	RetrievalFallback bool            `json:"retrieval_fallback,omitempty"`
 	PromptChars       int             `json:"prompt_chars,omitempty"`
+	PromptVersion     string          `json:"prompt_version,omitempty"`
+	ReferenceDate     string          `json:"reference_date,omitempty"`
+	MinDistance       *float64        `json:"min_distance,omitempty"`
+	PromptTokens      *int            `json:"prompt_tokens,omitempty"`
+	CachedTokens      *int            `json:"cached_tokens,omitempty"`
+	CacheHitRatio     *float64        `json:"cache_hit_ratio,omitempty"`
+	ASTRetried        bool            `json:"ast_retried,omitempty"`
+	GuardUnknown      int             `json:"guard_unknown,omitempty"`
+	PIIMaskedCount    int             `json:"pii_masked_count,omitempty"`
+	PIITypes          []string        `json:"pii_types,omitempty"`
 	Columns           []string        `json:"columns,omitempty"`
 	Rows              [][]string      `json:"rows,omitempty"`
 	RowCount          int             `json:"row_count"`
@@ -90,12 +101,33 @@ func run() int {
 	}
 	defer pool.Close()
 
-	out := output{ID: *id, Question: *question}
+	q := *question
+	out := output{ID: *id, Question: q}
 	sql := *sqlText
 	if sql == "" {
+		if cfg.PII.Mode != "off" {
+			red := redact.Text(q)
+			if red.Count > 0 {
+				out.PIIMaskedCount = red.Count
+				out.PIITypes = red.TypeStrings()
+				fmt.Fprintf(os.Stderr, "ask: pii detected mode=%s pii_masked_count=%d pii_types=%s\n",
+					cfg.PII.Mode, red.Count, red.TypesCSV())
+				if cfg.PII.Mode == "block" {
+					out.Question = red.Text
+					out.Status = "pii_blocked"
+					out.ErrorCode = "PII_BLOCKED"
+					out.ErrorMessage = "input blocked by PII policy"
+					emit(out, *asJSON)
+					return exitReject
+				}
+				q = red.Text
+				out.Question = q
+			}
+		}
+
 		client := ai.New(cfg.AI)
 		reply, err := client.Generate(ctx, ai.Request{
-			Question: *question,
+			Question: q,
 			UserContext: func() *ai.UserContext {
 				if *locale == "" {
 					return nil
@@ -131,6 +163,14 @@ func run() int {
 		out.ContextRefs = &refs
 		out.RetrievalFallback = reply.RetrievalFallback
 		out.PromptChars = reply.PromptChars
+		out.PromptVersion = reply.PromptVersion
+		out.ReferenceDate = reply.ReferenceDate
+		out.MinDistance = reply.MinDistance
+		out.PromptTokens = reply.PromptTokens
+		out.CachedTokens = reply.CachedTokens
+		out.CacheHitRatio = reply.CacheHitRatio
+		out.ASTRetried = reply.ASTRetried
+		out.GuardUnknown = reply.GuardUnknown
 		out.Model = reply.Model.Name
 		out.LatencyMS = reply.LatencyMS
 	} else {

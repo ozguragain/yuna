@@ -732,3 +732,152 @@ func TestHandlerAcksIgnoredEnvelope(t *testing.T) {
 		t.Errorf("requests count = %d, want 0", len(ids))
 	}
 }
+
+func TestHandlerRedactsPIIBeforeStoreAIAndLogs(t *testing.T) {
+	f := newFakeSlack(t)
+	c := newTestConn(t, f)
+	st, dbPath := openTestStore(t)
+
+	const rawTCKN = "10000000146"
+	const rawEmail = "test.musteri@example.invalid"
+	rawQuestion := "Ahmet Yılmaz (TC: " + rawTCKN + ", e-posta: " + rawEmail + ") toplam kaç sipariş vermiş?"
+
+	gen := &stubGenerator{
+		fn: func(_ context.Context, req ai.Request) (ai.Response, error) {
+			return ai.Response{
+				RequestID: req.RequestID,
+				SQL:       "SELECT COUNT(*) FROM orders",
+				Model:     ai.Model{Provider: "fake", Name: "fake"},
+				LatencyMS: 10,
+			}, nil
+		},
+	}
+
+	var logBuf bytes.Buffer
+	prevOut := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(prevOut) })
+
+	h := NewHandler(st, gen, NewSender(f.client()), 30*time.Second)
+	h.SetPIIMode("redact")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startConn(ctx, c, h.Bind(c))
+	waitFor(t, 2*time.Second, func() bool { return c.Snapshot().Hello == 1 })
+
+	f.sendSlashCommand(t, "env_pii_redact", 0, "C123", "U456", rawQuestion)
+	_ = f.nextAck(t, 2*time.Second)
+	post := f.nextPost(t, 2*time.Second)
+	h.Wait()
+
+	// 1. SQLite requests.question must never store raw PII.
+	ids := requestIDs(t, dbPath)
+	if len(ids) != 1 {
+		t.Fatalf("requests count = %d, want 1", len(ids))
+	}
+	row, err := st.Get(ctx, ids[0])
+	if err != nil {
+		t.Fatalf("store.Get: %v", err)
+	}
+	if strings.Contains(row.Question, rawTCKN) || strings.Contains(row.Question, rawEmail) {
+		t.Errorf("store leaked raw PII: %q", row.Question)
+	}
+	if !strings.Contains(row.Question, "[REDACTED_TCKN]") || !strings.Contains(row.Question, "[REDACTED_EMAIL]") {
+		t.Errorf("store missing placeholders: %q", row.Question)
+	}
+	if !strings.Contains(row.Question, "Ahmet Yılmaz") {
+		t.Errorf("store stripped legitimate person name: %q", row.Question)
+	}
+
+	// 2. AI client must only receive redacted text.
+	sentQ := gen.lastRequest().Question
+	if strings.Contains(sentQ, rawTCKN) || strings.Contains(sentQ, rawEmail) {
+		t.Errorf("ai.Generate leaked raw PII: %q", sentQ)
+	}
+
+	// 3. Slack channel echo must only contain redacted text.
+	if strings.Contains(post.Text, rawTCKN) || strings.Contains(post.Text, rawEmail) {
+		t.Errorf("slack post leaked raw PII: %q", post.Text)
+	}
+
+	// 4. Logs must report only counts/types, never raw PII values.
+	logs := logBuf.String()
+	if strings.Contains(logs, rawTCKN) || strings.Contains(logs, rawEmail) {
+		t.Errorf("logs leaked raw PII: %s", logs)
+	}
+	if !strings.Contains(logs, "pii_masked_count=2") || !strings.Contains(logs, "pii_types=EMAIL,TCKN") {
+		t.Errorf("logs missing PII summary: %s", logs)
+	}
+}
+
+func TestHandlerBlocksPIIInBlockMode(t *testing.T) {
+	f := newFakeSlack(t)
+	c := newTestConn(t, f)
+	st, dbPath := openTestStore(t)
+
+	gen := &stubGenerator{
+		fn: func(context.Context, ai.Request) (ai.Response, error) {
+			t.Fatal("ai.Generate must not be called when PII_MASK_MODE=block")
+			return ai.Response{}, nil
+		},
+	}
+
+	h := NewHandler(st, gen, NewSender(f.client()), 30*time.Second)
+	h.SetPIIMode("block")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startConn(ctx, c, h.Bind(c))
+	waitFor(t, 2*time.Second, func() bool { return c.Snapshot().Hello == 1 })
+
+	f.sendSlashCommand(t, "env_pii_block", 0, "C123", "U456", "TC 10000000146 siparişleri")
+	_ = f.nextAck(t, 2*time.Second)
+	post := f.nextPost(t, 2*time.Second)
+	h.Wait()
+
+	if post.Text != piiBlockedMessage {
+		t.Errorf("post = %q, want %q", post.Text, piiBlockedMessage)
+	}
+	if ids := requestIDs(t, dbPath); len(ids) != 0 {
+		t.Errorf("requests count = %d, want 0 in block mode", len(ids))
+	}
+	if gen.count() != 0 {
+		t.Errorf("ai calls = %d, want 0 in block mode", gen.count())
+	}
+}
+
+func TestHandlerPassesThroughPIIInOffMode(t *testing.T) {
+	f := newFakeSlack(t)
+	c := newTestConn(t, f)
+	st, _ := openTestStore(t)
+
+	const rawQ = "TC 10000000146 siparişleri"
+	gen := &stubGenerator{
+		fn: func(_ context.Context, req ai.Request) (ai.Response, error) {
+			return ai.Response{
+				RequestID: req.RequestID,
+				SQL:       "SELECT 1",
+				Model:     ai.Model{Provider: "fake", Name: "fake"},
+				LatencyMS: 5,
+			}, nil
+		},
+	}
+
+	h := NewHandler(st, gen, NewSender(f.client()), 30*time.Second)
+	h.SetPIIMode("off")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startConn(ctx, c, h.Bind(c))
+	waitFor(t, 2*time.Second, func() bool { return c.Snapshot().Hello == 1 })
+
+	f.sendSlashCommand(t, "env_pii_off", 0, "C123", "U456", rawQ)
+	_ = f.nextAck(t, 2*time.Second)
+	_ = f.nextPost(t, 2*time.Second)
+	h.Wait()
+
+	if got := gen.lastRequest().Question; got != rawQ {
+		t.Errorf("question = %q, want %q in off mode", got, rawQ)
+	}
+}

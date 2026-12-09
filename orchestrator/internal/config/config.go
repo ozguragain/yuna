@@ -23,7 +23,10 @@ const (
 	minTokenLength       = 16
 )
 
-var sslModes = []string{"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}
+var (
+	sslModes = []string{"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}
+	piiModes = []string{"redact", "block", "off"}
+)
 
 type Config struct {
 	Health   Health
@@ -33,6 +36,11 @@ type Config struct {
 	Slack    Slack
 	Query    Query
 	Dump     Dump
+	PII      PII
+}
+
+type PII struct {
+	Mode string
 }
 
 type Health struct{ Addr string }
@@ -132,6 +140,9 @@ func load(get func(string) (string, bool)) (Config, error) {
 			MaxRows:      e.int("QUERY_MAX_ROWS", 100),
 			MaxCellBytes: e.int("QUERY_MAX_CELL_BYTES", 32<<10),
 		},
+		PII: PII{
+			Mode: strings.ToLower(strings.TrimSpace(e.str("PII_MASK_MODE", "redact"))),
+		},
 	}
 
 	if err := errors.Join(e.errs...); err != nil {
@@ -148,7 +159,15 @@ func (c Config) Validate() error {
 	errs = append(errs, c.Slack.validate()...)
 	errs = append(errs, c.Query.validate()...)
 	errs = append(errs, c.Dump.validate()...)
+	errs = append(errs, c.PII.validate()...)
 	return errors.Join(errs...)
+}
+
+func (p PII) validate() []error {
+	if !slices.Contains(piiModes, p.Mode) {
+		return []error{fmt.Errorf("PII_MASK_MODE: %q: want one of %s", p.Mode, strings.Join(piiModes, "|"))}
+	}
+	return nil
 }
 
 func (h Health) validate() []error {

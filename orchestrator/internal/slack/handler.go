@@ -12,6 +12,7 @@ import (
 	"github.com/slack-go/slack/socketmode"
 
 	"github.com/ozguragain/yuna/orchestrator/internal/ai"
+	"github.com/ozguragain/yuna/orchestrator/internal/redact"
 	"github.com/ozguragain/yuna/orchestrator/internal/store"
 )
 
@@ -41,6 +42,7 @@ type Handler struct {
 	ai         Generator
 	poster     Poster
 	aiTimeout  time.Duration
+	piiMode    string
 	workBudget time.Duration // optional test override for workTimeout
 	now        func() time.Time
 	wg         sync.WaitGroup
@@ -56,8 +58,17 @@ func NewHandler(st *store.Store, gen Generator, poster Poster, aiTimeout time.Du
 		ai:        gen,
 		poster:    poster,
 		aiTimeout: aiTimeout,
+		piiMode:   "redact",
 		now:       time.Now,
 	}
+}
+
+// SetPIIMode configures ingress PII handling ("redact", "block", or "off").
+func (h *Handler) SetPIIMode(mode string) {
+	if mode == "" {
+		mode = "redact"
+	}
+	h.piiMode = mode
 }
 
 // Bind adapts HandleEvent to Conn.Consume for a specific connection so every
@@ -157,6 +168,19 @@ func (h *Handler) work(ctx context.Context, cmd slack.SlashCommand) {
 	if utf8.RuneCountInString(question) > maxQuestionRunes {
 		h.post(workCtx, cmd, "", questionTooLongMessage)
 		return
+	}
+
+	if h.piiMode != "off" {
+		red := redact.Text(question)
+		if red.Count > 0 {
+			log.Printf("slack pii detected user=%s team=%s mode=%s pii_masked_count=%d pii_types=%s",
+				cmd.UserID, cmd.TeamID, h.piiMode, red.Count, red.TypesCSV())
+			if h.piiMode == "block" {
+				h.post(workCtx, cmd, "", piiBlockedMessage)
+				return
+			}
+			question = red.Text
+		}
 	}
 
 	req, err := h.store.Create(workCtx, store.NewRequest{

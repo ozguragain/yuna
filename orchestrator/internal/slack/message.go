@@ -24,6 +24,7 @@ const (
 
 	emptyQuestionMessage   = "Soru yaz: `/ask 2025'te en çok satan 5 ürün?`"
 	questionTooLongMessage = "Soru en fazla 500 karakter olabilir."
+	piiBlockedMessage      = "Soruda kişisel veri (PII) tespit edildi; güvenlik politikası gereği işlenmedi. Kişisel bilgileri çıkarıp tekrar dene."
 	notInChannelMessage    = "Bu kanalda değilim. Önce `/invite @yuna` ile beni kanala davet et."
 	exampleQuestionHint    = `Örnek: "2025 Haziran'da en çok satan 5 ürün?"`
 )
@@ -165,7 +166,7 @@ func errorMessage(question, reqID string, err error) string {
 				fmt.Sprintf("*%s*\nModel geçerli SQL üretmedi, soruyu somutlaştır. · `%s`", q, reqID),
 				maxMessageRunes,
 			)
-		case "LLM_UNAVAILABLE", "LLM_TIMEOUT":
+		case "LLM_UNAVAILABLE", "LLM_TIMEOUT", "RETRIEVAL_UNAVAILABLE":
 			return truncateMessage(
 				fmt.Sprintf("*%s*\nModel yanıt vermedi, birazdan tekrar dene. · `%s`", q, reqID),
 				maxMessageRunes,

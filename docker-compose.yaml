@@ -88,6 +88,7 @@ services:
       SQLITE_PATH: /var/lib/orchestrator/state.db
       SLACK_BOT_TOKEN: ${SLACK_BOT_TOKEN:-}
       SLACK_APP_TOKEN: ${SLACK_APP_TOKEN:-}
+      PII_MASK_MODE: ${PII_MASK_MODE:-redact}
       TZ: Europe/Istanbul
     volumes:
       - orchestrator-state:/var/lib/orchestrator

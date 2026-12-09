@@ -86,6 +86,9 @@ func TestDefaults(t *testing.T) {
 	if cfg.Slack.Enabled() {
 		t.Error("Slack.Enabled() = true, want false without tokens")
 	}
+	if got, want := cfg.PII.Mode, "redact"; got != want {
+		t.Errorf("PII.Mode = %q, want %q", got, want)
+	}
 }
 
 func TestEmptyValueUsesDefault(t *testing.T) {
@@ -123,6 +126,7 @@ func TestInvalidValue(t *testing.T) {
 		{"QUERY_TIMEOUT", "15s", "QUERY_TIMEOUT"},
 		{"QUERY_MAX_ROWS", "0", "QUERY_MAX_ROWS"},
 		{"QUERY_MAX_CELL_BYTES", "0", "QUERY_MAX_CELL_BYTES"},
+		{"PII_MASK_MODE", "mask", "PII_MASK_MODE"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.key+"="+tc.value, func(t *testing.T) {

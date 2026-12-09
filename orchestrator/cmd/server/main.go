@@ -101,6 +101,7 @@ func run(ctx context.Context, cfg config.Config, ready chan<- string) error {
 		)
 		sender := yunaslack.NewSender(api)
 		handler = yunaslack.NewHandler(st, aiClient, sender, cfg.AI.Timeout)
+		handler.SetPIIMode(cfg.PII.Mode)
 
 		conn1 := yunaslack.New(api, "conn-1")
 		conn2 := yunaslack.New(api, "conn-2")
