@@ -39,6 +39,9 @@ def main(argv: list[str] | None = None) -> int:
     examples = read_examples(args.examples or settings.examples_path)
     store = target(shared_client(settings), "examples", reset=args.reset)
 
+    # Embed ONLY the natural-language question; keep the formatted Q/SQL pair in documents
+    # and the raw SQL in metadata so SQL syntax noise does not distort retrieval distances.
+    questions = [entry["question"].strip() for entry in examples]
     documents = [
         f"Q: {entry['question'].strip()}\nSQL:\n{entry['sql'].strip().rstrip(';')}"
         for entry in examples
@@ -47,12 +50,19 @@ def main(argv: list[str] | None = None) -> int:
         store,
         ids=[f"ex_{index:04d}" for index in range(1, len(examples) + 1)],
         documents=documents,
-        metadatas=[metadata(kind="example", origin="seed") for _ in examples],
-        embeddings=embed(documents),
+        metadatas=[
+            metadata(
+                kind="example",
+                origin="seed",
+                lang=str(entry.get("lang") or "tr").lower(),
+                extra={"sql": entry["sql"].strip().rstrip(";")},
+            )
+            for entry in examples
+        ],
+        embeddings=embed(questions),
+        prune_prefix="ex_",
     )
 
-    # Without this file `RETRIEVAL_MODE=full` would silently measure the same thing
-    # as `ddl`, which is the most expensive failure mode in this week's matrix.
     if count != len(examples):
         print(f"FAIL: examples holds {count}, file has {len(examples)}", file=sys.stderr)
         return 1

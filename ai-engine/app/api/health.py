@@ -31,12 +31,12 @@ def healthz(request: Request) -> HealthResponse:
         llm = "down"
 
     settings = request.app.state.settings
-    if settings.retrieval_mode == "flat":
+    if settings.retrieval_mode in ("flat", "canonical_full"):
         chroma = "disabled"
     else:
         chroma = "up" if heartbeat(settings, timeout_s=HEALTH_TIMEOUT_S) else "down"
         if chroma == "down":
-            log.warning("health: chroma down; requests fall back to the flat schema")
+            log.warning("health: chroma down; requests fall back to canonical_full")
 
     return HealthResponse(
         status="ok" if llm == "up" and chroma in ("up", "disabled") else "degraded",

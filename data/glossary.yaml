@@ -1,104 +1,121 @@
 # Şema sözlüğü — Türkçe iş terimleri.
-# Embed metni "term — definition" (sorgu da Türkçe, model çok dilli).
-# `aliases` yalnız insan içindir, embedding'e girmez; `tables` retrieval'ın
-# ikinci tablo yoludur: eşleşen terim bu tabloları bağlama ekler.
+# Embed metni: "{term} ({aliases}) — {definition}" (aliases varsa).
+# `sql_hint` embedding'e girmez; yalnız GLOSSARY_SQL_HINTS=true ablasyon kolunda prompt'a eklenir.
+# Negatif "cevaplanamaz" tuzak maddeleri burada tutulmaz; şema dışı reddi prompt kuralları ve şema sınırı yönetir.
 terms:
   - term: teslim edilen sipariş
-    definition: shipments.delivered_at dolu olan siparişler; sipariş tutarı orders.total_amount'tır.
-    aliases: [kargolanan sipariş, teslim edilmiş sipariş]
+    definition: shipments.delivered_at dolu olan ve iptal edilmemiş siparişler; sipariş tutarı orders.total_amount'tır.
+    aliases: [kargolanan sipariş, teslim edilmiş sipariş, teslimat]
     tables: [shipments, orders]
+    sql_hint: "JOIN shipments s ON s.order_id = o.id WHERE s.delivered_at IS NOT NULL AND o.status <> 'cancelled'"
+    lang: tr
 
   - term: ciro
-    definition: Sipariş tutarlarının toplamı, orders.total_amount; kategori kırılımı için order_items.quantity * order_items.unit_price.
-    aliases: [hasılat, gelir]
+    definition: İptal edilmeyen sipariş tutarlarının toplamı (orders.total_amount); kategori kırılımı için order_items.quantity * order_items.unit_price kullanılır.
+    aliases: [hasılat, gelir, satış tutarı]
     tables: [orders, order_items]
+    sql_hint: "WHERE o.status <> 'cancelled'; kategori kırılımında SUM(oi.quantity * oi.unit_price)"
+    lang: tr
 
   - term: aktif müşteri
-    definition: Son 12 ayda en az bir siparişi olan müşteri; customers ile orders join edilir.
+    definition: Referans tarihten geriye son 12 ayda en az bir siparişi olan müşteri; customers ile orders join edilir.
     aliases: [çalışan müşteri]
     tables: [customers, orders]
+    sql_hint: "COUNT(DISTINCT o.customer_id) WHERE o.order_date >= DATE '<today-12m>' AND o.order_date < DATE '<today+1d>'"
+    lang: tr
 
   - term: iade oranı
-    definition: İade edilen sipariş kalemi adedinin satılan adede oranı; returns ile order_items.
-    aliases: [geri dönüş oranı]
-    tables: [returns, order_items]
+    definition: İade edilen sipariş sayısının toplam iptal edilmemiş sipariş sayısına oranı; returns tablosu sipariş düzeyindedir (order_id), ürün düzeyinde iade kolonu yoktur.
+    aliases: [geri dönüş oranı, iade yüzdesi]
+    tables: [returns, orders]
+    sql_hint: "LEFT JOIN returns r ON r.order_id = o.id WHERE o.status <> 'cancelled'"
+    lang: tr
 
   - term: stok
-    definition: Ürün başına depodaki güncel adet, inventory.quantity; ürün adı products.name.
-    aliases: [envanter, depo mevcudu]
+    definition: Ürün başına depodaki güncel adet, inventory.quantity; ürün adı products.name, depo adı inventory.warehouse.
+    aliases: [envanter, depo mevcudu, depo stoku]
     tables: [inventory, products]
+    lang: tr
 
   - term: tedarikçi
-    definition: Satın alma yapılan firma; suppliers.name, purchases üzerinden ürüne bağlanır.
-    aliases: [satıcı firma]
+    definition: Satın alma yapılan firma; suppliers.name, purchases üzerinden ürüne (products) bağlanır.
+    aliases: [satıcı firma, tedarikçi firma]
     tables: [suppliers, purchases]
+    lang: tr
 
   - term: vadesi geçen fatura
-    definition: invoices.due_at geçmiş ve invoices.status ödenmemiş faturalar; tutar invoices.total_amount.
-    aliases: [gecikmiş fatura, ödenmemiş fatura]
+    definition: invoices.status = 'overdue' olan faturalar; fatura tutarı invoices.total_amount.
+    aliases: [gecikmiş fatura, ödenmemiş fatura, vadesi geçmiş fatura]
     tables: [invoices]
+    sql_hint: "WHERE i.status = 'overdue'"
+    lang: tr
 
   - term: en iyi müşteri
-    definition: Varsayılan ölçüt toplam sipariş tutarıdır (orders.total_amount toplamı); adet istenirse sipariş sayısı kullanılır.
+    definition: Varsayılan ölçüt iptal edilmemiş toplam sipariş tutarıdır (orders.total_amount toplamı); ilk 10 müşteri azalan sırayla listelenir.
     aliases: [en çok harcayan müşteri, en değerli müşteri]
     tables: [customers, orders]
+    sql_hint: "WHERE o.status <> 'cancelled' GROUP BY c.full_name ORDER BY SUM(o.total_amount) DESC LIMIT 10"
+    lang: tr
 
   - term: satışlar nasıl gidiyor
-    definition: Varsayılan dönem içinde bulunulan takvim yılıdır (2025); ölçüt orders.total_amount toplamı ve sipariş adedi.
+    definition: Varsayılan dönem içinde bulunulan takvim yılıdır (Today yılı); ölçüt iptal edilmemiş orders.total_amount toplamı ve sipariş adedidir.
     aliases: [satış özeti, satış performansı]
     tables: [orders]
+    sql_hint: "SELECT SUM(o.total_amount), COUNT(*) FROM orders o WHERE o.status <> 'cancelled' AND o.order_date >= DATE '<year>-01-01' AND o.order_date < DATE '<next_year>-01-01'"
+    lang: tr
 
   - term: ödeme yöntemi
-    definition: payments.method dağılımı; tutar payments.amount, başarısız ödemeler payments.status.
-    aliases: [ödeme tipi, kart mı nakit mi]
+    definition: payments.method dağılımı (credit_card, debit_card, bank_transfer, cash); toplam ödeme tutarlarında varsayılan olarak payments.status = 'success' filtrelenir, başarısız ödemeler payments.status = 'failed' ile bulunur.
+    aliases: [ödeme tipi, kart mı nakit mi, ödeme kanalı]
     tables: [payments]
+    sql_hint: "WHERE p.status = 'success' (başarısız ödemeler sorulduğunda p.status = 'failed')"
+    lang: tr
 
   - term: satın alma
     definition: Tedarikçiden alınan ürün hareketi; purchases.quantity ve purchases.unit_cost, tarih purchases.purchased_at.
     aliases: [alım, tedarik]
     tables: [purchases, suppliers]
+    lang: tr
 
   - term: ürün kategorisi
-    definition: products.category_id ile categories.name; kategori cirosu order_items üzerinden hesaplanır.
+    definition: products.category_id ile categories.name; kategori cirosu order_items ve orders üzerinden hesaplanır.
     aliases: [kategori, ürün grubu]
     tables: [categories, products, order_items]
+    lang: tr
 
   - term: sipariş kalemi
     definition: Bir siparişteki tek ürün satırı; order_items.quantity, order_items.unit_price.
     aliases: [sepet satırı, kalem]
     tables: [order_items]
+    lang: tr
 
   - term: sevkiyat
-    definition: Siparişin kargo hareketi; shipments.carrier, shipments.shipped_at, shipments.delivered_at, shipments.status.
-    aliases: [kargo, gönderi]
+    definition: Siparişin kargo hareketi; shipments.carrier (kargo firması), shipments.shipped_at, shipments.delivered_at, shipments.status (preparing, in_transit, delivered, returned).
+    aliases: [kargo, kargo firması, gönderi, gönderim]
     tables: [shipments]
+    lang: tr
 
   - term: fatura
-    definition: Sipariş için kesilen invoice kaydı; invoices.invoice_number, invoices.total_amount, invoices.issued_at.
-    aliases: [fatura kesimi]
+    definition: Sipariş için kesilen fatura (invoice) kaydı; invoices.invoice_number, invoices.total_amount, invoices.issued_at, invoices.due_at, invoices.status (issued, paid, overdue, cancelled).
+    aliases: [fatura kesimi, invoice, faturalar]
     tables: [invoices]
+    sql_hint: "WHERE i.status <> 'cancelled'"
+    lang: tr
 
   - term: çalışan
     definition: employees tablosundaki kişi; employees.department, employees.title, employees.hire_date.
     aliases: [personel, eleman]
     tables: [employees]
+    lang: tr
 
   - term: departman
-    definition: employees.department dağılımı; yönetici hiyerarşisi employees.manager_id self-join'idir.
+    definition: employees.department dağılımı; yönetici hiyerarşisi employees.manager_id LEFT JOIN self-join'idir.
     aliases: [birim, bölüm]
     tables: [employees]
+    lang: tr
 
   - term: denetim kaydı
     definition: audit_trail; kim neyi ne zaman değiştirdi. Operasyonel kayıt, analitik sorularda kullanılmaz.
     aliases: [audit log, işlem kaydı]
     tables: [audit_trail]
-
-  - term: tedarikçi sözleşmesi
-    definition: Şemada sözleşme tablosu veya sözleşme tutarı kolonu yok; bu soru cevaplanamaz.
-    aliases: [sözleşme bedeli, ihale]
-    tables: []
-
-  - term: risk skoru
-    definition: Şemada risk skoru, kredi notu veya skor kolonu yok; bu soru cevaplanamaz.
-    aliases: [kredi notu, skor]
-    tables: []
+    lang: tr

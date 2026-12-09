@@ -79,3 +79,17 @@ def test_a_live_chroma_keeps_the_status_ok(client: TestClient, monkeypatch) -> N
     body = client.get("/healthz").json()
 
     assert (body["status"], body["chroma"], body["retrieval_mode"]) == ("ok", "up", "ddl")
+
+
+def test_canonical_full_reports_chroma_disabled_and_ok(client: TestClient) -> None:
+    client.app.state.settings = Settings(
+        ai_internal_token="t" * 32, llm_mode="fake", retrieval_mode="canonical_full"
+    )
+
+    body = client.get("/healthz").json()
+
+    assert (body["status"], body["chroma"], body["retrieval_mode"]) == (
+        "ok",
+        "disabled",
+        "canonical_full",
+    )

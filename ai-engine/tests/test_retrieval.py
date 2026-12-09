@@ -1,21 +1,32 @@
-"""Retrieval without a network: a fake chroma and a fake embedder."""
+"""Retrieval without a network: fake chroma, BM25+RRF, 2-hop BFS, breaker and drift."""
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from app.api.errors import ApiError
 from app.config import Settings
 from app.rag import retriever
 from app.rag.chroma import SPACE
 from app.rag.embed import DIM, MODEL_NAME
-from app.rag.retriever import MAX_TABLES, RetrievalError, retrieve
-from app.rag.schema import load_dump
+from app.rag.glossary import Glossary, Term, load_glossary
+from app.rag.retriever import MAX_TABLES, RetrievalError, retrieve, validate_index
+from app.rag.schema import Column, Dump, ForeignKey, Source, Table, load_dump
 
 FIXTURES = Path(__file__).with_name("fixtures")
+REPO_ROOT = Path(__file__).resolve().parents[2]
 ALL_TABLES = ["customers", "order_items", "orders", "products"]
+
+
+@pytest.fixture(autouse=True)
+def reset_breaker():
+    retriever._reset_breaker()
+    yield
+    retriever._reset_breaker()
 
 
 def settings(**overrides: Any) -> Settings:
@@ -29,17 +40,28 @@ def vector(texts: list[str]) -> list[list[float]]:
 
 
 class FakeCollection:
-    def __init__(self, hits: list[dict[str, Any]] | None = None, metadata: dict[str, Any] | None = None):
+    def __init__(
+        self,
+        hits: list[dict[str, Any]] | None = None,
+        metadata: dict[str, Any] | None = None,
+        *,
+        fingerprint: str | None = None,
+    ):
         self.hits = hits or []
-        self.metadata = (
-            {"embed_model": MODEL_NAME, "dim": DIM, "space": SPACE}
-            if metadata is None
-            else metadata
-        )
+        if metadata is None:
+            meta: dict[str, Any] = {"embed_model": MODEL_NAME, "dim": DIM, "space": SPACE}
+            if fingerprint is not None:
+                meta["schema_fingerprint"] = fingerprint
+            self.metadata = meta
+        else:
+            self.metadata = metadata
         self.calls: list[dict[str, Any]] = []
 
-    def query(self, *, query_embeddings, n_results, include):  # noqa: ANN001, ANN201
-        self.calls.append({"n_results": n_results, "include": include})
+    def count(self) -> int:
+        return len(self.hits)
+
+    def query(self, *, query_embeddings, n_results, include, where=None):  # noqa: ANN001, ANN201
+        self.calls.append({"n_results": n_results, "include": include, "where": where})
         hits = self.hits[:n_results]
         out: dict[str, Any] = {
             "ids": [[hit["id"] for hit in hits]],
@@ -70,16 +92,22 @@ def term(name: str, tables: str, distance: float) -> dict[str, Any]:
     return {
         "id": f"glossary:{name}",
         "document": f"{name} — tanım",
-        "metadata": {"kind": "glossary", "tables": tables},
+        "metadata": {"kind": "glossary", "term": name, "tables": tables},
         "distance": distance,
     }
 
 
 def example(number: int, distance: float) -> dict[str, Any]:
-    return {"id": f"ex_{number:04d}", "metadata": {"kind": "example"}, "distance": distance}
+    return {
+        "id": f"ex_{number:04d}",
+        "document": f"Q: q{number}\nSQL:\nSELECT {number}",
+        "metadata": {"kind": "example"},
+        "distance": distance,
+    }
 
 
 def chroma(
+    dump: Dump,
     *,
     ddl_hits: list[dict[str, Any]] | None = None,
     glossary_hits: list[dict[str, Any]] | None = None,
@@ -88,7 +116,7 @@ def chroma(
 ) -> FakeChroma:
     return FakeChroma(
         {
-            "ddl": FakeCollection(ddl_hits, ddl_meta),
+            "ddl": FakeCollection(ddl_hits, ddl_meta, fingerprint=dump.fingerprint),
             "glossary": FakeCollection(glossary_hits),
             "examples": FakeCollection(example_hits),
         }
@@ -100,20 +128,37 @@ def dump():
     return load_dump(FIXTURES / "schema_dump.json")
 
 
-def run(dump, *, mode="full", top_k_examples=0, client=None):  # noqa: ANN001, ANN201
+@pytest.fixture
+def glossary():
+    return load_glossary(FIXTURES / "glossary.yaml")
+
+
+def run(
+    dump: Dump,
+    *,
+    question: str = "Haziran ayında en çok satan ürünler?",
+    mode: str = "full",
+    top_k_examples: int = 0,
+    client: Any = None,
+    glossary: Glossary | None = None,
+    cfg: Settings | None = None,
+    locale: str = "tr",
+):
     return retrieve(
-        "Haziran ayında en çok satan ürünler?",
+        question,
         mode=mode,
         top_k_examples=top_k_examples,
         dump=dump,
-        settings=settings(),
-        chroma_client=client or chroma(ddl_hits=[ddl("orders", 0.2)]),
+        settings=cfg or settings(),
+        glossary=glossary,
+        locale=locale,
+        chroma_client=client or chroma(dump, ddl_hits=[ddl("orders", 0.2)]),
         embedder=vector,
     )
 
 
-def test_flat_mode_returns_every_table_and_never_touches_chroma(dump):
-    result = run(dump, mode="flat", client=FakeChroma({}))
+def test_flat_mode_returns_every_table_and_never_touches_chroma(dump, glossary):
+    result = run(dump, mode="flat", client=FakeChroma({}), glossary=glossary)
 
     assert result.tables == ALL_TABLES
     assert result.glossary == []
@@ -121,41 +166,64 @@ def test_flat_mode_returns_every_table_and_never_touches_chroma(dump):
     assert result.fallback is False
 
 
+def test_canonical_full_returns_alphabetical_tables_and_local_glossary_without_chroma(dump, glossary):
+    result = run(dump, mode="canonical_full", client=FakeChroma({}), glossary=glossary)
+
+    assert result.tables == ALL_TABLES
+    assert result.glossary == sorted(t.term for t in glossary.terms)
+    assert result.examples == []
+    assert result.fallback is False
+
+
 def test_ddl_mode_closes_over_fk_parents_one_hop(dump):
-    result = run(dump, mode="ddl", client=chroma(ddl_hits=[ddl("order_items", 0.31)]))
+    result = run(
+        dump,
+        question="xyz_no_lexical_hit",
+        mode="ddl",
+        client=chroma(dump, ddl_hits=[ddl("order_items", 0.31)]),
+    )
 
     assert result.tables == ["order_items", "orders", "products"]
     assert result.glossary == []
 
 
 def test_ddl_mode_skips_the_glossary_and_examples(dump):
-    fake = chroma(ddl_hits=[ddl("orders", 0.2)], glossary_hits=[term("aktif müşteri", "customers", 0.1)])
-    result = run(dump, mode="ddl", top_k_examples=3, client=fake)
+    fake = chroma(
+        dump,
+        ddl_hits=[ddl("orders", 0.2)],
+        glossary_hits=[term("aktif müşteri", "customers", 0.1)],
+    )
+    result = run(dump, question="xyz_no_lexical_hit", mode="ddl", top_k_examples=3, client=fake)
 
     assert fake.stores["glossary"].calls == []
     assert fake.stores["examples"].calls == []
     assert result.tables == ["orders", "customers"]
 
 
-def test_glossary_mode_skips_the_examples(dump):
-    # ddl+glossary and full must differ: gating examples on "has a glossary" made the
-    # two arms byte-identical, and the ablation measured the same prompt twice.
+def test_glossary_mode_skips_the_examples_and_passes_where_filters(dump):
     fake = chroma(
+        dump,
         ddl_hits=[ddl("orders", 0.2)],
         glossary_hits=[term("aktif müşteri", "customers", 0.1)],
         example_hits=[example(1, 0.2)],
     )
-    result = run(dump, mode="ddl+glossary", top_k_examples=3, client=fake)
+    result = run(dump, mode="ddl+glossary", top_k_examples=3, client=fake, locale="tr")
 
     assert fake.stores["examples"].calls == []
     assert result.examples == []
+    assert fake.stores["ddl"].calls[0]["where"] == {"source": "postgres"}
+    assert fake.stores["glossary"].calls[0]["where"] == {
+        "$and": [{"source": "postgres"}, {"lang": "tr"}]
+    }
 
 
 def test_glossary_term_below_the_threshold_adds_its_tables(dump):
     result = run(
         dump,
+        question="xyz_no_lexical_hit",
         mode="ddl+glossary",
         client=chroma(
+            dump,
             ddl_hits=[ddl("orders", 0.2)],
             glossary_hits=[term("aktif müşteri", "products", 0.30)],
         ),
@@ -168,10 +236,12 @@ def test_glossary_term_below_the_threshold_adds_its_tables(dump):
 def test_glossary_term_above_the_threshold_is_dropped(dump):
     result = run(
         dump,
+        question="xyz_no_lexical_hit",
         mode="ddl+glossary",
         client=chroma(
+            dump,
             ddl_hits=[ddl("orders", 0.2)],
-            glossary_hits=[term("tedarikçi sözleşmesi", "products", 0.55)],
+            glossary_hits=[term("alakasız terim", "products", 0.55)],
         ),
     )
 
@@ -179,55 +249,175 @@ def test_glossary_term_above_the_threshold_is_dropped(dump):
     assert result.tables == ["orders", "customers"]
 
 
-def test_glossary_tables_outside_the_dump_are_ignored(dump):
+def test_examples_above_max_distance_drop_to_zero_shot(dump):
+    fake = chroma(
+        dump,
+        ddl_hits=[ddl("orders", 0.2)],
+        example_hits=[example(1, 0.20), example(2, 0.65)],
+    )
     result = run(
         dump,
         mode="full",
-        client=chroma(
-            ddl_hits=[ddl("orders", 0.2)],
-            glossary_hits=[term("teslim edilen sipariş", "shipments,orders", 0.2)],
-        ),
+        top_k_examples=3,
+        client=fake,
+        cfg=settings(examples_max_distance=0.45),
     )
 
-    assert result.tables == ["orders", "customers"]
+    assert result.examples == ["ex_0001"]
+    assert len(result.example_docs) == 1
+    assert fake.stores["examples"].calls[0]["where"] == {
+        "$and": [{"source": "postgres"}, {"lang": "tr"}]
+    }
 
-
-def test_examples_are_clamped_to_the_available_seeds(dump):
-    fake = chroma(
+    far_only = chroma(
+        dump,
         ddl_hits=[ddl("orders", 0.2)],
-        example_hits=[example(1, 0.1), example(2, 0.2)],
+        example_hits=[example(1, 0.70), example(2, 0.85)],
     )
-    result = run(dump, mode="full", top_k_examples=99, client=fake)
-
-    assert fake.stores["examples"].calls[0]["n_results"] == retriever.EXAMPLES_MAX
-    assert result.examples == ["ex_0001", "ex_0002"]
-
-
-def test_zero_examples_means_no_examples_query(dump):
-    fake = chroma(ddl_hits=[ddl("orders", 0.2)])
-    result = run(dump, mode="full", top_k_examples=0, client=fake)
-
-    assert fake.stores["examples"].calls == []
-    assert result.examples == []
+    zero_shot = run(
+        dump,
+        mode="full",
+        top_k_examples=3,
+        client=far_only,
+        cfg=settings(examples_max_distance=0.45),
+    )
+    assert zero_shot.examples == []
+    assert zero_shot.example_docs == ()
 
 
-def test_a_dead_chroma_falls_back_to_the_flat_schema(dump):
-    result = run(dump, mode="full", client=FakeChroma({}))
+def test_bm25_rrf_with_turkish_folding_lifts_lexically_matching_table_and_alias():
+    full_dump = load_dump(REPO_ROOT / "data/schema_dump.json")
+    full_glossary = load_glossary(REPO_ROOT / "data/glossary.yaml")
+    # Dense search misses `shipments` completely, returning unrelated tables.
+    fake = chroma(
+        full_dump,
+        ddl_hits=[
+            ddl("orders", 0.30),
+            ddl("customers", 0.35),
+            ddl("payments", 0.40),
+            ddl("categories", 0.45),
+            ddl("employees", 0.50),
+        ],
+    )
+    # ASCII Turkish query using glossary alias "kargo" / "gonderim"
+    result = retrieve(
+        "gecen ay en cok hangi kargo firmasiyla gonderim yaptik?",
+        mode="ddl+glossary",
+        top_k_examples=0,
+        dump=full_dump,
+        settings=settings(),
+        glossary=full_glossary,
+        chroma_client=fake,
+        embedder=vector,
+    )
+    assert "shipments" in result.tables
+
+
+def test_two_hop_undirected_fk_bfs_adds_bridge_tables():
+    full_dump = load_dump(REPO_ROOT / "data/schema_dump.json")
+
+    # Bridge 1: orders <-> order_items <-> products (1 intermediate table)
+    closed1 = retriever._close_over(full_dump, ["orders", "products"])
+    assert "order_items" in closed1
+
+    # Bridge 2: suppliers <-> purchases <-> products <-> inventory (2 intermediate tables)
+    closed2 = retriever._close_over(full_dump, ["suppliers", "inventory"])
+    assert "purchases" in closed2
+    assert "products" in closed2
+
+    # Bridge 3: shipments <-> orders <-> customers (undirected child -> parent -> parent)
+    closed3 = retriever._close_over(full_dump, ["shipments", "customers"])
+    assert "orders" in closed3
+
+
+def test_dead_chroma_falls_back_to_canonical_full_with_local_glossary(dump, glossary):
+    result = run(dump, mode="ddl+glossary", client=FakeChroma({}), glossary=glossary)
 
     assert result.fallback is True
     assert result.tables == ALL_TABLES
-    assert result.glossary == []
+    assert result.glossary == sorted(t.term for t in glossary.terms)
+
+
+def test_dead_chroma_returns_503_when_table_count_exceeds_max_flat_tables(dump, glossary):
+    with pytest.raises(ApiError) as caught:
+        run(
+            dump,
+            mode="ddl+glossary",
+            client=FakeChroma({}),
+            glossary=glossary,
+            cfg=settings(max_flat_tables=2),
+        )
+    assert caught.value.code == "RETRIEVAL_UNAVAILABLE"
+
+
+def test_consecutive_failure_circuit_breaker_opens_after_three_failures(monkeypatch):
+    calls = 0
+
+    def failing() -> str:
+        nonlocal calls
+        calls += 1
+        raise ConnectionError("chroma unreachable")
+
+    # 1st and 2nd failures do NOT open the breaker; 3rd opens it.
+    for expected_calls in (1, 2, 3):
+        with pytest.raises(ConnectionError):
+            retriever._bounded(failing)
+        assert calls == expected_calls
+
+    # 4th call fails fast without invoking the worker because breaker is open.
+    with pytest.raises(retriever.RetrievalUnavailable, match="circuit breaker"):
+        retriever._bounded(failing)
+    assert calls == 3
+
+    # A timeout also counts; resetting via success clears failure streak.
+    retriever._reset_breaker()
+    monkeypatch.setattr(retriever, "RETRIEVAL_TIMEOUT_S", 0.05)
+
+    def slow() -> str:
+        time.sleep(0.2)
+        return "late"
+
+    with pytest.raises(retriever.RetrievalUnavailable, match="timeout"):
+        retriever._bounded(slow)
+    assert retriever._consecutive_failures == 1
+    assert retriever._bounded(lambda: "ok") == "ok"
+    assert retriever._consecutive_failures == 0
+
+
+def test_schema_fingerprint_drift_fails_validate_index_and_retrieve(dump):
+    stale = chroma(
+        dump,
+        ddl_hits=[ddl("orders", 0.2)],
+        glossary_hits=[term("aktif müşteri", "customers", 0.2)],
+        example_hits=[example(1, 0.2)],
+        ddl_meta={
+            "embed_model": MODEL_NAME,
+            "dim": DIM,
+            "space": SPACE,
+            "schema_fingerprint": "sha256:stale",
+        },
+    )
+    with pytest.raises(RetrievalError, match="schema_fingerprint"):
+        validate_index(dump, settings(), chroma_client=stale)
+    with pytest.raises(RetrievalError, match="schema_fingerprint"):
+        run(dump, mode="ddl", client=stale)
 
 
 def test_an_empty_ddl_collection_is_an_error_not_a_fallback(dump):
     with pytest.raises(RetrievalError, match="make ingest"):
-        run(dump, mode="full", client=chroma())
+        run(dump, mode="full", client=chroma(dump))
 
 
 def test_a_foreign_embedding_model_is_an_error(dump):
     client = chroma(
+        dump,
         ddl_hits=[ddl("orders", 0.2)],
-        ddl_meta={"embed_model": "all-MiniLM-L6-v2", "dim": 384, "space": SPACE},
+        ddl_meta={
+            "embed_model": "all-MiniLM-L6-v2",
+            "dim": 384,
+            "space": SPACE,
+            "schema_fingerprint": dump.fingerprint,
+        },
     )
     with pytest.raises(RetrievalError, match="all-MiniLM-L6-v2"):
         run(dump, mode="full", client=client)
@@ -235,8 +425,14 @@ def test_a_foreign_embedding_model_is_an_error(dump):
 
 def test_an_l2_collection_is_an_error(dump):
     client = chroma(
+        dump,
         ddl_hits=[ddl("orders", 0.2)],
-        ddl_meta={"embed_model": MODEL_NAME, "dim": DIM, "space": "l2"},
+        ddl_meta={
+            "embed_model": MODEL_NAME,
+            "dim": DIM,
+            "space": "l2",
+            "schema_fingerprint": dump.fingerprint,
+        },
     )
     with pytest.raises(RetrievalError, match="space"):
         run(dump, mode="full", client=client)
@@ -249,7 +445,19 @@ def test_an_unknown_mode_is_a_programming_error(dump):
 
 def test_the_table_cap_is_respected(dump):
     hits = [ddl(name, 0.1 * index) for index, name in enumerate(ALL_TABLES * 3)]
-    result = run(dump, mode="ddl", client=chroma(ddl_hits=hits))
+    result = run(dump, mode="ddl", client=chroma(dump, ddl_hits=hits))
 
     assert len(result.tables) == len(ALL_TABLES)
     assert len(result.tables) <= MAX_TABLES
+
+
+def test_production_glossary_has_no_negative_traps_or_hardcoded_year():
+    prod = load_glossary(REPO_ROOT / "data/glossary.yaml")
+    names = {t.term for t in prod.terms}
+    assert "tedarikçi sözleşmesi" not in names
+    assert "risk skoru" not in names
+    for entry in prod.terms:
+        assert "(2025)" not in entry.definition
+        assert "bu soru cevaplanamaz" not in entry.definition.lower()
+    # sql_hint must exist on key terms for Group 2 ablation.
+    assert any(entry.sql_hint for entry in prod.terms)

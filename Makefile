@@ -38,8 +38,9 @@ test-ai:
 	cd ai-engine && .venv/bin/pytest
 
 # One-shot write, not a service: the running orchestrator has no /data write access.
+# --no-deps breaks the chicken-and-egg cycle when ai-engine refuses to boot before ingest.
 dump-schema:
-	$(COMPOSE) run --rm -v "$(CURDIR)/data:/data" --entrypoint /app/schemadump orchestrator
+	$(COMPOSE) run --rm --no-deps -v "$(CURDIR)/data:/data" --entrypoint /app/schemadump orchestrator
 
 check-dump:
 	ai-engine/.venv/bin/python ai-engine/scripts/check_dump.py
