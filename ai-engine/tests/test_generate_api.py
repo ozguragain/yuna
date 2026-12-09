@@ -1,31 +1,67 @@
-"""POST /v1/sql/generate: one test per response path in ERROR_STATUS."""
+"""POST /v1/sql/generate: response paths, AST micro-retry boundary, and zero-PII telemetry."""
 
 from __future__ import annotations
 
+import json
+import logging
+
+import pytest
 from fastapi.testclient import TestClient
 
-from app.llm.base import LLMError
+from app.config import get_settings
+from app.llm.base import Completion, LLMError
+from app.main import app
 
 from conftest import AUTH, BODY, Script
 
 
 def _answer(sql: str) -> str:
-    return f'{{"can_answer": true, "sql": "{sql}", "explanation": "ok"}}'
+    return json.dumps({"can_answer": True, "sql": sql, "explanation": "ok"})
 
 
-def test_generates_sql(client: TestClient) -> None:
-    reply = client.post("/v1/sql/generate", json=BODY, headers=AUTH)
+def test_generates_sql_with_telemetry(client: TestClient, script: Script, caplog) -> None:
+    script(
+        Completion(
+            text=_answer("SELECT id FROM orders"),
+            provider="fake",
+            model="fake-model",
+            prompt_tokens=1000,
+            cached_tokens=800,
+            completion_tokens=40,
+        )
+    )
+    with caplog.at_level(logging.INFO, logger="app.api.generate"):
+        reply = client.post("/v1/sql/generate", json=BODY, headers=AUTH)
 
     assert reply.status_code == 200
     body = reply.json()
-    assert body["sql"] == "SELECT 1 AS ok"
+    assert body["sql"] == "SELECT id FROM orders"
     assert body["request_id"] == BODY["request_id"]
-    assert body["model"] == {"provider": "fake", "name": "fake"}
+    assert body["model"] == {"provider": "fake", "name": "fake-model"}
     assert body["latency_ms"] >= 0
     assert set(body["context_refs"]) == {"glossary", "tables", "examples"}
     # RETRIEVAL_MODE=flat in the tests: every table is in scope, nothing is retrieved.
     assert body["context_refs"]["tables"] == ["customers", "order_items", "orders", "products"]
     assert body["context_refs"]["glossary"] == []
+    assert len(body["prompt_version"]) == 12
+    assert len(body["reference_date"]) == 10
+    assert body["prompt_tokens"] == 1000
+    assert body["cached_tokens"] == 800
+    assert body["cache_hit_ratio"] == 0.8
+    assert body["ast_retried"] is False
+    assert body["guard_unknown"] == 0
+
+    # Zero PII / zero SQL in structured log line.
+    gen_records = [r for r in caplog.records if r.name == "app.api.generate"]
+    assert len(gen_records) == 1
+    raw_log = gen_records[0].message
+    log_record = json.loads(raw_log)
+    assert log_record["prompt_version"] == body["prompt_version"]
+    assert log_record["reference_date"] == body["reference_date"]
+    assert log_record["cache_hit_ratio"] == 0.8
+    assert log_record["ast_retried"] is False
+    assert "SELECT id FROM orders" not in raw_log
+    assert BODY["question"] not in raw_log
 
 
 def test_rejects_question_outside_schema(client: TestClient, script: Script) -> None:
@@ -52,13 +88,76 @@ def test_rejects_non_json_model_output(client: TestClient, script: Script) -> No
     }
 
 
-def test_rejects_write_statement(client: TestClient, script: Script) -> None:
-    script(_answer("DROP TABLE orders"))
+@pytest.mark.parametrize(
+    "bad_sql",
+    [
+        "DROP TABLE orders",
+        "SELECT 1; SELECT 2",
+        "SELECT * FROM pg_shadow",
+        "SELECT pg_sleep(5)",
+        "SELECT * FROM orders WHERE order_date >= CURRENT_DATE",
+    ],
+)
+def test_security_violations_never_retry(
+    client: TestClient, script: Script, bad_sql: str
+) -> None:
+    fake = script(_answer(bad_sql), _answer("SELECT id FROM orders"))
 
     reply = client.post("/v1/sql/generate", json=BODY, headers=AUTH)
 
     assert reply.status_code == 502
-    assert "single SELECT or WITH" in reply.json()["error"]["message"]
+    assert reply.json()["error"]["code"] == "INVALID_OUTPUT"
+    # Critical security boundary: never grant a second LLM call on injection/policy violations.
+    assert len(fake.calls) == 1
+
+
+def test_unknown_column_triggers_one_append_only_micro_retry(
+    client: TestClient, script: Script
+) -> None:
+    fake = script(
+        Completion(
+            text=_answer("SELECT oi.order_date FROM order_items oi"),
+            provider="fake",
+            model="fake",
+            prompt_tokens=900,
+            cached_tokens=700,
+        ),
+        Completion(
+            text=_answer("SELECT o.order_date FROM orders o"),
+            provider="fake",
+            model="fake",
+            prompt_tokens=1000,
+            cached_tokens=900,
+        ),
+    )
+
+    reply = client.post("/v1/sql/generate", json=BODY, headers=AUTH)
+
+    assert reply.status_code == 200
+    body = reply.json()
+    assert body["sql"] == "SELECT o.order_date FROM orders o"
+    assert body["ast_retried"] is True
+    assert body["guard_unknown"] == 0
+    assert body["prompt_tokens"] == 1900
+    assert body["cached_tokens"] == 1600
+    assert len(fake.calls) == 2
+    # Append-only retry preserves the [system, user] prefix byte-for-byte for KV cache.
+    assert fake.calls[1][:2] == fake.calls[0]
+    assert [m["role"] for m in fake.calls[1]] == ["system", "user", "assistant", "user"]
+    assert "oi.order_date" in fake.calls[1][3]["content"]
+
+
+def test_syntax_error_triggers_one_micro_retry_and_caps_at_one(
+    client: TestClient, script: Script
+) -> None:
+    # First attempt fails syntax, second attempt still fails -> 502 after exactly 2 calls.
+    fake = script(_answer("SELECT FROM WHERE (("), _answer("SELECT FROM WHERE (("))
+
+    reply = client.post("/v1/sql/generate", json=BODY, headers=AUTH)
+
+    assert reply.status_code == 502
+    assert reply.json()["error"]["code"] == "INVALID_OUTPUT"
+    assert len(fake.calls) == 2
 
 
 def test_maps_unavailable_upstream_to_503(client: TestClient, script: Script) -> None:
@@ -102,10 +201,28 @@ def test_validates_request_body(client: TestClient) -> None:
     assert body["error"]["message"].startswith("body.question:")
 
 
-def test_a_hallucinated_column_still_returns_200_in_log_mode(client: TestClient, script: Script) -> None:
-    script(_answer("SELECT oi.order_date FROM order_items oi"))
+def test_a_hallucinated_column_still_returns_200_in_log_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LLM_MODE", "fake")
+    monkeypatch.setenv("AI_INTERNAL_TOKEN", AUTH["X-Internal-Token"])
+    monkeypatch.setenv("DUMP_PATH", "tests/fixtures/schema_dump.json")
+    monkeypatch.setenv("GLOSSARY_PATH", "tests/fixtures/glossary.yaml")
+    monkeypatch.setenv("RETRIEVAL_MODE", "flat")
+    monkeypatch.setenv("SQL_GUARD_IDENTIFIERS", "log")
+    get_settings.cache_clear()
+    try:
+        with TestClient(app) as log_client:
+            from app.llm.fake import FakeClient
 
-    reply = client.post("/v1/sql/generate", json=BODY, headers=AUTH)
+            app.state.llm = FakeClient(
+                get_settings(), script=[_answer("SELECT oi.order_date FROM order_items oi")]
+            )
+            reply = log_client.post("/v1/sql/generate", json=BODY, headers=AUTH)
+    finally:
+        get_settings.cache_clear()
 
     assert reply.status_code == 200
     assert reply.json()["sql"] == "SELECT oi.order_date FROM order_items oi"
+    assert reply.json()["guard_unknown"] == 1
+    assert reply.json()["ast_retried"] is False

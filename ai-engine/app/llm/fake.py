@@ -24,12 +24,13 @@ class FakeClient:
     name: Provider = "fake"
 
     def __init__(
-        self, cfg: LLMSettings, *, script: list[str | LLMError] | None = None
+        self, cfg: LLMSettings, *, script: list[str | Completion | LLMError] | None = None
     ) -> None:
         self._model = cfg.llm_model or "fake"
         self._script = None if script is None else list(script)
         # The sync client runs in FastAPI's threadpool; a queue pop is shared state.
         self._lock = threading.Lock()
+        self.calls: list[list[Message]] = []
         self._replay = (
             _load_fixtures(cfg.fake_fixtures) if cfg.fake_fixtures is not None else {}
         )
@@ -37,7 +38,12 @@ class FakeClient:
     def complete(
         self, messages: list[Message], *, json_mode: bool, timeout_s: float
     ) -> Completion:
-        return Completion(text=self._text(messages), provider="fake", model=self._model)
+        with self._lock:
+            self.calls.append(list(messages))
+        result = self._step(messages)
+        if isinstance(result, Completion):
+            return result
+        return Completion(text=result, provider="fake", model=self._model)
 
     def close(self) -> None:
         pass
@@ -49,7 +55,7 @@ class FakeClient:
     def probe(self, timeout_s: float = 30.0) -> None:
         pass
 
-    def _text(self, messages: list[Message]) -> str:
+    def _step(self, messages: list[Message]) -> str | Completion:
         if self._script is not None:
             with self._lock:
                 if not self._script:

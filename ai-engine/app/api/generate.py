@@ -1,4 +1,4 @@
-"""POST /v1/sql/generate: prompt -> LLM -> guard -> SqlAnswer."""
+"""POST /v1/sql/generate: prompt -> LLM -> guard (with safe 1x micro-retry) -> SqlAnswer."""
 
 from __future__ import annotations
 
@@ -7,14 +7,16 @@ import logging
 import time
 from dataclasses import dataclass
 from typing import Any, Final
+
 from fastapi import APIRouter, Depends, Request
+
 from app.api.deps import require_internal_token
 from app.api.errors import ApiError, llm_failure
-from app.llm.base import LLMClient, LLMError
-from app.rag.prompt import DEFAULT_LOCALE, build_messages
+from app.llm.base import Completion, LLMClient, LLMError, Message
+from app.rag.prompt import DEFAULT_LOCALE, build_messages, prompt_version, resolve_reference_date
 from app.rag.retriever import RetrievalError, Retrieved, retrieve
 from app.schemas import ContextRefs, GenerateRequest, GenerateResponse, ModelInfo
-from app.sql_guard import check_sql
+from app.sql_guard import Checked, GuardError, check_sql
 
 log = logging.getLogger(__name__)
 
@@ -41,6 +43,7 @@ def generate(
     settings = request.app.state.settings
     client: LLMClient = request.app.state.llm
     dump = request.app.state.dump
+    glossary = request.app.state.glossary
     locale = body.user_context.locale if body.user_context else DEFAULT_LOCALE
 
     try:
@@ -50,24 +53,52 @@ def generate(
             top_k_examples=body.options.top_k_examples,
             dump=dump,
             settings=settings,
+            glossary=glossary,
+            locale=locale,
         )
+    except ApiError as exc:
+        raise ApiError(exc.code, exc.message, body.request_id) from exc
     except RetrievalError as exc:
-        # The index is unusable (foreign model, wrong space): the request still gets a
-        # flat answer, and the log says why this row must not count as an arm.
-        log.error("retrieval index unusable, using the flat schema: %s", exc)
-        retrieved = Retrieved(tables=sorted(t.name for t in dump.tables), glossary=[], examples=[], fallback=True)
+        # The index is unusable (foreign model, wrong space, stale fingerprint): degrade
+        # consistently with MAX_FLAT_TABLES and local glossary.
+        log.error("retrieval index unusable, degrading to canonical_full: %s", exc)
+        if len(dump.tables) > settings.max_flat_tables:
+            raise ApiError(
+                "RETRIEVAL_UNAVAILABLE",
+                f"retrieval index unusable and schema has {len(dump.tables)} tables "
+                f"(MAX_FLAT_TABLES={settings.max_flat_tables})",
+                body.request_id,
+            ) from exc
+        glossary_terms = sorted(entry.term for entry in glossary.terms_for_locale(locale))
+        retrieved = Retrieved(
+            tables=sorted(t.name for t in dump.tables),
+            glossary=glossary_terms,
+            examples=[],
+            fallback=True,
+        )
 
-    messages = build_messages(  # prompt.py
+    ref_date = resolve_reference_date(settings.reference_date)
+    ref_date_str = ref_date.isoformat()
+    p_version = prompt_version(glossary, glossary_sql_hints=settings.glossary_sql_hints)
+    min_dist = round(retrieved.min_distance, 4) if retrieved.min_distance is not None else None
+
+    messages = build_messages(
         dump=dump,
         retrieved=retrieved,
-        glossary=request.app.state.glossary,
+        glossary=glossary,
         question=body.question,
         locale=locale,
         previous_attempt=body.previous_attempt,
+        reference_date=ref_date,
+        glossary_sql_hints=settings.glossary_sql_hints,
     )
 
     started = time.perf_counter()
-    latency_ms: int | None = None
+    prompt_tokens: int | None = None
+    cached_tokens: int | None = None
+    cache_hit_ratio: float | None = None
+    ast_retried = False
+
     fields: dict[str, Any] = {
         "event": "generate",
         "request_id": body.request_id,
@@ -83,15 +114,42 @@ def generate(
         "glossary_n": len(retrieved.glossary),
         "examples_n": len(retrieved.examples),
         "prompt_chars": len(messages[0]["content"]),
+        "prompt_version": p_version,
+        "reference_date": ref_date_str,
+        "min_distance": min_dist,
+        "prompt_tokens": None,
+        "cached_tokens": None,
+        "cache_hit_ratio": None,
+        "ast_retried": False,
         "guard_unknown": 0,
     }
+
+    def _record_usage(comp: Completion) -> None:
+        nonlocal prompt_tokens, cached_tokens, cache_hit_ratio
+        if comp.prompt_tokens is not None:
+            prompt_tokens = (prompt_tokens or 0) + comp.prompt_tokens
+        if comp.cached_tokens is not None:
+            cached_tokens = (cached_tokens or 0) + comp.cached_tokens
+        if prompt_tokens and cached_tokens is not None:
+            cache_hit_ratio = round(min(cached_tokens / prompt_tokens, 1.0), 4)
+        fields["prompt_tokens"] = prompt_tokens
+        fields["cached_tokens"] = cached_tokens
+        fields["cache_hit_ratio"] = cache_hit_ratio
+
+    def _validate(sql_text: str) -> Checked:
+        return check_sql(
+            sql_text,
+            dump=dump,
+            mode=settings.sql_guard_identifiers,
+            allow_volatile_time_funcs=settings.allow_volatile_time_funcs,
+        )
+
     try:
         completion = client.complete(
             messages, json_mode=True, timeout_s=settings.llm_timeout_s
         )
-        latency_ms = int((time.perf_counter() - started) * 1000)
+        _record_usage(completion)
         fields["model"] = completion.model
-        fields["latency_ms"] = latency_ms
 
         answer = _parse(completion.text, body.request_id)
         fields["can_answer"] = answer.can_answer
@@ -106,11 +164,53 @@ def generate(
             )
 
         try:
-            checked = check_sql(
-                answer.sql or "", dump=dump, mode=settings.sql_guard_identifiers
-            )  # sql_guard.py
+            checked = _validate(answer.sql or "")
+        except GuardError as exc:
+            if not exc.retryable:
+                raise ApiError(exc.code, exc.message, body.request_id) from exc
+
+            # At most one append-only micro-retry so the static [system, user] KV prefix
+            # stays byte-identical. Security/policy violations never reach this branch.
+            ast_retried = True
+            fields["ast_retried"] = True
+            retry_messages: list[Message] = [
+                *messages,
+                {"role": "assistant", "content": completion.text},
+                {
+                    "role": "user",
+                    "content": (
+                        f"Your previous SQL failed validation ({exc.message}). "
+                        "Fix only that error using only the tables and columns listed in "
+                        "the schema above, and reply with the same JSON shape."
+                    ),
+                },
+            ]
+            completion = client.complete(
+                retry_messages, json_mode=True, timeout_s=settings.llm_timeout_s
+            )
+            _record_usage(completion)
+            fields["model"] = completion.model
+
+            answer = _parse(completion.text, body.request_id)
+            fields["can_answer"] = answer.can_answer
+            fields["reason"] = answer.reason
+
+            if not answer.can_answer:
+                raise ApiError(
+                    "NO_RELEVANT_SCHEMA",
+                    answer.explanation
+                    or "the question needs data outside the exposed schema",
+                    body.request_id,
+                )
+            try:
+                checked = _validate(answer.sql or "")
+            except ApiError as retry_exc:
+                raise ApiError(retry_exc.code, retry_exc.message, body.request_id) from retry_exc
         except ApiError as exc:
             raise ApiError(exc.code, exc.message, body.request_id) from exc
+
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        fields["latency_ms"] = latency_ms
         sql = checked.sql
         fields["guard_unknown"] = len(checked.unknown)
         fields["sql_len"] = len(sql)
@@ -127,16 +227,28 @@ def generate(
             ),
             retrieval_fallback=retrieved.fallback,
             prompt_chars=len(messages[0]["content"]),
-            latency_ms=latency_ms or 0,
+            prompt_version=p_version,
+            reference_date=ref_date_str,
+            min_distance=min_dist,
+            prompt_tokens=prompt_tokens,
+            cached_tokens=cached_tokens,
+            cache_hit_ratio=cache_hit_ratio,
+            ast_retried=ast_retried,
+            guard_unknown=len(checked.unknown),
+            latency_ms=latency_ms,
         )
     except ApiError as exc:
+        fields["latency_ms"] = int((time.perf_counter() - started) * 1000)
         fields["error"] = exc.code
         raise
     except LLMError as exc:
+        fields["latency_ms"] = int((time.perf_counter() - started) * 1000)
         fields["error"] = exc.reason
-        raise llm_failure(exc, body.request_id) from exc # The body carries the canonical id; the header is only a fallback.
+        # The body carries the canonical id; the header is only a fallback.
+        raise llm_failure(exc, body.request_id) from exc
     finally:
-        log.info(json.dumps(fields, separators=(",", ":"), default=str)) # One line per attempt; the question and the SQL stay out of the log.
+        # One line per attempt; the question and the SQL stay out of the log.
+        log.info(json.dumps(fields, separators=(",", ":"), default=str))
 
 
 def _parse(text: str, request_id: str) -> _Answer:

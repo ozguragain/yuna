@@ -18,6 +18,7 @@ ErrorCode = Literal[
     "NO_RELEVANT_SCHEMA",
     "LLM_UNAVAILABLE",
     "LLM_TIMEOUT",
+    "RETRIEVAL_UNAVAILABLE",
     "INVALID_OUTPUT",
     "UNAUTHORIZED",
     "INVALID_REQUEST",
@@ -29,6 +30,7 @@ ERROR_STATUS: Final[dict[str, int]] = {
     "NO_RELEVANT_SCHEMA": 422,
     "LLM_UNAVAILABLE": 503,
     "LLM_TIMEOUT": 504,
+    "RETRIEVAL_UNAVAILABLE": 503,
     "INVALID_OUTPUT": 502,
     "UNAUTHORIZED": 401,
     "INVALID_REQUEST": 422,
@@ -94,6 +96,14 @@ class GenerateResponse(Wire):
     # Diagnostics the eval reads back; a caller that does not care can ignore them.
     retrieval_fallback: bool = False
     prompt_chars: int = Field(default=0, ge=0)
+    prompt_version: str = ""
+    reference_date: str = ""
+    min_distance: float | None = None
+    prompt_tokens: int | None = Field(default=None, ge=0)
+    cached_tokens: int | None = Field(default=None, ge=0)
+    cache_hit_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
+    ast_retried: bool = False
+    guard_unknown: int = Field(default=0, ge=0)
     model: ModelInfo
     latency_ms: int = Field(ge=0)
 
@@ -134,7 +144,7 @@ class HealthResponse(Wire):
     # is not a degradation. The ablation harness reads these two fields back to
     # prove which arm actually ran.
     chroma: Literal["up", "down", "disabled"]
-    retrieval_mode: Literal["flat", "ddl", "ddl+glossary", "full"]
+    retrieval_mode: Literal["flat", "canonical_full", "ddl", "ddl+glossary", "full"]
     embed_model: str
     dump_fingerprint: str
     dump_tables: int
