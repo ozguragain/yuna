@@ -57,8 +57,11 @@ The Python half runs `ai-engine/.venv/bin/pytest`, so the virtualenv must exist.
 | `make rebuild-ai` | Rebuild the ai-engine image and restart it |
 | `make ask Q="…"` | Ask one question through the Go CLI: generate, execute, print the table |
 | `make ask-sql Q="…"` | The Week 2 Python path: SQL only, no execution |
-| `make smoke` | Run the 17 golden questions and print a markdown table |
+| `make smoke` | Run the golden questions through `ai-engine` and print a markdown table |
+| `make eval` | Run the 50-question Execution Accuracy & Retrieval Recall@k suite via Go `cmd/ask` (`EXTRA=...`) |
 | `make ingest` | Dump the catalog, then index tables, glossary and examples into chroma |
+| `make holding-up` | Apply the additive 42-table holding DWH overlay (56 tables total) and re-ingest chroma |
+| `make holding-down` | Drop the 42-table holding overlay back to the 14-table base fixture and re-ingest chroma |
 | `make reset` | Drop every volume and rebuild, then ingest |
 | `make ablation` | Run the four retrieval arms and write `eval/smoke_*.jsonl` and `eval/ask_*.jsonl` |
 | `make dump-schema` | Write `data/schema_dump.json` from the live catalog |
@@ -175,6 +178,13 @@ Errors share one envelope, `{"request_id": "...", "error": {"code": "...", "mess
 | `LLM_API_KEY` | bearer token; required for `external_api` |
 | `LLM_TIMEOUT_S` | per-call ceiling in seconds, default 60 |
 | `LLM_MAX_TOKENS` | `max_tokens` sent upstream, default 1024 |
+| `LLM_PROBE_TIMEOUT_S` | boot self-test timeout in seconds, default 30 (raise to 120 for cold external providers) |
+| `LLM_THINKING` | optional `off` \| `on` (empty leaves provider default; sends `chat_template_kwargs.enable_thinking`) |
+| `LLM_THINKING_BUDGET` | optional reasoning token cap sent as `reasoning_budget` when thinking is enabled |
+| `REFERENCE_DATE` | optional `YYYY-MM-DD` anchor for relative date queries (empty uses live `Europe/Istanbul` date; `2025-09-30` for dev/eval) |
+| `SQL_GUARD_IDENTIFIERS` | AST identifier gate: `off` \| `log` \| `enforce` (default `enforce`; 1 append-only micro-retry on retryable syntax/identifier errors, never on security violations) |
+| `ALLOW_VOLATILE_TIME_FUNCS` | policy flag for `CURRENT_DATE`/`NOW()`, default `false` |
+| `PII_MASK_MODE` | Go orchestrator ingress PII redaction (`internal/redact`): `redact` (default) \| `block` \| `off` |
 
 `self_hosted`, with Ollama on the host:
 
@@ -205,41 +215,41 @@ cannot serve, so a bad `.env` fails the deploy instead of the first question.
 
 | Mode | Prompt contains |
 | --- | --- |
-| `flat` | every table in the dump, no retrieval (the Week 2 behaviour) |
-| `ddl` | the top 5 table documents, plus their foreign-key parents |
-| `ddl+glossary` | the above, plus the matching Turkish glossary terms |
-| `full` | the above, plus up to `top_k_examples` approved query examples |
+| `flat` | every table in the dump alphabetically, no glossary or retrieval (Week 2 baseline) |
+| `canonical_full` | every table + local `glossary.yaml` alphabetically, no Chroma query (KV/prefix-cache arm) |
+| `ddl` | BM25 + dense RRF top-k tables + 2-hop undirected FK BFS bridges (capped at `MAX_TABLES=8`) |
+| `ddl+glossary` *(default)* | `ddl` plus cosine-thresholded Turkish glossary terms |
+| `full` | `ddl+glossary` plus few-shot examples within `EXAMPLES_MAX_DISTANCE` (default `0.45`) |
 
-Three chroma collections back this: `ddl` (one document per table), `glossary`
-(one per term) and `examples` (one per verified question/SQL pair). Every
-collection carries `embed_model`, `dim` and `space` metadata; the retriever
-refuses an index whose metadata disagrees with the running embedder, because a
-mismatched index returns plausible neighbours and looks like a bad prompt.
-Embeddings are computed in `ai-engine` with fastembed
-(`paraphrase-multilingual-MiniLM-L12-v2`, 384d) and stored explicitly, so
-chroma never downloads a model of its own. The space is `cosine`: chroma
-defaults to `l2`, and a distance threshold means nothing in an unbounded space.
+Three chroma collections back this: `ddl` (one document per table, stamped with
+`schema_fingerprint`), `glossary` (one per term, embedding aliases + definition)
+and `examples` (embedding question text only). Queries filter by `source="postgres"`
+and `lang`. Embeddings are computed in `ai-engine` with fastembed
+(`paraphrase-multilingual-MiniLM-L12-v2`, 384d, warmed up during FastAPI lifespan)
+in `cosine` space using a 4-worker pool and a circuit breaker that opens after 3
+consecutive failures.
 
-Chroma is an optimisation, not a dependency. A timeout (2s), a dead service or
-an empty collection falls back to the flat schema, `retrieval_fallback=true` in
-the log, and `/healthz` reports `chroma: "down"` with `status: "degraded"` while
-still answering 200. A *contradictory* index (wrong model, wrong space, empty
-when it should not be) is a `RetrievalError`: it fails loudly instead of quietly
-answering with worse context.
+Chroma is an optimisation, not a dependency. When Chroma is unreachable, the
+engine degrades to `canonical_full` (preserving the local glossary,
+`retrieval_fallback=true`, `/healthz` `status: "degraded"`), unless
+`len(dump.tables) > MAX_FLAT_TABLES` (default `30`), in which case it returns
+`503 RETRIEVAL_UNAVAILABLE` rather than overflowing context. A contradictory or
+stale-fingerprint index fails fast at boot.
 
 ### Evaluation
 
-`make smoke` sends the 17 questions in `eval/golden_set.yaml` through the API and
-prints a markdown table. `eval/baseline_flat_schema.md` is the baseline of that
-run: 13/17 answered, 4/4 correct rejects, three hallucinated columns.
-`make check-dump` fails when `data/schema_dump.json` drifts from the views in
-`infra/postgres/03_ai_views.sql`, and needs no database.
+`make eval` runs [eval/run_eval.py](eval/run_eval.py) over the 50-question
+[eval/golden_set.yaml](eval/golden_set.yaml) via Go `orchestrator /app/ask`
+(`ai_readonly`, Python never connects to Postgres), reporting Execution Accuracy
+(EX), Retrieval Recall@k, Reject P/R, Retrieval Miss vs LLM SQL Error, and
+cold #1 vs warm 2..N latency and prompt-cache metrics. Use `make holding-up` /
+`make holding-down` to toggle the additive 42-table holding DWH overlay (56
+tables total). Week 5 before/after, prompt-cache, thinking, and 14-vs-56-table
+crossover findings live in [eval/matrix_week5.md](eval/matrix_week5.md).
 
-`make ablation` walks the four arms, restarting `ai-engine` for each: the mode is
-server environment, so a client cannot switch it, and `smoke.py --label` exits 2
-when the server reports a different mode than the one being measured. Raw output
-lands in `eval/smoke_<arm>.jsonl` and `eval/ask_<arm>.jsonl`; the comparison table
-is `eval/matrix_week3.md`.
+`make check-dump` fails when `data/schema_dump.json` drifts from the views in
+`infra/postgres/03_ai_views.sql` (pass `--overlay infra/postgres/05_holding_overlay.sql`
+when the holding overlay is active), and needs no database.
 
 ## Layout
 
