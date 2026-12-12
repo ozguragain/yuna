@@ -2,6 +2,7 @@ package slack
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -24,18 +25,36 @@ type fakeSlack struct {
 	acks chan ack
 	// posts records every chat.postMessage call that succeeded.
 	posts chan postedMessage
+	// updates records every chat.update call that succeeded.
+	updates chan updatedMessage
+	// ephemerals records every chat.postEphemeral call that succeeded.
+	ephemerals chan ephemeralMessage
+	// responses records every response_url POST that succeeded.
+	responses chan responseMessage
 
-	mu          sync.Mutex
-	writeMu     sync.Mutex
-	conns       []*websocket.Conn
-	openCalls   int
-	authCount   int
-	postCalls   int
-	failAuth    int32
-	failOpen429 int32
-	failPost429 int32
-	failPostErr string
-	closed      bool
+	mu                  sync.Mutex
+	writeMu             sync.Mutex
+	conns               []*websocket.Conn
+	openCalls           int
+	authCount           int
+	postCalls           int
+	updateCalls         int
+	ephemeralCalls      int
+	responseCalls       int
+	failAuth            int32
+	failOpen429         int32
+	failPost429         int32
+	failPostErr         string
+	failPostErrOnCall   int
+	failUpdate429       int32
+	failUpdateErr       string
+	failUpdateErrOnCall int
+	failEphemeral429    int32
+	failEphemeralErr    string
+	failResp429         int32
+	failRespErr         string
+	failRespErrOnCall   int
+	closed              bool
 
 	closeOnce sync.Once
 }
@@ -44,6 +63,34 @@ type fakeSlack struct {
 type postedMessage struct {
 	Channel string
 	Text    string
+	Blocks  json.RawMessage
+	TS      string
+}
+
+// updatedMessage is one chat.update payload received by the fake.
+type updatedMessage struct {
+	Channel string
+	TS      string
+	Text    string
+	Blocks  json.RawMessage
+}
+
+// ephemeralMessage is one chat.postEphemeral payload received by the fake.
+type ephemeralMessage struct {
+	Channel string
+	User    string
+	Text    string
+	Blocks  json.RawMessage
+}
+
+// responseMessage is one JSON POST received on the fake response_url endpoint.
+type responseMessage struct {
+	ResponseType    string          `json:"response_type"`
+	ReplaceOriginal bool            `json:"replace_original"`
+	DeleteOriginal  bool            `json:"delete_original"`
+	Text            string          `json:"text"`
+	Blocks          json.RawMessage `json:"blocks"`
+	RawBody         string          `json:"-"`
 }
 
 // ack is one ack frame plus when the fake received it.
@@ -57,8 +104,11 @@ func newFakeSlack(t *testing.T) *fakeSlack {
 	t.Helper()
 
 	f := &fakeSlack{
-		acks:  make(chan ack, 64),
-		posts: make(chan postedMessage, 64),
+		acks:       make(chan ack, 64),
+		posts:      make(chan postedMessage, 64),
+		updates:    make(chan updatedMessage, 64),
+		ephemerals: make(chan ephemeralMessage, 64),
+		responses:  make(chan responseMessage, 64),
 		up: websocket.Upgrader{
 			CheckOrigin: func(*http.Request) bool { return true },
 		},
@@ -68,6 +118,9 @@ func newFakeSlack(t *testing.T) *fakeSlack {
 	mux.HandleFunc("/api/auth.test", f.handleAuthTest)
 	mux.HandleFunc("/api/apps.connections.open", f.handleOpen)
 	mux.HandleFunc("/api/chat.postMessage", f.handlePostMessage)
+	mux.HandleFunc("/api/chat.update", f.handleUpdateMessage)
+	mux.HandleFunc("/api/chat.postEphemeral", f.handlePostEphemeral)
+	mux.HandleFunc("/response_url", f.handleResponseURL)
 	mux.HandleFunc("/socket", f.handleSocket)
 
 	f.srv = httptest.NewServer(mux)
@@ -140,11 +193,15 @@ func (f *fakeSlack) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 
 	f.mu.Lock()
 	f.postCalls++
+	callNum := f.postCalls
 	fail429 := f.failPost429 > 0
 	if fail429 {
 		f.failPost429--
 	}
-	failErr := f.failPostErr
+	var failErr string
+	if f.failPostErr != "" && (f.failPostErrOnCall == 0 || f.failPostErrOnCall == callNum) {
+		failErr = f.failPostErr
+	}
 	f.mu.Unlock()
 
 	if fail429 {
@@ -159,15 +216,163 @@ func (f *fakeSlack) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ts := fmt.Sprintf("1700000000.%06d", callNum)
+	var blocks json.RawMessage
+	if raw := r.FormValue("blocks"); raw != "" {
+		blocks = json.RawMessage(raw)
+	}
 	msg := postedMessage{
 		Channel: r.FormValue("channel"),
 		Text:    r.FormValue("text"),
+		Blocks:  blocks,
+		TS:      ts,
 	}
 	select {
 	case f.posts <- msg:
 	default:
 	}
-	writeJSON(w, map[string]any{"ok": true, "channel": msg.Channel, "ts": "1700000000.000100"})
+	writeJSON(w, map[string]any{"ok": true, "channel": msg.Channel, "ts": ts})
+}
+
+func (f *fakeSlack) handleUpdateMessage(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": "invalid_form"})
+		return
+	}
+
+	f.mu.Lock()
+	f.updateCalls++
+	callNum := f.updateCalls
+	fail429 := f.failUpdate429 > 0
+	if fail429 {
+		f.failUpdate429--
+	}
+	var failErr string
+	if f.failUpdateErr != "" && (f.failUpdateErrOnCall == 0 || f.failUpdateErrOnCall == callNum) {
+		failErr = f.failUpdateErr
+	}
+	f.mu.Unlock()
+
+	if fail429 {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"ok":false,"error":"ratelimited"}`))
+		return
+	}
+	if failErr != "" {
+		writeJSON(w, map[string]any{"ok": false, "error": failErr})
+		return
+	}
+
+	var blocks json.RawMessage
+	if raw := r.FormValue("blocks"); raw != "" {
+		blocks = json.RawMessage(raw)
+	}
+	msg := updatedMessage{
+		Channel: r.FormValue("channel"),
+		TS:      r.FormValue("ts"),
+		Text:    r.FormValue("text"),
+		Blocks:  blocks,
+	}
+	select {
+	case f.updates <- msg:
+	default:
+	}
+	writeJSON(w, map[string]any{"ok": true, "channel": msg.Channel, "ts": msg.TS})
+}
+
+func (f *fakeSlack) handlePostEphemeral(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": "invalid_form"})
+		return
+	}
+
+	f.mu.Lock()
+	f.ephemeralCalls++
+	fail429 := f.failEphemeral429 > 0
+	if fail429 {
+		f.failEphemeral429--
+	}
+	failErr := f.failEphemeralErr
+	f.mu.Unlock()
+
+	if fail429 {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"ok":false,"error":"ratelimited"}`))
+		return
+	}
+	if failErr != "" {
+		writeJSON(w, map[string]any{"ok": false, "error": failErr})
+		return
+	}
+
+	var blocks json.RawMessage
+	if raw := r.FormValue("blocks"); raw != "" {
+		blocks = json.RawMessage(raw)
+	}
+	msg := ephemeralMessage{
+		Channel: r.FormValue("channel"),
+		User:    r.FormValue("user"),
+		Text:    r.FormValue("text"),
+		Blocks:  blocks,
+	}
+	select {
+	case f.ephemerals <- msg:
+	default:
+	}
+	writeJSON(w, map[string]any{"ok": true, "message_ts": "1700000000.999999"})
+}
+
+func (f *fakeSlack) handleResponseURL(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	f.responseCalls++
+	callNum := f.responseCalls
+	fail429 := f.failResp429 > 0
+	if fail429 {
+		f.failResp429--
+	}
+	var failErr string
+	if f.failRespErr != "" && (f.failRespErrOnCall == 0 || f.failRespErrOnCall == callNum) {
+		failErr = f.failRespErr
+	}
+	f.mu.Unlock()
+
+	if fail429 {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"ok":false,"error":"ratelimited"}`))
+		return
+	}
+	if failErr != "" {
+		writeJSON(w, map[string]any{"ok": false, "error": failErr})
+		return
+	}
+
+	var rawBuf strings.Builder
+	dec := json.NewDecoder(r.Body)
+	var raw json.RawMessage
+	if err := dec.Decode(&raw); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	rawBuf.Write(raw)
+
+	var msg responseMessage
+	_ = json.Unmarshal(raw, &msg)
+	msg.RawBody = rawBuf.String()
+	select {
+	case f.responses <- msg:
+	default:
+	}
+	writeJSON(w, map[string]any{"ok": true})
+}
+
+func (f *fakeSlack) responseURL() string {
+	return f.srv.URL + "/response_url"
 }
 
 func (f *fakeSlack) handleSocket(w http.ResponseWriter, r *http.Request) {
@@ -294,13 +499,71 @@ func (f *fakeSlack) sendSlashCommand(t *testing.T, id string, retry int, channel
 		"envelope_id":   id,
 		"retry_attempt": retry,
 		"payload": map[string]any{
-			"command":    "/ask",
-			"text":       text,
-			"channel_id": channel,
-			"user_id":    user,
-			"team_id":    "T1",
+			"command":      "/ask",
+			"text":         text,
+			"channel_id":   channel,
+			"user_id":      user,
+			"team_id":      "T1",
+			"response_url": f.responseURL(),
 		},
 	})
+}
+
+// sendBlockAction pushes a Socket Mode interactive block_actions envelope.
+func (f *fakeSlack) sendBlockAction(t *testing.T, id string, retry int, channel, messageTS, user, actionID, value string) {
+	t.Helper()
+
+	f.send(t, map[string]any{
+		"type":          "interactive",
+		"envelope_id":   id,
+		"retry_attempt": retry,
+		"payload": map[string]any{
+			"type":         "block_actions",
+			"response_url": f.responseURL(),
+			"user": map[string]any{
+				"id": user,
+			},
+			"channel": map[string]any{
+				"id": channel,
+			},
+			"message": map[string]any{
+				"ts": messageTS,
+			},
+			"actions": []map[string]any{
+				{
+					"action_id": actionID,
+					"block_id":  BlockApprovalActions,
+					"type":      "button",
+					"value":     value,
+				},
+			},
+		},
+	})
+}
+
+// nextResponse waits for the next response_url POST.
+func (f *fakeSlack) nextResponse(t *testing.T, within time.Duration) responseMessage {
+	t.Helper()
+
+	select {
+	case r := <-f.responses:
+		return r
+	case <-time.After(within):
+		t.Fatalf("no response_url POST received within %s", within)
+		return responseMessage{}
+	}
+}
+
+func (f *fakeSlack) responseCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.responseCalls
+}
+
+func (f *fakeSlack) ephemeralCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.ephemeralCalls
 }
 
 // nextPost waits for the next chat.postMessage call.
@@ -314,6 +577,38 @@ func (f *fakeSlack) nextPost(t *testing.T, within time.Duration) postedMessage {
 		t.Fatalf("no chat.postMessage received within %s", within)
 		return postedMessage{}
 	}
+}
+
+// nextUpdate waits for the next chat.update call.
+func (f *fakeSlack) nextUpdate(t *testing.T, within time.Duration) updatedMessage {
+	t.Helper()
+
+	select {
+	case u := <-f.updates:
+		return u
+	case <-time.After(within):
+		t.Fatalf("no chat.update received within %s", within)
+		return updatedMessage{}
+	}
+}
+
+// nextEphemeral waits for the next chat.postEphemeral call.
+func (f *fakeSlack) nextEphemeral(t *testing.T, within time.Duration) ephemeralMessage {
+	t.Helper()
+
+	select {
+	case e := <-f.ephemerals:
+		return e
+	case <-time.After(within):
+		t.Fatalf("no chat.postEphemeral received within %s", within)
+		return ephemeralMessage{}
+	}
+}
+
+func (f *fakeSlack) updateCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.updateCalls
 }
 
 func (f *fakeSlack) postCount() int {

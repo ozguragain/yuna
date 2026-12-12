@@ -132,9 +132,12 @@ func TestHandlerHappyPathAndExpiry(t *testing.T) {
 		t.Errorf("ack latency = %s, want < 200ms", latency)
 	}
 
-	post := f.nextPost(t, 2*time.Second)
+	resp := f.nextResponse(t, 2*time.Second)
 	h.Wait()
 
+	if f.postCount() != 0 {
+		t.Errorf("chat.postMessage calls = %d, want 0 (ephemeral approval card)", f.postCount())
+	}
 	ids := requestIDs(t, dbPath)
 	if len(ids) != 1 {
 		t.Fatalf("requests count = %d, want 1", len(ids))
@@ -164,16 +167,16 @@ func TestHandlerHappyPathAndExpiry(t *testing.T) {
 		t.Errorf("user_context = %+v, want locale=tr", got)
 	}
 
-	if post.Channel != "C123" {
-		t.Errorf("post channel = %q, want %q", post.Channel, "C123")
+	if resp.ResponseType != "ephemeral" {
+		t.Errorf("response_type = %q, want ephemeral", resp.ResponseType)
 	}
 	for _, want := range []string{
 		"*" + question + "*",
 		"```\nSELECT p.name",
 		"qwen2.5-coder:7b · 7.3 s · `" + wantReqID + "`",
 	} {
-		if !strings.Contains(post.Text, want) {
-			t.Errorf("post text missing %q:\n%s", want, post.Text)
+		if !strings.Contains(resp.Text, want) {
+			t.Errorf("response fallback text missing %q:\n%s", want, resp.Text)
 		}
 	}
 
@@ -217,7 +220,7 @@ func TestHandlerDuplicateEnvelope(t *testing.T) {
 
 	f.sendSlashCommand(t, "env_dup", 0, "C1", "U1", "Toplam satış?")
 	first := f.nextAck(t, 2*time.Second)
-	_ = f.nextPost(t, 2*time.Second)
+	_ = f.nextResponse(t, 2*time.Second)
 	h.Wait()
 
 	f.sendSlashCommand(t, "env_dup", 1, "C1", "U1", "Toplam satış?")
@@ -232,8 +235,8 @@ func TestHandlerDuplicateEnvelope(t *testing.T) {
 	if gen.count() != 1 {
 		t.Errorf("Generate calls = %d, want 1", gen.count())
 	}
-	if f.postCount() != 1 {
-		t.Errorf("chat.postMessage calls = %d, want 1", f.postCount())
+	if f.responseCount() != 1 {
+		t.Errorf("response_url calls = %d, want 1", f.responseCount())
 	}
 	if ids := requestIDs(t, dbPath); len(ids) != 1 {
 		t.Errorf("requests count = %d, want 1", len(ids))
@@ -306,7 +309,10 @@ func TestHandlerEngineErrors(t *testing.T) {
 			})
 			h.Wait()
 
-			post := f.nextPost(t, 2*time.Second)
+			eph := f.nextEphemeral(t, 2*time.Second)
+			if f.postCount() != 0 {
+				t.Errorf("chat.postMessage calls = %d, want 0 (errors must be ephemeral)", f.postCount())
+			}
 			ids := requestIDs(t, dbPath)
 			if len(ids) != 1 {
 				t.Fatalf("requests count = %d, want 1", len(ids))
@@ -320,16 +326,16 @@ func TestHandlerEngineErrors(t *testing.T) {
 			}
 
 			wantReqID := "req_" + row.ID[:12]
-			if !strings.Contains(post.Text, wantReqID) {
-				t.Errorf("post text missing request id %q:\n%s", wantReqID, post.Text)
+			if !strings.Contains(eph.Text, wantReqID) {
+				t.Errorf("ephemeral text missing request id %q:\n%s", wantReqID, eph.Text)
 			}
 			for _, sub := range tc.wantSubs {
-				if !strings.Contains(post.Text, sub) {
-					t.Errorf("post text missing %q:\n%s", sub, post.Text)
+				if !strings.Contains(eph.Text, sub) {
+					t.Errorf("ephemeral text missing %q:\n%s", sub, eph.Text)
 				}
 			}
-			if tc.forbidSub != "" && strings.Contains(post.Text, tc.forbidSub) {
-				t.Errorf("post text unexpectedly contains %q:\n%s", tc.forbidSub, post.Text)
+			if tc.forbidSub != "" && strings.Contains(eph.Text, tc.forbidSub) {
+				t.Errorf("ephemeral text unexpectedly contains %q:\n%s", tc.forbidSub, eph.Text)
 			}
 		})
 	}
@@ -357,7 +363,7 @@ func TestHandlerValidation(t *testing.T) {
 		},
 	})
 	h.Wait()
-	p1 := f.nextPost(t, 2*time.Second)
+	p1 := f.nextEphemeral(t, 2*time.Second)
 	if p1.Text != emptyQuestionMessage {
 		t.Errorf("empty text reply = %q, want %q", p1.Text, emptyQuestionMessage)
 	}
@@ -374,9 +380,12 @@ func TestHandlerValidation(t *testing.T) {
 		},
 	})
 	h.Wait()
-	p2 := f.nextPost(t, 2*time.Second)
+	p2 := f.nextEphemeral(t, 2*time.Second)
 	if p2.Text != questionTooLongMessage {
 		t.Errorf("long text reply = %q, want %q", p2.Text, questionTooLongMessage)
+	}
+	if f.postCount() != 0 {
+		t.Errorf("chat.postMessage calls = %d, want 0", f.postCount())
 	}
 
 	if ids := requestIDs(t, dbPath); len(ids) != 0 {
@@ -424,7 +433,7 @@ func TestHandlerConcurrentBurst(t *testing.T) {
 		}
 	}
 	for range n {
-		_ = f.nextPost(t, 3*time.Second)
+		_ = f.nextResponse(t, 3*time.Second)
 	}
 	h.Wait()
 
@@ -474,9 +483,9 @@ func TestHandlerAITimeoutMarksFailedAndNotifiesUser(t *testing.T) {
 	})
 	h.Wait()
 
-	post := f.nextPost(t, 2*time.Second)
-	if !strings.Contains(post.Text, "Model yanıt vermedi, birazdan tekrar dene.") {
-		t.Errorf("timeout reply = %q, want Turkish timeout message", post.Text)
+	eph := f.nextEphemeral(t, 2*time.Second)
+	if !strings.Contains(eph.Text, "Model yanıt vermedi, birazdan tekrar dene.") {
+		t.Errorf("timeout reply = %q, want Turkish timeout message", eph.Text)
 	}
 
 	ids := requestIDs(t, dbPath)
@@ -492,19 +501,22 @@ func TestHandlerAITimeoutMarksFailedAndNotifiesUser(t *testing.T) {
 	}
 }
 
-func TestHandlerNotInChannelSendsEphemeral(t *testing.T) {
+func TestHandlerPrivateChannelResponseURLDeliversApprovalCard(t *testing.T) {
 	f := newFakeSlack(t)
-	f.failPostErr = "not_in_channel"
+	f.failPostErr = "channel_not_found"
+	f.failEphemeralErr = "channel_not_found"
 	st, dbPath := openTestStore(t)
 
 	var gotEphemeral struct {
-		ResponseType string `json:"response_type"`
-		Text         string `json:"text"`
+		ResponseType string          `json:"response_type"`
+		Text         string          `json:"text"`
+		Blocks       json.RawMessage `json:"blocks"`
 	}
 	ephemeralCh := make(chan struct{}, 1)
 	respSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewDecoder(r.Body).Decode(&gotEphemeral)
 		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
 		select {
 		case ephemeralCh <- struct{}{}:
 		default:
@@ -526,11 +538,11 @@ func TestHandlerNotInChannelSendsEphemeral(t *testing.T) {
 
 	h.HandleEvent(context.Background(), nil, socketmode.Event{
 		Type:    socketmode.EventTypeSlashCommand,
-		Request: &socketmode.Request{EnvelopeID: "env_not_in_chan"},
+		Request: &socketmode.Request{EnvelopeID: "env_priv_chan"},
 		Data: slack.SlashCommand{
 			Command:     "/ask",
 			Text:        "Toplam satış?",
-			ChannelID:   "C_PRIVATE",
+			ChannelID:   "G_PRIVATE",
 			UserID:      "U1",
 			ResponseURL: respSrv.URL,
 		},
@@ -540,14 +552,14 @@ func TestHandlerNotInChannelSendsEphemeral(t *testing.T) {
 	select {
 	case <-ephemeralCh:
 	case <-time.After(2 * time.Second):
-		t.Fatal("no ephemeral response sent on not_in_channel")
+		t.Fatal("no ephemeral approval card sent via response_url")
 	}
 
 	if gotEphemeral.ResponseType != "ephemeral" {
 		t.Errorf("response_type = %q, want ephemeral", gotEphemeral.ResponseType)
 	}
-	if !strings.Contains(gotEphemeral.Text, "/invite @yuna") {
-		t.Errorf("ephemeral text = %q, want /invite @yuna hint", gotEphemeral.Text)
+	if !strings.Contains(string(gotEphemeral.Blocks), ActionApprovePrivate) {
+		t.Errorf("response_url card missing approval actions: %s", string(gotEphemeral.Blocks))
 	}
 
 	ids := requestIDs(t, dbPath)
@@ -558,11 +570,8 @@ func TestHandlerNotInChannelSendsEphemeral(t *testing.T) {
 	if err != nil {
 		t.Fatalf("store.Get: %v", err)
 	}
-	if row.Status != store.StatusFailed {
-		t.Errorf("status = %s, want %s", row.Status, store.StatusFailed)
-	}
-	if row.DecidedAt == nil {
-		t.Error("decided_at is nil after not_in_channel failure")
+	if row.Status != store.StatusPendingApproval {
+		t.Errorf("status = %s, want %s", row.Status, store.StatusPendingApproval)
 	}
 }
 
@@ -600,10 +609,10 @@ func TestHandlerMrkdwnSanitizationAndLogHygiene(t *testing.T) {
 	})
 	h.Wait()
 
-	post := f.nextPost(t, 2*time.Second)
+	eph := f.nextEphemeral(t, 2*time.Second)
 	// Triple backticks only appear for the SQL block (opening and closing), never inside the question header.
-	if got := strings.Count(post.Text, "```"); got != 2 {
-		t.Errorf("backtick fence count = %d, want 2:\n%s", got, post.Text)
+	if got := strings.Count(eph.Text, "```"); got != 2 {
+		t.Errorf("backtick fence count = %d, want 2:\n%s", got, eph.Text)
 	}
 
 	logs := buf.String()
@@ -619,7 +628,7 @@ func TestHandlerMrkdwnSanitizationAndLogHygiene(t *testing.T) {
 
 func TestHandlerPostFailureKeepsPending(t *testing.T) {
 	f := newFakeSlack(t)
-	f.failPostErr = "channel_not_found"
+	f.failEphemeralErr = "internal_error"
 	st, dbPath := openTestStore(t)
 	gen := &stubGenerator{
 		fn: func(_ context.Context, req ai.Request) (ai.Response, error) {
@@ -661,8 +670,8 @@ func TestHandlerPostFailureKeepsPending(t *testing.T) {
 	if row.Status != store.StatusPendingApproval {
 		t.Errorf("status = %s, want %s", row.Status, store.StatusPendingApproval)
 	}
-	if !strings.Contains(buf.String(), "post failed") {
-		t.Errorf("log output missing %q: %s", "post failed", buf.String())
+	if !strings.Contains(buf.String(), "post ephemeral card failed") {
+		t.Errorf("log output missing %q: %s", "post ephemeral card failed", buf.String())
 	}
 }
 
@@ -768,7 +777,7 @@ func TestHandlerRedactsPIIBeforeStoreAIAndLogs(t *testing.T) {
 
 	f.sendSlashCommand(t, "env_pii_redact", 0, "C123", "U456", rawQuestion)
 	_ = f.nextAck(t, 2*time.Second)
-	post := f.nextPost(t, 2*time.Second)
+	resp := f.nextResponse(t, 2*time.Second)
 	h.Wait()
 
 	// 1. SQLite requests.question must never store raw PII.
@@ -796,9 +805,9 @@ func TestHandlerRedactsPIIBeforeStoreAIAndLogs(t *testing.T) {
 		t.Errorf("ai.Generate leaked raw PII: %q", sentQ)
 	}
 
-	// 3. Slack channel echo must only contain redacted text.
-	if strings.Contains(post.Text, rawTCKN) || strings.Contains(post.Text, rawEmail) {
-		t.Errorf("slack post leaked raw PII: %q", post.Text)
+	// 3. Slack ephemeral echo must only contain redacted text.
+	if strings.Contains(resp.Text, rawTCKN) || strings.Contains(resp.Text, rawEmail) {
+		t.Errorf("slack response leaked raw PII: %q", resp.Text)
 	}
 
 	// 4. Logs must report only counts/types, never raw PII values.
@@ -833,11 +842,11 @@ func TestHandlerBlocksPIIInBlockMode(t *testing.T) {
 
 	f.sendSlashCommand(t, "env_pii_block", 0, "C123", "U456", "TC 10000000146 siparişleri")
 	_ = f.nextAck(t, 2*time.Second)
-	post := f.nextPost(t, 2*time.Second)
+	resp := f.nextResponse(t, 2*time.Second)
 	h.Wait()
 
-	if post.Text != piiBlockedMessage {
-		t.Errorf("post = %q, want %q", post.Text, piiBlockedMessage)
+	if resp.Text != piiBlockedMessage || f.postCount() != 0 {
+		t.Errorf("response = %q posts=%d, want %q / 0", resp.Text, f.postCount(), piiBlockedMessage)
 	}
 	if ids := requestIDs(t, dbPath); len(ids) != 0 {
 		t.Errorf("requests count = %d, want 0 in block mode", len(ids))
@@ -874,7 +883,7 @@ func TestHandlerPassesThroughPIIInOffMode(t *testing.T) {
 
 	f.sendSlashCommand(t, "env_pii_off", 0, "C123", "U456", rawQ)
 	_ = f.nextAck(t, 2*time.Second)
-	_ = f.nextPost(t, 2*time.Second)
+	_ = f.nextResponse(t, 2*time.Second)
 	h.Wait()
 
 	if got := gen.lastRequest().Question; got != rawQ {
