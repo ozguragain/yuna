@@ -6,63 +6,200 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/slack-go/slack"
 
 	"github.com/ozguragain/yuna/orchestrator/internal/ai"
 )
 
 const (
-	maxMessageRunes = 3000
-	maxPostAttempts = 3
+	maxMessageRunes  = 3000
+	maxPostAttempts  = 3
+	maxDBDetailRunes = 300
 
 	emptyQuestionMessage   = "Soru yaz: `/ask 2025'te en çok satan 5 ürün?`"
 	questionTooLongMessage = "Soru en fazla 500 karakter olabilir."
 	piiBlockedMessage      = "Soruda kişisel veri (PII) tespit edildi; güvenlik politikası gereği işlenmedi. Kişisel bilgileri çıkarıp tekrar dene."
-	notInChannelMessage    = "Bu kanalda değilim. Önce `/invite @yuna` ile beni kanala davet et."
+	queryTimeoutMessage    = "Sorgu zaman aşımına uğradı (15 sn sınırı). Tarih aralığını veya kapsamı daraltıp tekrar dene."
 	exampleQuestionHint    = `Örnek: "2025 Haziran'da en çok satan 5 ürün?"`
 )
 
-// Poster sends a formatted message to a Slack channel.
+// Poster sends and updates messages in a Slack channel and via response_url.
 type Poster interface {
 	Post(ctx context.Context, channel, text string) error
-}
-
-// EphemeralResponder sends a one-off ephemeral notice to a slash command's
-// response_url. It is only used when chat.postMessage fails with not_in_channel.
-type EphemeralResponder interface {
+	PostBlocks(ctx context.Context, channel, fallbackText string, blocks ...slack.Block) (string, error)
+	UpdateBlocks(ctx context.Context, channel, ts, fallbackText string, blocks ...slack.Block) error
+	PostEphemeral(ctx context.Context, channel, user, text string) error
+	PostEphemeralBlocks(ctx context.Context, channel, user, fallbackText string, blocks ...slack.Block) error
 	PostEphemeralResponse(ctx context.Context, responseURL, text string) error
+	PostResponseBlocks(ctx context.Context, responseURL, fallbackText string, replaceOriginal bool, blocks ...slack.Block) error
+	DeleteResponse(ctx context.Context, responseURL string) error
 }
 
 // Sender posts messages via chat.postMessage and honours Slack 429 Retry-After
 // up to maxPostAttempts times. slack-go does not retry 429 on its own.
 type Sender struct {
-	api  *slack.Client
-	http *http.Client
+	api     *slack.Client
+	http    *http.Client
+	sleepFn func(context.Context, time.Duration) bool
 }
 
 // NewSender wraps api for channel posts.
 func NewSender(api *slack.Client) *Sender {
 	return &Sender{
-		api:  api,
-		http: &http.Client{Timeout: 5 * time.Second},
+		api:     api,
+		http:    &http.Client{Timeout: 5 * time.Second},
+		sleepFn: sleep,
 	}
 }
 
 // Post sends text as mrkdwn to channel via chat.postMessage.
 func (s *Sender) Post(ctx context.Context, channel, text string) error {
-	for attempt := 0; attempt < maxPostAttempts; attempt++ {
+	return s.retryOnRateLimit(ctx, "post", channel, func() error {
 		_, _, err := s.api.PostMessageContext(
 			ctx,
 			channel,
 			slack.MsgOptionText(text, false),
 		)
+		return err
+	})
+}
+
+// PostBlocks sends a Block Kit message with fallback text via chat.postMessage
+// and returns the Slack message timestamp.
+func (s *Sender) PostBlocks(ctx context.Context, channel, fallbackText string, blocks ...slack.Block) (string, error) {
+	var ts string
+	err := s.retryOnRateLimit(ctx, "post_blocks", channel, func() error {
+		var postErr error
+		_, ts, postErr = s.api.PostMessageContext(
+			ctx,
+			channel,
+			slack.MsgOptionText(fallbackText, false),
+			slack.MsgOptionBlocks(blocks...),
+		)
+		return postErr
+	})
+	return ts, err
+}
+
+// UpdateBlocks replaces an existing channel message via chat.update.
+func (s *Sender) UpdateBlocks(ctx context.Context, channel, ts, fallbackText string, blocks ...slack.Block) error {
+	return s.retryOnRateLimit(ctx, "update_blocks", channel, func() error {
+		_, _, _, err := s.api.UpdateMessageContext(
+			ctx,
+			channel,
+			ts,
+			slack.MsgOptionText(fallbackText, false),
+			slack.MsgOptionBlocks(blocks...),
+		)
+		return err
+	})
+}
+
+// PostEphemeral sends a user-only notice via chat.postEphemeral.
+func (s *Sender) PostEphemeral(ctx context.Context, channel, user, text string) error {
+	return s.retryOnRateLimit(ctx, "post_ephemeral", channel, func() error {
+		_, err := s.api.PostEphemeralContext(
+			ctx,
+			channel,
+			user,
+			slack.MsgOptionText(text, false),
+		)
+		return err
+	})
+}
+
+// PostEphemeralBlocks sends a user-only Block Kit card via chat.postEphemeral.
+func (s *Sender) PostEphemeralBlocks(ctx context.Context, channel, user, fallbackText string, blocks ...slack.Block) error {
+	return s.retryOnRateLimit(ctx, "post_ephemeral_blocks", channel, func() error {
+		_, err := s.api.PostEphemeralContext(
+			ctx,
+			channel,
+			user,
+			slack.MsgOptionText(fallbackText, false),
+			slack.MsgOptionBlocks(blocks...),
+		)
+		return err
+	})
+}
+
+// PostResponseBlocks posts an ephemeral Block Kit payload to a slash-command
+// or block_actions response_url. Setting replaceOriginal=true replaces the
+// originating ephemeral card in place.
+func (s *Sender) PostResponseBlocks(ctx context.Context, responseURL, fallbackText string, replaceOriginal bool, blocks ...slack.Block) error {
+	payload := struct {
+		ResponseType    string        `json:"response_type"`
+		ReplaceOriginal bool          `json:"replace_original,omitempty"`
+		Text            string        `json:"text"`
+		Blocks          []slack.Block `json:"blocks"`
+	}{
+		ResponseType:    "ephemeral",
+		ReplaceOriginal: replaceOriginal,
+		Text:            fallbackText,
+		Blocks:          blocks,
+	}
+	return s.postResponseJSON(ctx, "response_blocks", responseURL, payload)
+}
+
+// DeleteResponse deletes the originating ephemeral message via response_url.
+// Per Slack docs, delete_original must be the sole attribute in the JSON body.
+func (s *Sender) DeleteResponse(ctx context.Context, responseURL string) error {
+	payload := struct {
+		DeleteOriginal bool `json:"delete_original"`
+	}{
+		DeleteOriginal: true,
+	}
+	return s.postResponseJSON(ctx, "response_delete", responseURL, payload)
+}
+
+func (s *Sender) postResponseJSON(ctx context.Context, op, responseURL string, payload any) error {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	return s.retryOnRateLimit(ctx, op, "response_url", func() error {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, responseURL, bytes.NewReader(body))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := s.http.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if resp.StatusCode == http.StatusTooManyRequests {
+			secs, _ := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After")))
+			return &slack.RateLimitedError{RetryAfter: time.Duration(secs) * time.Second}
+		}
+		if resp.StatusCode >= 300 {
+			return fmt.Errorf("response_url status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		}
+		var slackResp struct {
+			OK    bool   `json:"ok"`
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(raw, &slackResp) == nil && !slackResp.OK && slackResp.Error != "" {
+			return slack.SlackErrorResponse{Err: slackResp.Error}
+		}
+		return nil
+	})
+}
+
+func (s *Sender) retryOnRateLimit(ctx context.Context, op, channel string, fn func() error) error {
+	for attempt := 0; attempt < maxPostAttempts; attempt++ {
+		err := fn()
 		if err == nil {
 			return nil
 		}
@@ -76,52 +213,54 @@ func (s *Sender) Post(ctx context.Context, channel, text string) error {
 		if wait <= 0 {
 			wait = time.Second
 		}
-		log.Printf("slack 429 retry channel=%s attempt=%d retry_after=%s", channel, attempt+1, wait)
-		if !sleep(ctx, wait) {
+		log.Printf("slack 429 retry op=%s channel=%s attempt=%d retry_after=%s", op, channel, attempt+1, wait)
+		waitFn := s.sleepFn
+		if waitFn == nil {
+			waitFn = sleep
+		}
+		if !waitFn(ctx, wait) {
 			return ctx.Err()
 		}
 	}
 	return nil
 }
 
-// PostEphemeralResponse posts an ephemeral notice to a slash command's
-// response_url when chat.postMessage cannot reach the channel (not_in_channel).
+// PostEphemeralResponse posts a plain ephemeral notice to a slash command's response_url.
 func (s *Sender) PostEphemeralResponse(ctx context.Context, responseURL, text string) error {
-	body, err := json.Marshal(struct {
+	payload := struct {
 		ResponseType string `json:"response_type"`
 		Text         string `json:"text"`
 	}{
 		ResponseType: "ephemeral",
 		Text:         text,
-	})
-	if err != nil {
-		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, responseURL, bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := s.http.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		return fmt.Errorf("response_url status %d", resp.StatusCode)
-	}
-	return nil
+	return s.postResponseJSON(ctx, "response_ephemeral", responseURL, payload)
 }
 
-func isNotInChannel(err error) bool {
+func isChannelAccessError(err error) bool {
+	return isSlackError(err, "not_in_channel") || isSlackError(err, "channel_not_found")
+}
+
+func isInvalidBlocks(err error) bool {
+	return isSlackError(err, "invalid_blocks")
+}
+
+func channelPublishFallbackNote(err error) string {
+	if isChannelAccessError(err) {
+		return "Sonuç kanala paylaşılamadı (bu kanalda değilim; kanala paylaşmak için önce `/invite @yuna` ile beni davet et). Sonuç yalnızca senin ekranında gösteriliyor."
+	}
+	return "Sonuç geçici bir hata nedeniyle kanala paylaşılamadı; yalnızca senin ekranında gösteriliyor."
+}
+
+func isSlackError(err error, code string) bool {
 	if err == nil {
 		return false
 	}
 	var slackErr slack.SlackErrorResponse
 	if errors.As(err, &slackErr) {
-		return slackErr.Err == "not_in_channel"
+		return slackErr.Err == code
 	}
-	return strings.Contains(err.Error(), "not_in_channel")
+	return strings.Contains(err.Error(), code)
 }
 
 // sqlMessage formats a generated SQL response for the channel in Turkish.
@@ -184,6 +323,38 @@ func errorMessage(question, reqID string, err error) string {
 
 	return truncateMessage(
 		fmt.Sprintf("*%s*\nBeklenmeyen bir hata oluştu. · `%s`", q, reqID),
+		maxMessageRunes,
+	)
+}
+
+// dbErrorMessage maps PostgreSQL SQLSTATE errors and timeouts to concise
+// Turkish user-facing copy without leaking connection strings or stack traces.
+func dbErrorMessage(err error) string {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "42501", "25006":
+			return "Yetki hatası: sorgu yalnızca izinli `ai` görünümlerini salt okunur okuyabilir."
+		case "57014":
+			return queryTimeoutMessage
+		case "42703", "42P01", "42601", "42883":
+			detail := truncateRunes(sanitizeInline(pgErr.Message), maxDBDetailRunes)
+			if detail != "" {
+				return fmt.Sprintf("Sorgu veritabanında doğrulanamadı (`%s`): %s", pgErr.Code, detail)
+			}
+			return fmt.Sprintf("Sorgu veritabanında doğrulanamadı (`%s`).", pgErr.Code)
+		}
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return queryTimeoutMessage
+	}
+	return "Veritabanı sorguyu çalıştıramadı, birazdan tekrar dene."
+}
+
+// previewErrorMessage formats a failed EXPLAIN pre-check for the channel.
+func previewErrorMessage(question, reqID string, err error) string {
+	return truncateMessage(
+		fmt.Sprintf("*%s*\n%s · `%s`", formatQuestion(question), dbErrorMessage(err), reqID),
 		maxMessageRunes,
 	)
 }

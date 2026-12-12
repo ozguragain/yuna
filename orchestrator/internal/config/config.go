@@ -15,12 +15,14 @@ import (
 )
 
 const (
-	appName              = "yuna-orchestrator" // pg_stat_activity owner tag
-	roleConnectionLimit  = 5
-	defaultMaxConns      = 4
-	roleStatementTimeout = 15 * time.Second
-	minQueryTimeout      = roleStatementTimeout + time.Second
-	minTokenLength       = 16
+	appName                = "yuna-orchestrator" // pg_stat_activity owner tag
+	roleConnectionLimit    = 5
+	defaultMaxConns        = 4
+	roleStatementTimeout   = 15 * time.Second
+	minQueryTimeout        = roleStatementTimeout + time.Second
+	minTokenLength         = 16
+	defaultSlackMaxTabRows = 20
+	maxSlackTableRows      = 99
 )
 
 var (
@@ -82,8 +84,9 @@ type AI struct {
 }
 
 type Slack struct {
-	BotToken Secret // xoxb-, bot token
-	AppToken Secret // xapp-, app-level token with connections:write
+	BotToken     Secret // xoxb-, bot token
+	AppToken     Secret // xapp-, app-level token with connections:write
+	MaxTableRows int    // 1..99; Slack TableBlock allows max 100 rows including header
 }
 
 // Enabled reports whether Slack is wired up. Tokens are optional in weeks 1-3,
@@ -132,8 +135,9 @@ func load(get func(string) (string, bool)) (Config, error) {
 			Timeout: e.dur("AI_TIMEOUT", 120*time.Second),
 		},
 		Slack: Slack{
-			BotToken: e.secret("SLACK_BOT_TOKEN"),
-			AppToken: e.secret("SLACK_APP_TOKEN"),
+			BotToken:     e.secret("SLACK_BOT_TOKEN"),
+			AppToken:     e.secret("SLACK_APP_TOKEN"),
+			MaxTableRows: e.int("SLACK_MAX_TABLE_ROWS", defaultSlackMaxTabRows),
 		},
 		Query: Query{
 			Timeout:      e.dur("QUERY_TIMEOUT", 20*time.Second),
@@ -237,6 +241,9 @@ func (s Slack) validate() []error {
 	}
 	if app != "" && !strings.HasPrefix(app, "xapp-") {
 		errs = append(errs, errors.New("SLACK_APP_TOKEN: want xapp- prefix (app-level token with connections:write)"))
+	}
+	if s.MaxTableRows < 1 || s.MaxTableRows > maxSlackTableRows {
+		errs = append(errs, fmt.Errorf("SLACK_MAX_TABLE_ROWS: %d: want 1..%d (Slack TableBlock max 100 rows including header)", s.MaxTableRows, maxSlackTableRows))
 	}
 	return errs
 }
