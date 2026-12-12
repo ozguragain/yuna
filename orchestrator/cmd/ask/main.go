@@ -59,6 +59,7 @@ type output struct {
 	EstCost           float64         `json:"est_cost,omitempty"`
 	PlanRows          int64           `json:"plan_rows,omitempty"`
 	RawPlan           json.RawMessage `json:"raw_plan,omitempty"`
+	Warnings          []string        `json:"warnings,omitempty"`
 }
 
 func main() { os.Exit(run()) }
@@ -94,6 +95,7 @@ func run() int {
 		return exitUsage
 	}
 	poolConfig.MaxConns = 1
+	notices := dbexec.AttachNotices(poolConfig)
 	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ask: pool: %v\n", err)
@@ -178,11 +180,15 @@ func run() int {
 		out.Explanation = "supplied with -sql"
 	}
 
-	limits := dbexec.Limits{MaxRows: cfg.Query.MaxRows, MaxCellBytes: cfg.Query.MaxCellBytes}
+	limits := dbexec.Limits{
+		MaxRows:      cfg.Query.MaxRows,
+		MaxCellBytes: cfg.Query.MaxCellBytes,
+		RedactCells:  cfg.PII.Mode != "off",
+	}
 	if *maxRows > 0 {
 		limits.MaxRows = *maxRows
 	}
-	executor := dbexec.New(pool, limits)
+	executor := dbexec.NewWithNotices(pool, limits, notices)
 
 	if *preview {
 		plan, err := executor.Preview(ctx, dbexec.Artifact{Kind: "sql", SQL: sql})
@@ -196,10 +202,14 @@ func run() int {
 			out.EstCost = plan.EstCost
 			out.PlanRows = plan.PlanRows
 			out.RawPlan = json.RawMessage(plan.RawJSON)
+			out.Warnings = plan.Warnings
 			emit(out, true)
 			return exitOK
 		}
 		fmt.Printf("est_cost=%g plan_rows=%d\n", plan.EstCost, plan.PlanRows)
+		for _, w := range plan.Warnings {
+			fmt.Printf("warning: %s\n", w)
+		}
 		fmt.Println(plan.Plan)
 		return exitOK
 	}
