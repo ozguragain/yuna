@@ -11,7 +11,7 @@ keeps the fixture and `ai_readonly` enforces the column boundary.
 | `postgres` | `postgres:16-alpine` | Fixture database; schema and seed are applied by `make db-rebuild` |
 | `chromadb` | `chromadb/chroma:1.5.9` | Schema retrieval store (`ddl`, `glossary`, `examples`) |
 | `ai-engine` | `ai-engine/Dockerfile` (`python:3.12-slim`) | FastAPI service: `/healthz` and `POST /v1/sql/generate` |
-| `orchestrator` | `orchestrator/Dockerfile` | Go service: SQLite store, AI client, two-connection Slack Socket Mode `/ask` handler, and `/healthz` |
+| `orchestrator` | `orchestrator/Dockerfile` | Go service: SQLite store, AI client, read-only PostgreSQL executor (`dbexec`), two-connection Slack Socket Mode HITL handler, and `/healthz` |
 
 Only PostgreSQL binds a loopback host port (`127.0.0.1:${PG_HOST_PORT:-5433}:5432`)
 for local inspection. Use `make psql` or `docker compose exec` for the other services.
@@ -93,10 +93,10 @@ hourly.
 ## Slack setup
 
 1. Create a Slack app from [infra/slack/app-manifest.json](infra/slack/app-manifest.json)
-   (Socket Mode enabled, `/ask` slash command, `chat:write` and `commands` bot scopes).
-2. Install the app to your workspace and invite `@yuna` to the target channel (`/invite @yuna`).
+   (Socket Mode and Interactivity enabled, `/ask` slash command, `chat:write` and `commands` bot scopes).
+2. Install the app to your workspace and invite `@yuna` to channels where you want shared results (`/invite @yuna`). Ephemeral `/ask` cards and private results also work via `response_url` in channels where `@yuna` is not invited.
 3. Set `SLACK_BOT_TOKEN` (`xoxb-...`) and `SLACK_APP_TOKEN` (`xapp-...`) in `.env`.
-   Optional: set `SLACK_TEST_CHANNEL` (`C0...`) for `make slack-smoke`.
+   Optional: set `SLACK_TEST_CHANNEL` (`C0...`) for `make slack-smoke`, and `SLACK_MAX_TABLE_ROWS` (default `20`, range `1..99`) to cap rows shown in Slack tables.
    When both tokens are empty, `orchestrator` runs normally with Slack disabled.
 4. Verify transport and posting:
    ```sh
@@ -104,28 +104,48 @@ hourly.
    make slack-smoke
    ```
 
-### `/ask` lifecycle and error mapping
+### `/ask` HITL lifecycle and error mapping
 
 `orchestrator` opens two independent Socket Mode connections (staggered by 2s).
-Every `/ask` envelope is acknowledged immediately (`{}`), deduplicated in SQLite
-(`envelopes`, 24h retention), sent to `ai-engine`, stored as `PENDING_APPROVAL`
-(15m expiry), and posted back via `chat.postMessage` (truncated at 3 000 runes).
-SQL is not executed yet; interactive approval cards and execution arrive in Week 6.
+Every `/ask` and `block_actions` envelope is acknowledged immediately (`{}`) and
+deduplicated in SQLite (`envelopes`, 24h retention).
 
-| Condition | Channel message (Turkish) | Store status |
+1. `/ask` applies ingress PII redaction (`internal/redact`), calls `ai-engine`,
+   runs a read-only `EXPLAIN (FORMAT JSON)` preview (`dbexec.Preview`, capturing
+   `pgx` notices into `Preview.Warnings`), stores `PENDING_APPROVAL` (15m TTL),
+   and sends a private **ephemeral** Block Kit approval card to the requester
+   with three actions: **Onayla ve Kanala Paylaş**, **Sadece Bana Göster**, and
+   **Reddet** (button `value` carries only the store UUID, never SQL).
+2. Only the original requester can act on the card (`cb.User.ID == req.SlackUser`).
+   Approving claims the row atomically (`PENDING_APPROVAL → EXECUTING`, checking
+   TTL and `args_hash`), executes the stored SQL via `ai_readonly`
+   (`BEGIN READ ONLY`, `QUERY_TIMEOUT`, `QUERY_MAX_ROWS`, cell PII redaction),
+   writes an append-only `audit` row (`row_count`/`truncated`/`duration_ms`,
+   never row data), and renders an answer-first `TableBlock` (≤20 cols, ≤9 500
+   aggregate chars; automatic monospace fallback on wider tables or `invalid_blocks`).
+3. **Onayla ve Kanala Paylaş** posts the permanent result card to the channel
+   first and deletes the ephemeral card only after `chat.postMessage` succeeds;
+   if channel delivery fails (`not_in_channel`, `channel_not_found`, or 5xx),
+   the result is delivered ephemerally with an `/invite @yuna` hint so no executed
+   result is lost.
+
+| Condition | Ephemeral message (Turkish) | Store status |
 | --- | --- | --- |
 | Empty `/ask` | `Soru yaz: /ask 2025'te en çok satan 5 ürün?` | none |
 | Question > 500 runes | `Soru en fazla 500 karakter olabilir.` | none |
+| `PII_MASK_MODE=block` hit | `Soruda kişisel veri (PII) tespit edildi; ...` | none |
 | `NO_RELEVANT_SCHEMA` (422) | `Bu soru şemayla cevaplanamıyor: ...` + example + `req_…` | `FAILED` |
 | `INVALID_OUTPUT` (502) | `Model geçerli SQL üretmedi, soruyu somutlaştır.` + `req_…` | `FAILED` |
 | `LLM_UNAVAILABLE` / `LLM_TIMEOUT` / network | `Model yanıt vermedi, birazdan tekrar dene.` + `req_…` | `FAILED` |
+| DB permission (`42501` / `25006`) | `Yetki hatası: sorgu yalnızca izinli ai görünümlerini salt okunur okuyabilir.` | `FAILED` |
+| DB timeout (`57014` / deadline) | `Sorgu zaman aşımına uğradı (15 sn sınırı)...` | `FAILED` |
+| DB validation (`42703` / `42P01` / `42601` / `42883`) | `Sorgu veritabanında doğrulanamadı (<code>): ...` | `FAILED` |
 | Other error | `Beklenmeyen bir hata oluştu.` + `req_…` | `FAILED` |
-| `not_in_channel` on post | Ephemeral `/invite @yuna` hint via `response_url` | `FAILED` |
 
 ### Orchestrator `/healthz`
 
 ```json
-{"status":"ok","slack":"up","slack_connections":2}
+{"status":"ok","slack":"up","slack_connections":2,"postgres":"up"}
 ```
 
 | Field | Values / meaning |
@@ -133,6 +153,7 @@ SQL is not executed yet; interactive approval cards and execution arrive in Week
 | `status` | `ok` while the HTTP server is serving |
 | `slack` | `disabled` (no tokens), `connecting` (first 30s before first `hello`), `up` (`slack_connections > 0`), `degraded` (tokens set, 0 live connections after 30s) |
 | `slack_connections` | Number of Socket Mode connections currently online (0..2) |
+| `postgres` | `up` (1s `Ping` succeeded), `down` (pool ping failed), or `disabled` (unit tests without `PGHOST`) |
 
 ## SQL generation
 
