@@ -14,10 +14,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	slackapi "github.com/slack-go/slack"
 
 	"github.com/ozguragain/yuna/orchestrator/internal/ai"
 	"github.com/ozguragain/yuna/orchestrator/internal/config"
+	"github.com/ozguragain/yuna/orchestrator/internal/dbexec"
 	yunaslack "github.com/ozguragain/yuna/orchestrator/internal/slack"
 	"github.com/ozguragain/yuna/orchestrator/internal/store"
 )
@@ -29,12 +31,14 @@ const (
 	pruneInterval        = time.Hour
 	envelopeRetention    = 24 * time.Hour
 	shutdownTimeout      = 5 * time.Second
+	healthPingTimeout    = time.Second
 )
 
 type healthResponse struct {
 	Status           string `json:"status"`
 	Slack            string `json:"slack"`
 	SlackConnections int    `json:"slack_connections"`
+	Postgres         string `json:"postgres"`
 }
 
 func main() {
@@ -89,6 +93,42 @@ func run(ctx context.Context, cfg config.Config, ready chan<- string) error {
 	aiClient := ai.New(cfg.AI)
 
 	var (
+		pgPool *pgxpool.Pool
+		pgExec dbexec.Executor
+	)
+	if cfg.Postgres.Host != "" {
+		poolCfg, err := pgxpool.ParseConfig(cfg.Postgres.DSN())
+		if err != nil {
+			return fmt.Errorf("postgres dsn: %w", err)
+		}
+		poolCfg.MaxConns = int32(cfg.Postgres.MaxConnections)
+		notices := dbexec.AttachNotices(poolCfg)
+		pgPool, err = pgxpool.NewWithConfig(ctx, poolCfg)
+		if err != nil {
+			return fmt.Errorf("postgres pool: %w", err)
+		}
+		defer pgPool.Close()
+
+		pingTimeout := cfg.Postgres.ConnectTimeout
+		if pingTimeout <= 0 {
+			pingTimeout = 5 * time.Second
+		}
+		pingCtx, pingCancel := context.WithTimeout(ctx, pingTimeout)
+		err = pgPool.Ping(pingCtx)
+		pingCancel()
+		if err != nil {
+			return fmt.Errorf("postgres ping: %w", err)
+		}
+		pgExec = dbexec.NewWithNotices(pgPool, dbexec.Limits{
+			MaxRows:      cfg.Query.MaxRows,
+			MaxCellBytes: cfg.Query.MaxCellBytes,
+			RedactCells:  cfg.PII.Mode != "off",
+		}, notices)
+		log.Printf("postgres: connected host=%s db=%s user=%s max_conns=%d",
+			cfg.Postgres.Host, cfg.Postgres.Database, cfg.Postgres.User, cfg.Postgres.MaxConnections)
+	}
+
+	var (
 		wg      sync.WaitGroup
 		conns   []*yunaslack.Conn
 		handler *yunaslack.Handler
@@ -102,6 +142,10 @@ func run(ctx context.Context, cfg config.Config, ready chan<- string) error {
 		sender := yunaslack.NewSender(api)
 		handler = yunaslack.NewHandler(st, aiClient, sender, cfg.AI.Timeout)
 		handler.SetPIIMode(cfg.PII.Mode)
+		handler.SetMaxTableRows(cfg.Slack.MaxTableRows)
+		if pgExec != nil {
+			handler.SetExecutor(pgExec, cfg.Query.Timeout)
+		}
 
 		conn1 := yunaslack.New(api, "conn-1")
 		conn2 := yunaslack.New(api, "conn-2")
@@ -121,18 +165,29 @@ func run(ctx context.Context, cfg config.Config, ready chan<- string) error {
 	}()
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		snaps := make([]yunaslack.Snapshot, len(conns))
 		for i, c := range conns {
 			snaps[i] = c.Snapshot()
 		}
 		state, active := slackHealth(cfg.Slack.Enabled(), startedAt, time.Now(), snaps)
+		pgState := "disabled"
+		if pgPool != nil {
+			pingCtx, pingCancel := context.WithTimeout(r.Context(), healthPingTimeout)
+			if err := pgPool.Ping(pingCtx); err == nil {
+				pgState = "up"
+			} else {
+				pgState = "down"
+			}
+			pingCancel()
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(healthResponse{
 			Status:           "ok",
 			Slack:            state,
 			SlackConnections: active,
+			Postgres:         pgState,
 		})
 	})
 

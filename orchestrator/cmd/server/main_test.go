@@ -144,8 +144,8 @@ func TestServerDisabledSlackAndGracefulShutdown(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 		t.Fatalf("decode /healthz: %v", err)
 	}
-	if body.Status != "ok" || body.Slack != "disabled" || body.SlackConnections != 0 {
-		t.Fatalf("/healthz = %+v, want {ok disabled 0}", body)
+	if body.Status != "ok" || body.Slack != "disabled" || body.SlackConnections != 0 || body.Postgres != "disabled" {
+		t.Fatalf("/healthz = %+v, want {ok disabled 0 disabled}", body)
 	}
 
 	cancel()
@@ -307,5 +307,83 @@ func TestServerRecoversOrphanGeneratingOnBoot(t *testing.T) {
 	}
 	if got.DecidedAt == nil {
 		t.Error("orphan decided_at is nil after recovery")
+	}
+}
+
+func TestServerRecoversOrphanExecutingOnBoot(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+
+	base := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	seedStore, err := store.Open(context.Background(), dbPath)
+	if err != nil {
+		t.Fatalf("seed store.Open: %v", err)
+	}
+	req, err := seedStore.Create(context.Background(), store.NewRequest{SlackUser: "U1", Question: "in-flight exec"}, base)
+	if err != nil {
+		t.Fatalf("seed Create: %v", err)
+	}
+	if err := seedStore.SetPending(context.Background(), req.ID, store.Artifact{
+		Kind: "query",
+		Tool: "postgres.query",
+		SQL:  "SELECT 1",
+	}, base.Add(15*time.Minute), base); err != nil {
+		t.Fatalf("seed SetPending: %v", err)
+	}
+	if _, err := seedStore.Claim(context.Background(), req.ID, base.Add(time.Minute)); err != nil {
+		t.Fatalf("seed Claim: %v", err)
+	}
+	if err := seedStore.Close(); err != nil {
+		t.Fatalf("seed Close: %v", err)
+	}
+
+	aiURL, _ := url.Parse("http://127.0.0.1:8000")
+	cfg := config.Config{
+		Health: config.Health{Addr: "127.0.0.1:0"},
+		Store:  config.Store{Path: dbPath},
+		AI: config.AI{
+			BaseURL: aiURL,
+			Token:   config.Secret("0123456789abcdef"),
+			Timeout: 5 * time.Second,
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	ready := make(chan string, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- run(ctx, cfg, ready)
+	}()
+
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatalf("run exited early: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not start within 2s")
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("run returned %v, want nil", err)
+	}
+
+	verifyStore, err := store.Open(context.Background(), dbPath)
+	if err != nil {
+		t.Fatalf("verify store.Open: %v", err)
+	}
+	defer verifyStore.Close()
+
+	got, err := verifyStore.Get(context.Background(), req.ID)
+	if err != nil {
+		t.Fatalf("verify Get: %v", err)
+	}
+	if got.Status != store.StatusFailed {
+		t.Errorf("orphan executing status = %s, want FAILED", got.Status)
+	}
+	audits, err := verifyStore.AuditFor(context.Background(), req.ID)
+	if err != nil {
+		t.Fatalf("verify AuditFor: %v", err)
+	}
+	if len(audits) != 1 || audits[0].Kind != store.AuditKindExecution || audits[0].Err == "" {
+		t.Errorf("audits = %+v, want 1 recovery execution audit with error", audits)
 	}
 }
