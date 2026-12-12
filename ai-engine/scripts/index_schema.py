@@ -30,7 +30,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"FAIL: {exc}", file=sys.stderr)
         return 1
 
-    store = target(shared_client(settings), "ddl", reset=args.reset)
+    store = target(
+        shared_client(settings),
+        "ddl",
+        reset=args.reset,
+        extra_metadata={"schema_fingerprint": dump.fingerprint},
+    )
     documents = [render_table(table) for table in dump.tables]
     count = upsert(
         store,
@@ -38,10 +43,9 @@ def main(argv: list[str] | None = None) -> int:
         documents=documents,
         metadatas=[metadata(kind="ddl", tables=table.name) for table in dump.tables],
         embeddings=embed(documents),
+        prune_prefix="ddl:",
     )
 
-    # The count comes from the dump, never from a literal: a schema that grows must
-    # not need an edit here.
     if count != len(dump.tables):
         print(f"FAIL: ddl holds {count} documents, dump has {len(dump.tables)} tables", file=sys.stderr)
         return 1

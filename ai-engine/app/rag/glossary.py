@@ -1,7 +1,7 @@
-"""The Turkish glossary, read once per process.
+"""The business glossary, read once per process.
 
-The loaders embed `term — definition`; the prompt shows the same pair back to the
-model, so a term that retrieves is a term the model can explain.
+The loaders embed `term (aliases) — definition`; the prompt shows `term: definition`
+(and optionally `sql_hint` only when GLOSSARY_SQL_HINTS=true).
 """
 
 from __future__ import annotations
@@ -24,6 +24,8 @@ class Term(BaseModel):
     definition: str = Field(min_length=1)
     aliases: tuple[str, ...] = ()
     tables: tuple[str, ...] = ()
+    sql_hint: str = ""
+    lang: str = "tr"
 
 
 class Glossary(BaseModel):
@@ -34,11 +36,24 @@ class Glossary(BaseModel):
     def __len__(self) -> int:
         return len(self.terms)
 
+    def entry(self, term: str) -> Term | None:
+        for item in self.terms:
+            if item.term == term:
+                return item
+        return None
+
     def definition(self, term: str) -> str:
-        for entry in self.terms:
-            if entry.term == term:
-                return entry.definition
-        return ""
+        item = self.entry(term)
+        return item.definition if item is not None else ""
+
+    def sql_hint(self, term: str) -> str:
+        item = self.entry(term)
+        return item.sql_hint if item is not None else ""
+
+    def terms_for_locale(self, locale: str = "tr") -> list[Term]:
+        base = (locale or "tr").lower().split("-")[0]
+        matched = [item for item in self.terms if item.lang.lower() == base]
+        return matched if matched else list(self.terms)
 
 
 def load_glossary(path: Path) -> Glossary:

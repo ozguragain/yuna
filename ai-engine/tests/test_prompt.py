@@ -1,14 +1,15 @@
-"""Prompt shape: no hidden columns, verbatim question, blocks in order."""
+"""Prompt shape: KV-cache prefix ordering, relative dates, no hidden columns, verbatim question."""
 
 from __future__ import annotations
 
 import re
+from datetime import date
 from pathlib import Path
 
 import pytest
 
 from app.rag.glossary import load_glossary
-from app.rag.prompt import DEFAULT_LOCALE, LOCALE_NAMES, build_messages
+from app.rag.prompt import DEFAULT_LOCALE, LOCALE_NAMES, build_messages, prompt_version
 from app.rag.retriever import Retrieved, retrieve
 from app.rag.schema import load_dump
 from app.schemas import PreviousAttempt
@@ -77,9 +78,64 @@ def test_unknown_locale_falls_back_with_a_warning(dump, glossary, caplog):
 
 def test_locale_does_not_touch_the_rules(dump, glossary):
     def rules(text: str) -> list[str]:
-        return [line for line in text.splitlines() if line[:2] in {"1.", "2.", "3.", "4.", "5.", "6."}]
+        return [line for line in text.splitlines() if re.match(r"\d+\.", line)]
 
     assert rules(system(dump, glossary, locale="tr")) == rules(system(dump, glossary, locale="en"))
+
+
+def test_kv_cache_block_order_static_prefix_before_dynamic_suffix(dump, glossary):
+    doc = "Q: Kaç sipariş var?\nSQL:\nSELECT count(*) FROM orders"
+    text = system(
+        dump,
+        glossary,
+        retrieved=_retrieved(
+            tables=["orders", "customers", "order_items"],
+            glossary=["aktif müşteri"],
+            examples=["ex_0001"],
+            example_docs=(doc,),
+        ),
+        reference_date=date(2025, 9, 30),
+        previous_attempt=PreviousAttempt(sql="SELECT bad FROM orders", error="unknown column"),
+    )
+
+    # Static prefix: rules -> answer shape -> language -> glossary -> alphabetical tables -> date hints
+    # Dynamic suffix: Today -> Examples -> Previous attempt
+    positions = [
+        text.index("Rules:"),
+        text.index("Reply shapes:"),
+        text.index("Write `explanation` in Turkish."),
+        text.index("Turkish business terms:"),
+        text.index("Schema: 3 of 4 tables."),
+        text.index("customers —"),
+        text.index("order_items —"),
+        text.index("orders —"),
+        text.index("order_items has no date column; filter dates on orders."),
+        text.index("Today is 2025-09-30 (Europe/Istanbul)."),
+        text.index("Examples:"),
+        text.index("Previous attempt:"),
+    ]
+    assert positions == sorted(positions)
+
+
+def test_reference_date_defaults_to_istanbul_today(dump, glossary):
+    text = system(dump, glossary)
+    assert re.search(r"Today is \d{4}-\d{2}-\d{2} \(Europe/Istanbul\)\.", text)
+
+
+def test_prompt_version_is_deterministic_and_tracks_sql_hints(glossary):
+    v_off = prompt_version(glossary, glossary_sql_hints=False)
+    v_off_again = prompt_version(glossary, glossary_sql_hints=False)
+    v_on = prompt_version(glossary, glossary_sql_hints=True)
+
+    assert len(v_off) == 12
+    assert v_off == v_off_again
+    assert v_off != v_on
+
+
+def test_rules_include_simple_count_and_redaction_calibration(dump, glossary):
+    text = system(dump, glossary)
+    assert "COUNT(*)" in text
+    assert "[REDACTED_*]" in text
 
 
 def test_previous_attempt_only_appears_when_given(dump, glossary):
@@ -117,11 +173,32 @@ def test_no_hint_when_the_table_has_its_own_date(dump, glossary):
     assert "has no date column" not in system(dump, glossary, retrieved=_retrieved(tables=["orders"]))
 
 
-def test_glossary_terms_carry_their_definition(dump, glossary):
+def test_glossary_terms_carry_their_definition_and_optional_sql_hint(dump, glossary):
     text = system(dump, glossary, retrieved=_retrieved(glossary=["aktif müşteri"]))
     assert "- aktif müşteri: Son 12 ayda en az bir siparişi olan müşteri." in text
     # Aliases are for humans; the prompt shows the canonical term only.
     assert "çalışan müşteri" not in text
+    assert "SQL hint:" not in text
+
+    from app.rag.glossary import Glossary, Term
+
+    hinted = Glossary(
+        terms=(
+            Term(
+                term="ciro",
+                definition="İptal edilmeyen sipariş tutarları.",
+                sql_hint="WHERE o.status <> 'cancelled'",
+            ),
+        )
+    )
+    text_off = system(
+        dump, hinted, retrieved=_retrieved(glossary=["ciro"]), glossary_sql_hints=False
+    )
+    text_on = system(
+        dump, hinted, retrieved=_retrieved(glossary=["ciro"]), glossary_sql_hints=True
+    )
+    assert "SQL hint:" not in text_off
+    assert "(SQL hint: WHERE o.status <> 'cancelled')" in text_on
 
 
 def test_examples_are_shown_verbatim_after_the_glossary(dump, glossary):

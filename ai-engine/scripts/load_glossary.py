@@ -23,6 +23,13 @@ def slug(term: str) -> str:
     return term.translate(_TURKISH).lower().replace(" ", "-")
 
 
+def format_embed_text(entry: dict) -> str:
+    """Embed `term (aliases) — definition`; sql_hint stays in metadata only."""
+    aliases = [str(a).strip() for a in (entry.get("aliases") or []) if str(a).strip()]
+    head = f"{entry['term']} ({', '.join(aliases)})" if aliases else str(entry["term"])
+    return f"{head} — {entry['definition']}"
+
+
 def read_terms(path: Path) -> list[dict]:
     raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     terms = raw.get("terms")
@@ -50,17 +57,25 @@ def main(argv: list[str] | None = None) -> int:
     terms = read_terms(args.glossary or settings.glossary_path)
     store = target(shared_client(settings), "glossary", reset=args.reset)
 
-    # The embedded text is "term — definition": the query is Turkish too, so both
-    # sides land in the same space. Aliases stay human-only.
-    documents = [f"{entry['term']} — {entry['definition']}" for entry in terms]
+    documents = [format_embed_text(entry) for entry in terms]
     count = upsert(
         store,
         ids=[f"glossary:{slug(entry['term'])}" for entry in terms],
         documents=documents,
         metadatas=[
-            metadata(kind="glossary", tables=",".join(entry["tables"])) for entry in terms
+            metadata(
+                kind="glossary",
+                tables=",".join(entry["tables"]),
+                lang=str(entry.get("lang") or "tr").lower(),
+                extra={
+                    "term": str(entry["term"]),
+                    "sql_hint": str(entry.get("sql_hint") or ""),
+                },
+            )
+            for entry in terms
         ],
         embeddings=embed(documents),
+        prune_prefix="glossary:",
     )
 
     if count != len(terms):

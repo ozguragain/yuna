@@ -3,6 +3,8 @@ name: yuna
 services:
   postgres:
     image: postgres:16-alpine
+    ports:
+      - "127.0.0.1:${PG_HOST_PORT:-5433}:5432"
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?gerekli}
@@ -46,10 +48,18 @@ services:
       LLM_API_KEY: ${LLM_API_KEY:-}
       LLM_TIMEOUT_S: ${LLM_TIMEOUT_S:-60}
       LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-1024}
+      LLM_PROBE_TIMEOUT_S: ${LLM_PROBE_TIMEOUT_S:-30}
+      LLM_THINKING: ${LLM_THINKING:-}
+      LLM_THINKING_BUDGET: ${LLM_THINKING_BUDGET:-}
       FAKE_FIXTURES: ${FAKE_FIXTURES:-}
       DUMP_PATH: /data/schema_dump.json
-      RETRIEVAL_MODE: ${RETRIEVAL_MODE:-full}
-      SQL_GUARD_IDENTIFIERS: ${SQL_GUARD_IDENTIFIERS:-log}
+      RETRIEVAL_MODE: ${RETRIEVAL_MODE:-ddl+glossary}
+      GLOSSARY_SQL_HINTS: ${GLOSSARY_SQL_HINTS:-false}
+      EXAMPLES_MAX_DISTANCE: ${EXAMPLES_MAX_DISTANCE:-0.45}
+      MAX_FLAT_TABLES: ${MAX_FLAT_TABLES:-30}
+      REFERENCE_DATE: ${REFERENCE_DATE:-}
+      SQL_GUARD_IDENTIFIERS: ${SQL_GUARD_IDENTIFIERS:-enforce}
+      ALLOW_VOLATILE_TIME_FUNCS: ${ALLOW_VOLATILE_TIME_FUNCS:-false}
       AI_INTERNAL_TOKEN: ${AI_INTERNAL_TOKEN:?gerekli}
       TZ: Europe/Istanbul
     # Fixtures are eval artefacts, not image content: dev-only read-only mount.
@@ -86,6 +96,10 @@ services:
       SQLITE_PATH: /var/lib/orchestrator/state.db
       SLACK_BOT_TOKEN: ${SLACK_BOT_TOKEN:-}
       SLACK_APP_TOKEN: ${SLACK_APP_TOKEN:-}
+      SLACK_MAX_TABLE_ROWS: ${SLACK_MAX_TABLE_ROWS:-20}
+      QUERY_TIMEOUT: ${QUERY_TIMEOUT:-20s}
+      QUERY_MAX_ROWS: ${QUERY_MAX_ROWS:-100}
+      PII_MASK_MODE: ${PII_MASK_MODE:-redact}
       TZ: Europe/Istanbul
     volumes:
       - orchestrator-state:/var/lib/orchestrator

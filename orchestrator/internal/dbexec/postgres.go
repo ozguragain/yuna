@@ -13,20 +13,28 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/ozguragain/yuna/orchestrator/internal/redact"
 )
 
 type Limits struct {
 	MaxRows      int
 	MaxCellBytes int
+	RedactCells  bool
 }
 
 type Postgres struct {
-	pool   *pgxpool.Pool
-	limits Limits
+	pool    *pgxpool.Pool
+	limits  Limits
+	notices *NoticeHub
 }
 
 func New(pool *pgxpool.Pool, limits Limits) *Postgres {
-	return &Postgres{pool: pool, limits: limits}
+	return NewWithNotices(pool, limits, nil)
+}
+
+func NewWithNotices(pool *pgxpool.Pool, limits Limits, notices *NoticeHub) *Postgres {
+	return &Postgres{pool: pool, limits: limits, notices: notices}
 }
 
 type explainDocument struct {
@@ -80,7 +88,16 @@ func summarizeNode(node *explainNode, depth int, lines *[]string) {
 }
 
 func (p *Postgres) Preview(ctx context.Context, a Artifact) (Preview, error) {
-	tx, err := p.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	conn, err := p.pool.Acquire(ctx)
+	if err != nil {
+		return Preview{}, fmt.Errorf("acquire: %w", err)
+	}
+	defer conn.Release()
+
+	detach := p.notices.attach(conn.Conn().PgConn())
+	defer detach()
+
+	tx, err := conn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return Preview{}, fmt.Errorf("begin: %w", err)
 	}
@@ -90,7 +107,12 @@ func (p *Postgres) Preview(ctx context.Context, a Artifact) (Preview, error) {
 	if err := tx.QueryRow(ctx, "EXPLAIN (FORMAT JSON) "+a.SQL).Scan(&raw); err != nil {
 		return Preview{}, fmt.Errorf("explain: %w", err)
 	}
-	return parsePreview(raw)
+	preview, err := parsePreview(raw)
+	if err != nil {
+		return Preview{}, err
+	}
+	preview.Warnings = detach()
+	return preview, nil
 }
 
 func (p *Postgres) Execute(ctx context.Context, a Artifact) (Result, error) {
@@ -124,7 +146,7 @@ func (p *Postgres) Execute(ctx context.Context, a Artifact) (Result, error) {
 		}
 		row := make([]string, len(values))
 		for i, value := range values {
-			row[i] = formatCell(value, p.limits.MaxCellBytes)
+			row[i] = formatCell(value, p.limits.MaxCellBytes, p.limits.RedactCells)
 		}
 		out.Rows = append(out.Rows, row)
 	}
@@ -153,8 +175,11 @@ func formatNumeric(n pgtype.Numeric) string {
 	return "NUMERIC"
 }
 
-func formatCell(value any, maxBytes int) string {
-	var text string
+func formatCell(value any, maxBytes int, redactPII bool) string {
+	var (
+		text      string
+		mayHasPII bool
+	)
 	switch v := value.(type) {
 	case nil:
 		return "NULL"
@@ -162,8 +187,10 @@ func formatCell(value any, maxBytes int) string {
 		text = v.Format(time.RFC3339)
 	case []byte:
 		text = string(v)
+		mayHasPII = true
 	case string:
 		text = v
+		mayHasPII = true
 	case int64:
 		text = strconv.FormatInt(v, 10)
 	case float64:
@@ -174,6 +201,10 @@ func formatCell(value any, maxBytes int) string {
 		text = formatNumeric(v)
 	default:
 		text = fmt.Sprint(v)
+		mayHasPII = true
+	}
+	if redactPII && mayHasPII {
+		text = redact.Text(text).Text
 	}
 	if len(text) <= maxBytes {
 		return text

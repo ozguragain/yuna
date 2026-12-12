@@ -60,5 +60,10 @@ def collection(client: ClientAPI, name: str):
         # No Chroma-side embedding: vectors are always passed explicitly, so the
         # writer and the reader cannot disagree about the model.
         embedding_function=None,
-        metadata={"hnsw:space": SPACE, "embed_model": MODEL_NAME, "dim": DIM},
+        metadata={
+            "hnsw:space": SPACE,
+            "space": SPACE,
+            "embed_model": MODEL_NAME,
+            "dim": DIM,
+        },
     )

@@ -5,9 +5,11 @@ import (
 	"math/big"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -32,7 +34,7 @@ func TestFormatCell(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := formatCell(c.value, 64); got != c.want {
+			if got := formatCell(c.value, 64, false); got != c.want {
 				t.Fatalf("formatCell(%#v) = %q, want %q", c.value, got, c.want)
 			}
 		})
@@ -41,7 +43,7 @@ func TestFormatCell(t *testing.T) {
 
 func TestFormatCellTruncatesOnRuneBoundary(t *testing.T) {
 	// "şşş" is two bytes per rune; cutting at byte 3 would split the second rune.
-	got := formatCell("şşş", 3)
+	got := formatCell("şşş", 3, false)
 	if !strings.HasSuffix(got, "…") {
 		t.Fatalf("long cell was not marked: %q", got)
 	}
@@ -54,8 +56,149 @@ func TestFormatCellTruncatesOnRuneBoundary(t *testing.T) {
 }
 
 func TestFormatCellKeepsExactLength(t *testing.T) {
-	if got := formatCell("abcd", 4); got != "abcd" {
+	if got := formatCell("abcd", 4, false); got != "abcd" {
 		t.Fatalf("cell at the limit was changed: %q", got)
+	}
+}
+
+func TestFormatCellRedactsPIIBeforeTruncate(t *testing.T) {
+	cases := []struct {
+		name      string
+		value     any
+		maxBytes  int
+		redactPII bool
+		want      string
+		forbid    string
+	}{
+		{
+			name:      "string TCKN and email redacted",
+			value:     "Musteri 10000000146 / ali.veli@example.com",
+			maxBytes:  128,
+			redactPII: true,
+			want:      "Musteri [REDACTED_TCKN] / [REDACTED_EMAIL]",
+		},
+		{
+			name:      "bytes IBAN redacted",
+			value:     []byte("IBAN TR330006100519786457841326"),
+			maxBytes:  128,
+			redactPII: true,
+			want:      "IBAN [REDACTED_IBAN]",
+		},
+		{
+			name:      "redaction happens before truncation so digits never leak",
+			value:     "not: 10000000146 bitis",
+			maxBytes:  12,
+			redactPII: true,
+			forbid:    "100000",
+		},
+		{
+			name:      "invalid 11-digit order id untouched",
+			value:     "Siparis 12345678900 onaylandi",
+			maxBytes:  128,
+			redactPII: true,
+			want:      "Siparis 12345678900 onaylandi",
+		},
+		{
+			name:      "numeric int64 skipped even if checksum matches",
+			value:     int64(10000000146),
+			maxBytes:  64,
+			redactPII: true,
+			want:      "10000000146",
+		},
+		{
+			name:      "redact off leaves text intact",
+			value:     "ali.veli@example.com",
+			maxBytes:  64,
+			redactPII: false,
+			want:      "ali.veli@example.com",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := formatCell(tc.value, tc.maxBytes, tc.redactPII)
+			if tc.want != "" && got != tc.want {
+				t.Fatalf("formatCell() = %q, want %q", got, tc.want)
+			}
+			if tc.forbid != "" && strings.Contains(got, tc.forbid) {
+				t.Fatalf("formatCell() leaked %q in %q", tc.forbid, got)
+			}
+		})
+	}
+}
+
+func TestNoticeHubIsolationAndCap(t *testing.T) {
+	hub := NewNoticeHub()
+	connA := new(pgconn.PgConn)
+	connB := new(pgconn.PgConn)
+
+	// Nil safety.
+	var nilHub *NoticeHub
+	if got := nilHub.attach(connA)(); got != nil {
+		t.Fatalf("nil hub detach = %v, want nil", got)
+	}
+	hub.handleNotice(connA, &pgconn.Notice{Severity: "NOTICE", Message: "before attach"})
+
+	var wg sync.WaitGroup
+	var gotA, gotB []string
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		detach := hub.attach(connA)
+		for i := 0; i < maxPreviewWarnings+5; i++ {
+			hub.handleNotice(connA, &pgconn.Notice{Severity: "WARNING", Message: "from-A"})
+		}
+		gotA = detach()
+		// Idempotent second call returns the same captured slice.
+		if again := detach(); len(again) != len(gotA) {
+			t.Errorf("second detach len = %d, want %d", len(again), len(gotA))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		detach := hub.attach(connB)
+		hub.handleNotice(connB, &pgconn.Notice{Severity: "NOTICE", Message: "from-B"})
+		gotB = detach()
+	}()
+	wg.Wait()
+
+	// Notices after detach must be ignored.
+	hub.handleNotice(connA, &pgconn.Notice{Severity: "NOTICE", Message: "after detach"})
+
+	if len(gotA) != maxPreviewWarnings {
+		t.Fatalf("connA notices = %d, want cap %d", len(gotA), maxPreviewWarnings)
+	}
+	for _, w := range gotA {
+		if w != "WARNING: from-A" {
+			t.Fatalf("connA got unexpected warning %q", w)
+		}
+	}
+	if len(gotB) != 1 || gotB[0] != "NOTICE: from-B" {
+		t.Fatalf("connB notices = %v, want [NOTICE: from-B]", gotB)
+	}
+}
+
+func TestAttachNoticesChainsPreviousHandler(t *testing.T) {
+	poolCfg, err := pgxpool.ParseConfig("postgres://ai_readonly:pw@localhost:5432/company")
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	prevCalled := 0
+	poolCfg.ConnConfig.OnNotice = func(*pgconn.PgConn, *pgconn.Notice) {
+		prevCalled++
+	}
+
+	hub := AttachNotices(poolCfg)
+	conn := new(pgconn.PgConn)
+	detach := hub.attach(conn)
+	poolCfg.ConnConfig.OnNotice(conn, &pgconn.Notice{Severity: "NOTICE", Message: "chained"})
+	got := detach()
+
+	if prevCalled != 1 {
+		t.Fatalf("previous OnNotice called %d times, want 1", prevCalled)
+	}
+	if len(got) != 1 || got[0] != "NOTICE: chained" {
+		t.Fatalf("captured warnings = %v, want [NOTICE: chained]", got)
 	}
 }
 
@@ -159,8 +302,22 @@ func TestParsePreviewRejectsBadJSON(t *testing.T) {
 }
 
 func TestPreviewDoesNotRunTheQuery(t *testing.T) {
-	pool := testPool(t)
-	executor := New(pool, Limits{MaxRows: 5, MaxCellBytes: 256})
+	dsn := os.Getenv("PG_TEST_DSN")
+	if dsn == "" {
+		t.Skip("PG_TEST_DSN is not set")
+	}
+	poolCfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	hub := AttachNotices(poolCfg)
+	pool, err := pgxpool.NewWithConfig(context.Background(), poolCfg)
+	if err != nil {
+		t.Fatalf("pool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+
+	executor := NewWithNotices(pool, Limits{MaxRows: 5, MaxCellBytes: 256, RedactCells: true}, hub)
 
 	preview, err := executor.Preview(context.Background(), Artifact{
 		Kind: "sql",

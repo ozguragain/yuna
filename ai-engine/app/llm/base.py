@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Literal, Protocol, TypedDict
 
 Provider = Literal["self_hosted", "external_api", "fake"]
-Role = Literal["system", "user"]
+Role = Literal["system", "user", "assistant"]
 
 # Subset of schemas.ErrorCode that a transport may raise; routes own the HTTP status.
 TransportErrorCode = Literal["LLM_UNAVAILABLE", "LLM_TIMEOUT"]
@@ -50,6 +50,9 @@ class Completion:
     text: str
     provider: Provider
     model: str
+    prompt_tokens: int | None = None
+    cached_tokens: int | None = None
+    completion_tokens: int | None = None
 
 
 class LLMClient(Protocol):
@@ -83,6 +86,8 @@ class LLMSettings(Protocol):
     llm_api_key: str
     llm_max_tokens: int
     llm_timeout_s: float
+    llm_thinking: Literal["off", "on"] | None
+    llm_thinking_budget: int | None
     fake_fixtures: Path | None
 
 

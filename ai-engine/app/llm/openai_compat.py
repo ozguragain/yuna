@@ -41,6 +41,8 @@ class OpenAICompatClient:
         self.name = cfg.llm_mode
         self._model = cfg.llm_model
         self._max_tokens = cfg.llm_max_tokens
+        self._thinking = cfg.llm_thinking
+        self._thinking_budget = cfg.llm_thinking_budget
         self._base_url = cfg.llm_base_url
         self._url = f"{cfg.llm_base_url}/chat/completions"
 
@@ -66,6 +68,10 @@ class OpenAICompatClient:
         }
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
+        if self._thinking is not None:
+            payload["chat_template_kwargs"] = {"enable_thinking": self._thinking == "on"}
+        if self._thinking_budget is not None and self._thinking != "off":
+            payload["reasoning_budget"] = self._thinking_budget
 
         response = self._post(payload, httpx.Timeout(timeout_s, connect=min(CONNECT_TIMEOUT_S, timeout_s)))
         return self._completion(response)
@@ -148,12 +154,39 @@ class OpenAICompatClient:
             raise LLMError("LLM_UNAVAILABLE", "malformed", "completion content is not text")
 
         reported = body.get("model") if isinstance(body, dict) else None
+        prompt_tokens, cached_tokens, completion_tokens = _parse_usage(body)
         return Completion(
             text=text,
             provider=self.name,
             # The server's id is the truth; LLM_MODEL is only what we asked for.
             model=reported if isinstance(reported, str) and reported else self._model,
+            prompt_tokens=prompt_tokens,
+            cached_tokens=cached_tokens,
+            completion_tokens=completion_tokens,
         )
+
+
+def _parse_usage(body: Any) -> tuple[int | None, int | None, int | None]:
+    if not isinstance(body, dict):
+        return None, None, None
+    usage = body.get("usage")
+    if not isinstance(usage, dict):
+        return None, None, None
+    prompt_tokens = _opt_int(usage.get("prompt_tokens"))
+    completion_tokens = _opt_int(usage.get("completion_tokens"))
+    cached_tokens: int | None = None
+    details = usage.get("prompt_tokens_details")
+    if isinstance(details, dict):
+        cached_tokens = _opt_int(details.get("cached_tokens"))
+    if cached_tokens is None:
+        cached_tokens = _opt_int(usage.get("cache_read_input_tokens"))
+    return prompt_tokens, cached_tokens, completion_tokens
+
+
+def _opt_int(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
 
 
 def _ping_payload(model: str) -> dict[str, Any]:

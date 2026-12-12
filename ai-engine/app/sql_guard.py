@@ -1,22 +1,119 @@
-"""Shape and identifier check on the model's SQL.
+"""AST shape, security, and identifier guard on the model's SQL.
 
-This is not a policy layer: permissions live in Postgres, so rejecting a column
-here would be a second source of truth that drifts. What it does catch is the one
-failure the flat baseline kept producing — a plausible column name that no table
-has — and it catches it on the parse tree, not on a regex over string literals.
+Permissions still live in Postgres, so this is not a replacement for DB grants.
+What it does enforce on the parse tree before SQL crosses back to Go:
+1. Security/policy boundary (`retryable=False`, immediate 502): single SELECT/WITH
+   statement, no nested DML/DDL, no system catalogs (`pg_catalog`, `information_schema`,
+   `pg_roles`, `pg_shadow`, `pg_authid`, ...), no dangerous functions (`pg_sleep`,
+   `pg_read_file`, `dblink`, `lo_import`, ...), and no volatile clock functions
+   (`CURRENT_DATE`, `NOW()`, ...) unless `allow_volatile_time_funcs=True`.
+2. Model-slip boundary (`retryable=True`, eligible for 1 append-only micro-retry):
+   SQL syntax errors and unknown tables/columns resolved strictly within each
+   query's FROM/JOIN/CTE scope (with SELECT projection aliases allowed in
+   GROUP BY / ORDER BY / HAVING).
 """
 
 from __future__ import annotations
 
+from typing import Final
+
 import sqlglot
 from sqlglot import exp
 from sqlglot.errors import ParseError
+from sqlglot.optimizer.scope import Scope, build_scope
 
 from app.api.errors import ApiError
 from app.rag.schema import Dump
-from typing import Final
 
 DIALECT: Final = "postgres"
+
+SYSTEM_SCHEMAS: Final[frozenset[str]] = frozenset({"pg_catalog", "information_schema"})
+SYSTEM_TABLES: Final[frozenset[str]] = frozenset(
+    {
+        "pg_shadow",
+        "pg_authid",
+        "pg_roles",
+        "pg_user",
+        "pg_catalog",
+        "information_schema",
+        "pg_stat_activity",
+        "pg_settings",
+        "pg_class",
+        "pg_namespace",
+        "pg_attribute",
+        "pg_tables",
+        "pg_views",
+        "pg_indexes",
+        "pg_proc",
+        "pg_database",
+    }
+)
+DANGEROUS_FUNCTIONS: Final[frozenset[str]] = frozenset(
+    {
+        "pg_sleep",
+        "pg_read_file",
+        "pg_read_binary_file",
+        "pg_ls_dir",
+        "pg_stat_file",
+        "dblink",
+        "dblink_exec",
+        "dblink_connect",
+        "dblink_open",
+        "lo_import",
+        "lo_export",
+        "pg_terminate_backend",
+        "pg_cancel_backend",
+        "pg_reload_conf",
+        "set_config",
+        "query_to_xml",
+    }
+)
+VOLATILE_TIME_NODES: Final = (
+    exp.CurrentDate,
+    exp.CurrentTimestamp,
+    exp.CurrentTime,
+    exp.Localtime,
+    exp.Localtimestamp,
+)
+VOLATILE_TIME_FUNCTIONS: Final[frozenset[str]] = frozenset(
+    {
+        "now",
+        "current_date",
+        "current_timestamp",
+        "current_time",
+        "localtime",
+        "localtimestamp",
+        "clock_timestamp",
+        "statement_timestamp",
+        "transaction_timestamp",
+        "timeofday",
+    }
+)
+WRITE_OR_DDL_NODES: Final = (
+    exp.Insert,
+    exp.Update,
+    exp.Delete,
+    exp.Drop,
+    exp.Create,
+    exp.Alter,
+    exp.Merge,
+    exp.Command,
+    exp.Copy,
+)
+
+
+class GuardError(ApiError):
+    """Validation failure raised by `check_sql` with an explicit retry policy."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        retryable: bool,
+        request_id: str | None = None,
+    ) -> None:
+        super().__init__("INVALID_OUTPUT", message, request_id)
+        self.retryable = retryable
 
 
 class Checked:
@@ -27,57 +124,235 @@ class Checked:
         self.unknown = unknown
 
 
-def check_sql(raw: str, *, dump: Dump | None = None, mode: str = "off") -> Checked:
-    """Return the cleaned statement plus unknown identifiers, or raise INVALID_OUTPUT."""
+def check_sql(
+    raw: str,
+    *,
+    dump: Dump | None = None,
+    mode: str = "off",
+    allow_volatile_time_funcs: bool = False,
+) -> Checked:
+    """Return the cleaned statement plus unknown identifiers, or raise GuardError."""
     sql = _strip_fence(raw)
     if not sql:
-        raise ApiError("INVALID_OUTPUT", "output is empty")
+        raise GuardError("output is empty", retryable=False)
     try:
         statements = [s for s in sqlglot.parse(sql, dialect=DIALECT) if s is not None]
     except ParseError:
         # The parser message quotes the statement; keep the model's text off the wire.
-        raise ApiError("INVALID_OUTPUT", "output is not valid SQL") from None
+        raise GuardError("output is not valid SQL", retryable=True) from None
     if len(statements) != 1:
-        raise ApiError("INVALID_OUTPUT", "output has more than one statement")
+        raise GuardError("output has more than one statement", retryable=False)
     tree = statements[0]
-    if not isinstance(tree, exp.Query):
-        raise ApiError("INVALID_OUTPUT", "output is not a single SELECT or WITH statement")
+    if not isinstance(tree, exp.Query) or _has_write_or_ddl(tree):
+        raise GuardError(
+            "output is not a single SELECT or WITH statement", retryable=False
+        )
+
+    _check_security(tree, allow_volatile_time_funcs=allow_volatile_time_funcs)
 
     unknown = _unknown(tree, dump) if dump is not None and mode != "off" else []
     if unknown and mode == "enforce":
-        raise ApiError("INVALID_OUTPUT", f"unknown identifier: {', '.join(unknown[:3])}")
+        raise GuardError(
+            f"unknown identifier: {', '.join(unknown[:3])}", retryable=True
+        )
     return Checked(sql=sql.rstrip().rstrip(";").rstrip(), unknown=unknown)
 
 
+def _has_write_or_ddl(tree: exp.Expression) -> bool:
+    return any(True for _ in tree.find_all(WRITE_OR_DDL_NODES))
+
+
+def _check_security(tree: exp.Expression, *, allow_volatile_time_funcs: bool) -> None:
+    for table in tree.find_all(exp.Table):
+        schema_name = (table.db or "").lower()
+        table_name = (table.name or "").lower()
+        if (
+            schema_name in SYSTEM_SCHEMAS
+            or table_name in SYSTEM_TABLES
+            or table_name.startswith("pg_")
+        ):
+            raise GuardError("system catalog access is not allowed", retryable=False)
+
+    for func in tree.find_all(exp.Func):
+        name = _func_name(func)
+        if name in DANGEROUS_FUNCTIONS:
+            raise GuardError("disallowed SQL function", retryable=False)
+        if not allow_volatile_time_funcs and name in VOLATILE_TIME_FUNCTIONS:
+            raise GuardError("volatile time functions are not allowed", retryable=False)
+
+    if not allow_volatile_time_funcs:
+        for _ in tree.find_all(VOLATILE_TIME_NODES):
+            raise GuardError("volatile time functions are not allowed", retryable=False)
+
+
+def _func_name(func: exp.Func) -> str:
+    if isinstance(func, exp.Anonymous):
+        return (func.name or "").lower()
+    return (func.sql_name() or "").lower()
+
+
 def _unknown(tree: exp.Expression, dump: Dump) -> list[str]:
-    known = {table.name: table for table in dump.tables}
-    ctes = {cte.alias_or_name for cte in tree.find_all(exp.CTE)}
-    aliases: dict[str, str] = {}
+    known = {table.name.lower(): {c.name.lower() for c in table.columns} for table in dump.tables}
+    root = build_scope(tree)
+    if root is None:
+        return []
+
+    scopes = list(root.traverse())
+    # Maps id(scope) -> set of lowercase output column names, or None if unconstrained.
+    scope_outputs: dict[int, set[str] | None] = {}
+    # Maps id(scope) -> {lowercase alias: set of lowercase column names | None}.
+    scope_source_cols: dict[int, dict[str, set[str] | None]] = {}
     unknown: list[str] = []
 
-    for table in tree.find_all(exp.Table):
-        name = table.name
-        if name in ctes:
-            continue
-        if name not in known:
-            unknown.append(name)
-            continue
-        aliases[table.alias_or_name] = name
-        aliases.setdefault(name, name)
+    # Pass 1 (bottom-up): resolve every scope's FROM/JOIN/CTE sources and output columns.
+    for scope in scopes:
+        sources: dict[str, set[str] | None] = {}
+        for alias, source in scope.sources.items():
+            alias_key = alias.lower()
+            if isinstance(source, exp.Table):
+                table_name = source.name
+                table_key = table_name.lower()
+                if table_key not in known:
+                    unknown.append(table_name)
+                    sources[alias_key] = None
+                else:
+                    sources[alias_key] = known[table_key]
+            elif isinstance(source, Scope):
+                sources[alias_key] = scope_outputs.get(id(source))
+            else:
+                sources[alias_key] = None
+        scope_source_cols[id(scope)] = sources
+        scope_outputs[id(scope)] = _projected_columns(scope, sources, scope_outputs)
 
-    columns = {name: {c.name for c in table.columns} for name, table in known.items()}
-    for column in tree.find_all(exp.Column):
-        qualifier = column.table
-        if qualifier:
-            target = aliases.get(qualifier)
-            # A qualifier that resolves to nothing is a hallucinated alias.
-            if target is None:
-                unknown.append(qualifier)
-            elif column.name not in columns[target]:
-                unknown.append(f"{qualifier}.{column.name}")
-        elif not any(column.name in names for names in columns.values()):
-            unknown.append(column.name)
+    # Pass 2: validate columns once all enclosing scopes are populated (supports correlated subqueries).
+    for scope in scopes:
+        select_aliases = _select_aliases(scope)
+        for column in scope.columns:
+            # sqlglot's scope.columns includes unqualified columns bubbled up from child
+            # subqueries as potential correlated refs; validate each column only in its
+            # owning query (which already walks _accessible_scopes for correlations).
+            if column.find_ancestor(exp.Query) is not scope.expression:
+                continue
+            if isinstance(column.this, exp.Star):
+                if column.table and not any(
+                    column.table.lower() in scope_source_cols.get(id(s), {})
+                    for s in _accessible_scopes(scope)
+                ):
+                    unknown.append(column.table)
+                continue
+            _check_column(column, scope, scope_source_cols, select_aliases, unknown)
+
     return list(dict.fromkeys(unknown))
+
+
+def _select_aliases(scope: Scope) -> set[str]:
+    expr = scope.expression
+    if not isinstance(expr, exp.Select):
+        return set()
+    aliases: set[str] = set()
+    for item in expr.expressions:
+        if isinstance(item, exp.Alias) and item.alias:
+            aliases.add(item.alias.lower())
+    return aliases
+
+
+def _in_alias_clause(column: exp.Column, select_expr: exp.Expression) -> bool:
+    """True when column sits inside GROUP BY, ORDER BY, or HAVING of `select_expr`."""
+    node = column.parent
+    while node is not None and node is not select_expr:
+        if isinstance(node, (exp.Order, exp.Group, exp.Having)):
+            return True
+        node = node.parent
+    return False
+
+
+def _accessible_scopes(scope: Scope) -> list[Scope]:
+    """Current scope plus any enclosing scopes reachable via subquery correlation."""
+    chain = [scope]
+    current = scope
+    while current.parent is not None and (current.is_subquery or current.is_correlated_subquery):
+        current = current.parent
+        chain.append(current)
+    return chain
+
+
+def _check_column(
+    column: exp.Column,
+    scope: Scope,
+    scope_source_cols: dict[int, dict[str, set[str] | None]],
+    select_aliases: set[str],
+    unknown: list[str],
+) -> None:
+    col_name = column.name
+    col_key = col_name.lower()
+    qualifier = column.table
+
+    if qualifier:
+        qual_key = qualifier.lower()
+        for candidate_scope in _accessible_scopes(scope):
+            sources = scope_source_cols.get(id(candidate_scope), {})
+            if qual_key in sources:
+                cols = sources[qual_key]
+                if cols is not None and col_key not in cols:
+                    unknown.append(f"{qualifier}.{col_name}")
+                return
+        # Qualifier matched no FROM/JOIN/CTE alias in this or any enclosing scope.
+        unknown.append(qualifier)
+        return
+
+    # Unqualified column: SELECT aliases are valid in GROUP BY / ORDER BY / HAVING.
+    if col_key in select_aliases and _in_alias_clause(column, scope.expression):
+        return
+
+    # Otherwise it must belong to a table/CTE actually present in FROM/JOIN scope.
+    has_unconstrained = False
+    for candidate_scope in _accessible_scopes(scope):
+        sources = scope_source_cols.get(id(candidate_scope), {})
+        for cols in sources.values():
+            if cols is None:
+                has_unconstrained = True
+            elif col_key in cols:
+                return
+    if not has_unconstrained:
+        unknown.append(col_name)
+
+
+def _projected_columns(
+    scope: Scope,
+    sources: dict[str, set[str] | None],
+    scope_outputs: dict[int, set[str] | None],
+) -> set[str] | None:
+    expr = scope.expression
+    parent = expr.parent
+    if isinstance(parent, exp.CTE):
+        cte_alias = parent.args.get("alias")
+        if isinstance(cte_alias, exp.TableAlias) and cte_alias.columns:
+            return {col.name.lower() for col in cte_alias.columns if col.name}
+    if scope.set_operation_scopes:
+        return scope_outputs.get(id(scope.set_operation_scopes[0]))
+    if not isinstance(expr, exp.Select):
+        return None
+
+    out: set[str] = set()
+    for item in expr.expressions:
+        if isinstance(item, exp.Star):
+            for cols in sources.values():
+                if cols is None:
+                    return None
+                out.update(cols)
+        elif isinstance(item, exp.Column) and isinstance(item.this, exp.Star):
+            qual_key = (item.table or "").lower()
+            cols = sources.get(qual_key)
+            if cols is None:
+                return None
+            out.update(cols)
+        elif isinstance(item, exp.Alias) and item.alias:
+            out.add(item.alias.lower())
+        elif isinstance(item, exp.Column) and item.name:
+            out.add(item.name.lower())
+        elif item.alias_or_name:
+            out.add(item.alias_or_name.lower())
+    return out
 
 
 def _strip_fence(raw: str) -> str:

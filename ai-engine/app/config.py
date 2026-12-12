@@ -7,6 +7,7 @@ missing or malformed value fails the boot instead of one request at a time.
 from __future__ import annotations
 
 import os
+from datetime import date
 from functools import lru_cache
 from pathlib import Path
 from typing import Final, Literal, Mapping, cast
@@ -23,8 +24,9 @@ DEFAULT_DUMP_PATH: Final = Path("/data/schema_dump.json")
 DEFAULT_GLOSSARY_PATH: Final = Path("/data/glossary.yaml")
 DEFAULT_EXAMPLES_PATH: Final = Path("/data/seed_examples.yaml")
 
-RetrievalMode = Literal["flat", "ddl", "ddl+glossary", "full"]
+RetrievalMode = Literal["flat", "canonical_full", "ddl", "ddl+glossary", "full"]
 IdentifierMode = Literal["off", "log", "enforce"]
+ThinkingMode = Literal["off", "on"]
 
 
 class Settings(BaseModel):
@@ -40,12 +42,19 @@ class Settings(BaseModel):
     # External providers load weights on the first request: 110s cold on NIM, 1s
     # warm. The boot self-test needs its own budget, separate from the question path.
     llm_probe_timeout_s: float = Field(default=30.0, gt=0)
+    llm_thinking: ThinkingMode | None = None
+    llm_thinking_budget: int | None = Field(default=None, ge=1)
     chroma_url: str = DEFAULT_CHROMA_URL
     dump_path: Path = DEFAULT_DUMP_PATH
     glossary_path: Path = DEFAULT_GLOSSARY_PATH
     examples_path: Path = DEFAULT_EXAMPLES_PATH
-    retrieval_mode: RetrievalMode = "full"
-    sql_guard_identifiers: IdentifierMode = "log"
+    retrieval_mode: RetrievalMode = "ddl+glossary"
+    examples_max_distance: float = Field(default=0.45, ge=0.0, le=2.0)
+    max_flat_tables: int = Field(default=30, ge=1)
+    glossary_sql_hints: bool = False
+    reference_date: date | None = None
+    sql_guard_identifiers: IdentifierMode = "enforce"
+    allow_volatile_time_funcs: bool = False
     fake_fixtures: Path | None = None
 
     @field_validator("ai_internal_token")
@@ -88,16 +97,23 @@ class Settings(BaseModel):
             llm_timeout_s=_number(source, "LLM_TIMEOUT_S", "60", float),
             llm_max_tokens=_number(source, "LLM_MAX_TOKENS", "1024", int),
             llm_probe_timeout_s=_number(source, "LLM_PROBE_TIMEOUT_S", "30", float),
+            llm_thinking=_thinking(source, "LLM_THINKING"),
+            llm_thinking_budget=_opt_int(source, "LLM_THINKING_BUDGET"),
             chroma_url=_raw(source, "CHROMA_URL", DEFAULT_CHROMA_URL).rstrip("/"),
             dump_path=_path(source, "DUMP_PATH") or DEFAULT_DUMP_PATH,
             glossary_path=_path(source, "GLOSSARY_PATH") or DEFAULT_GLOSSARY_PATH,
             examples_path=_path(source, "EXAMPLES_PATH") or DEFAULT_EXAMPLES_PATH,
             retrieval_mode=cast(
-                RetrievalMode, _raw(source, "RETRIEVAL_MODE", "full").lower()
+                RetrievalMode, _raw(source, "RETRIEVAL_MODE", "ddl+glossary").lower()
             ),
+            examples_max_distance=_number(source, "EXAMPLES_MAX_DISTANCE", "0.45", float),
+            max_flat_tables=_number(source, "MAX_FLAT_TABLES", "30", int),
+            glossary_sql_hints=_flag(source, "GLOSSARY_SQL_HINTS", False),
+            reference_date=_opt_date(source, "REFERENCE_DATE"),
             sql_guard_identifiers=cast(
-                IdentifierMode, _raw(source, "SQL_GUARD_IDENTIFIERS", "log").lower()
+                IdentifierMode, _raw(source, "SQL_GUARD_IDENTIFIERS", "enforce").lower()
             ),
+            allow_volatile_time_funcs=_flag(source, "ALLOW_VOLATILE_TIME_FUNCS", False),
             fake_fixtures=_path(source, "FAKE_FIXTURES"),
         )
 
@@ -111,6 +127,17 @@ def _path(env: Mapping[str, str], key: str) -> Path | None:
     return Path(raw) if raw else None
 
 
+def _flag(env: Mapping[str, str], key: str, default: bool) -> bool:
+    raw = _raw(env, key).lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{key}: expected boolean (true/false), got {raw!r}")
+
+
 def _number[Num: (float, int)](
     env: Mapping[str, str], key: str, default: str, as_type: type[Num]
 ) -> Num:
@@ -119,6 +146,37 @@ def _number[Num: (float, int)](
         return as_type(raw)
     except ValueError:
         raise ValueError(f"{key}: expected a number, got {raw!r}") from None
+
+
+def _opt_int(env: Mapping[str, str], key: str) -> int | None:
+    raw = _raw(env, key)
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        raise ValueError(f"{key}: expected an integer, got {raw!r}") from None
+
+
+def _opt_date(env: Mapping[str, str], key: str) -> date | None:
+    raw = _raw(env, key)
+    if not raw:
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        raise ValueError(f"{key}: expected YYYY-MM-DD, got {raw!r}") from None
+
+
+def _thinking(env: Mapping[str, str], key: str) -> ThinkingMode | None:
+    raw = _raw(env, key).lower()
+    if not raw:
+        return None
+    if raw in ("on", "true", "1", "yes"):
+        return "on"
+    if raw in ("off", "false", "0", "no"):
+        return "off"
+    raise ValueError(f"{key}: expected on/off, got {raw!r}")
 
 
 @lru_cache(maxsize=1)

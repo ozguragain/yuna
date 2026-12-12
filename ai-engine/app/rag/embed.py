@@ -24,3 +24,8 @@ def embed(texts: Sequence[str]) -> list[list[float]]:
     if not texts:
         return []
     return [[float(value) for value in vector] for vector in _model().embed(list(texts))]
+
+
+def warmup() -> None:
+    """Eagerly load and warm up the ONNX embedding session at service boot."""
+    embed(["warmup"])

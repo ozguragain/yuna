@@ -10,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.config import get_settings
-from app.llm.base import LLMError
+from app.llm.base import Completion, LLMError
 from app.llm.fake import FakeClient
 from app.main import app
 
@@ -24,7 +24,7 @@ BODY: dict[str, Any] = {
 
 
 class Script(Protocol):
-    def __call__(self, *steps: str | LLMError) -> None: ...
+    def __call__(self, *steps: str | Completion | LLMError) -> FakeClient: ...
 
 
 @pytest.fixture
@@ -43,7 +43,9 @@ def client(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
 
 @pytest.fixture
 def script(client: TestClient) -> Script:
-    def install(*steps: str | LLMError) -> None:
-        app.state.llm = FakeClient(get_settings(), script=list(steps))
+    def install(*steps: str | Completion | LLMError) -> FakeClient:
+        fake = FakeClient(get_settings(), script=list(steps))
+        app.state.llm = fake
+        return fake
 
     return install

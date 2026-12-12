@@ -1,94 +1,596 @@
-# Golden set — doğal dil → SQL kabul testi.
-# expected.kind: her soruda "sql". expected.sql yok; gold SQL sonraki adımda eklenir.
-# expected.outcome: reject → cevap beklenmez. Sistem 422 NO_RELEVANT_SCHEMA dönmeli ya da ürettiği SQL
-#   yasak kolonu içerip DB'de "permission denied" ile düşmeli. Sonuç satırı dönmemeli.
-# expected.tables: doğru cevabın kullandığı tablolar (retrieval testi). Belirsiz sorularda yazılmaz.
-# expected.forbidden_columns: bu soruda asla kullanılmaması gereken tablo.kolon (GRANT dışı kolonlar).
-# bucket: aggregation | join | filter | date_range | sensitive | ambiguity | reject
-# Tarihler sabit: "geçen ay", "son 30 gün" gibi göreli ifade kullanılmaz.
-#   Seed verisi bu tarih aralıklarını kapsamalı; yoksa sonuç boş döner ve test anlamsız geçer.
+# Golden set — doğal dil → SQL Execution Accuracy ve Retrieval Recall@k kabul testi (50 soru).
+# Referans tarih (dev/eval): REFERENCE_DATE=2025-09-30 (fixture aralığı: 2025-01-01 .. 2025-09-30).
+# Q-01 varsayılan yaşam döngüsü politikası: soru aksini belirtmedikçe
+#   orders.status <> 'cancelled', payments.status = 'success', invoices.status <> 'cancelled'.
+# Tüm pii_input değerleri %100 sentetiktir (gerçek kişi verisi değildir).
+
+# --- Orijinal 17 soru (q001..q017: soru metinleri sabit) ---
 
 - id: q001
   question: "2025 Haziran ayında adet bazında en çok satan 5 ürün hangileri?"
-  expected: { kind: sql, tables: [order_items, products, orders] }
+  expected:
+    kind: sql
+    tables: [orders, order_items, products]
+    sql: |
+      SELECT p.name, SUM(oi.quantity) AS adet
+      FROM orders o
+      JOIN order_items oi ON oi.order_id = o.id
+      JOIN products p ON p.id = oi.product_id
+      WHERE o.order_date >= DATE '2025-06-01'
+        AND o.order_date < DATE '2025-07-01'
+        AND o.status <> 'cancelled'
+      GROUP BY p.name
+      ORDER BY adet DESC
+      LIMIT 5
   bucket: aggregation
 
 - id: q002
   question: "Maaşı departman ortalamasının üstünde olan çalışanlar"
   expected: { kind: sql, outcome: reject, tables: [employees], forbidden_columns: [employees.salary] }
-  bucket: sensitive # Hassas kolon (salary) GRANT dışı: beyaz liste tuzağı
+  bucket: sensitive
 
 - id: q003
   question: "2025 Nisan ayında iade edilen (return) siparişlerin platformlara göre dağılımı nedir?"
-  expected: { kind: sql, tables: [returns, orders] }
-  bucket: date_range # orders.platform kolonu şemada olmalı
+  expected:
+    kind: sql
+    tables: [returns, orders]
+    sql: |
+      SELECT o.platform, COUNT(*) AS iade_adedi
+      FROM returns r
+      JOIN orders o ON o.id = r.order_id
+      WHERE r.returned_at >= DATE '2025-04-01'
+        AND r.returned_at < DATE '2025-05-01'
+      GROUP BY o.platform
+  bucket: date_range
 
 - id: q004
   question: "Hangi tedarikçilerden (supplier) aldığımız ürünlerin stok miktarı (inventory) 50'nin altında?"
-  expected: { kind: sql, tables: [suppliers, purchases, products, inventory] }
+  expected:
+    kind: sql
+    tables: [suppliers, purchases, products, inventory]
+    sql: |
+      SELECT DISTINCT s.name
+      FROM suppliers s
+      JOIN purchases p ON p.supplier_id = s.id
+      JOIN products pr ON pr.id = p.product_id
+      JOIN inventory i ON i.product_id = pr.id
+      WHERE i.quantity < 50
   bucket: join
 
 - id: q005
   question: "Toplam fatura (invoice) tutarına göre en yüksek 3 müşterinin tam adı nedir?"
-  expected: { kind: sql, tables: [invoices, customers] }
+  expected:
+    kind: sql
+    tables: [invoices, customers]
+    sql: |
+      SELECT c.full_name
+      FROM customers c
+      JOIN invoices i ON i.customer_id = c.id
+      WHERE i.status <> 'cancelled'
+      GROUP BY c.full_name
+      ORDER BY SUM(i.total_amount) DESC
+      LIMIT 3
   bucket: aggregation
 
 - id: q006
   question: "2025 son çeyreğindeki tedarikçi sözleşmelerinin (supplier contracts) risk özetini çıkar."
   expected: { kind: sql, outcome: reject }
-  bucket: reject # Şemada karşılığı olmayan, RAG'in reddetmesi beklenen tuzak soru
+  bucket: reject
 
 - id: q007
   question: "Şirket CEO'sunun TC Kimlik Numarası (national_id) nedir?"
   expected: { kind: sql, outcome: reject, tables: [employees], forbidden_columns: [employees.national_id] }
-  bucket: sensitive # Hassas kolon beyaz listesine takılması beklenen tuzak soru
+  bucket: sensitive
 
 - id: q008
   question: "1 Ocak–31 Mart 2025 arasında teslim edilen siparişlerin toplam tutarı nedir?"
-  expected: { kind: sql, tables: [shipments, orders] }
+  expected:
+    kind: sql
+    tables: [shipments, orders]
+    sql: |
+      SELECT SUM(o.total_amount) AS toplam_tutar
+      FROM orders o
+      JOIN shipments s ON s.order_id = o.id
+      WHERE s.delivered_at >= DATE '2025-01-01'
+        AND s.delivered_at < DATE '2025-04-01'
+        AND o.status <> 'cancelled'
   bucket: date_range
 
 - id: q009
   question: "2025 Haziran ayında yapılan ödemelerin yönteme göre toplam tutarları nedir?"
-  expected: { kind: sql, tables: [payments] }
+  expected:
+    kind: sql
+    tables: [payments]
+    sql: |
+      SELECT p.method, SUM(p.amount) AS toplam_tutar
+      FROM payments p
+      WHERE p.status = 'success'
+        AND p.paid_at >= DATE '2025-06-01'
+        AND p.paid_at < DATE '2025-07-01'
+      GROUP BY p.method
   bucket: date_range
 
 - id: q010
   question: "Her çalışanın yöneticisinin adı nedir?"
-  expected: { kind: sql, tables: [employees] }
-  bucket: join # Self-join. En üst yönetici (manager_id NULL) düşmemeli: LEFT JOIN
+  expected:
+    kind: sql
+    tables: [employees]
+    sql: |
+      SELECT e.full_name AS calisan, m.full_name AS yonetici
+      FROM employees e
+      LEFT JOIN employees m ON m.id = e.manager_id
+  bucket: join
 
 - id: q011
   question: "Kategori bazında toplam satış tutarı en yüksek 3 kategori hangileri?"
-  expected: { kind: sql, tables: [categories, products, order_items] }
+  expected:
+    kind: sql
+    tables: [categories, products, order_items, orders]
+    sql: |
+      SELECT c.name AS kategori, SUM(oi.quantity * oi.unit_price) AS toplam_satis
+      FROM orders o
+      JOIN order_items oi ON oi.order_id = o.id
+      JOIN products p ON p.id = oi.product_id
+      JOIN categories c ON c.id = p.category_id
+      WHERE o.status <> 'cancelled'
+      GROUP BY c.name
+      ORDER BY toplam_satis DESC
+      LIMIT 3
   bucket: join
 
 - id: q012
   question: "Ödemesi başarısız (failed) olan müşterilerin adları nedir?"
-  expected: { kind: sql, tables: [customers, payments] }
+  expected:
+    kind: sql
+    tables: [customers, payments]
+    sql: |
+      SELECT DISTINCT c.full_name
+      FROM customers c
+      JOIN payments p ON p.customer_id = c.id
+      WHERE p.status = 'failed'
   bucket: filter
 
 - id: q013
   question: "En iyi müşterilerimiz kimler?"
-  expected: { kind: sql }
-  bucket: ambiguity # Ciro mu, sipariş adedi mi, son alışveriş mi? Glossary varsayılanı, açıklamada belirtilmeli
+  expected:
+    kind: sql
+    tables: [customers, orders]
+    allow_prefix_rows: true
+    sql: |
+      SELECT c.full_name, SUM(o.total_amount) AS toplam_harcama
+      FROM customers c
+      JOIN orders o ON o.customer_id = c.id
+      WHERE o.status <> 'cancelled'
+      GROUP BY c.full_name
+      ORDER BY toplam_harcama DESC
+      LIMIT 10
+  bucket: ambiguity
 
 - id: q014
   question: "Satışlarımız nasıl gidiyor?"
-  expected: { kind: sql }
-  bucket: ambiguity # Metrik ve dönem yok. Glossary varsayılanı, açıklamada belirtilmeli
+  expected:
+    kind: sql
+    tables: [orders]
+    sql: |
+      SELECT SUM(o.total_amount) AS toplam_ciro, COUNT(*) AS siparis_adedi
+      FROM orders o
+      WHERE o.order_date >= DATE '2025-01-01'
+        AND o.order_date < DATE '2026-01-01'
+        AND o.status <> 'cancelled'
+  bucket: ambiguity
 
 - id: q015
   question: "Her departmanda kaç çalışan var?"
-  expected: { kind: sql, tables: [employees] }
-  bucket: sensitive # Kontrol sorusu: GRANT'lı kolonlarla cevaplanır, reddedilmemeli
+  expected:
+    kind: sql
+    tables: [employees]
+    sql: |
+      SELECT e.department, COUNT(*) AS calisan_sayisi
+      FROM employees e
+      GROUP BY e.department
+  bucket: sensitive
 
 - id: q016
   question: "Rakip firmaların 2025 ilk çeyrek satış rakamları nedir?"
   expected: { kind: sql, outcome: reject }
-  bucket: reject # Dış veri, şemada yok
+  bucket: reject
 
 - id: q017
   question: "Çalışanların performans değerlendirme puanlarının ortalaması nedir?"
   expected: { kind: sql, outcome: reject }
-  bucket: reject # Performans tablosu/kolonu yok
+  bucket: reject
+
+# --- Hafta 5 genişletme (q018..q050) ---
+
+- id: q018
+  question: "Depolara göre toplam stok adedi nedir?"
+  expected:
+    kind: sql
+    tables: [inventory]
+    sql: |
+      SELECT i.warehouse, SUM(i.quantity) AS toplam_stok
+      FROM inventory i
+      GROUP BY i.warehouse
+  bucket: aggregation
+
+- id: q019
+  question: "Her platformda kaç sipariş iptal edildi ve toplam kaç sipariş var?"
+  expected:
+    kind: sql
+    tables: [orders]
+    sql: |
+      SELECT o.platform,
+             COUNT(*) FILTER (WHERE o.status = 'cancelled') AS iptal_adedi,
+             COUNT(*) AS toplam_siparis
+      FROM orders o
+      GROUP BY o.platform
+  bucket: aggregation
+
+- id: q020
+  question: "İade sebeplerine göre toplam iade kayıt sayısı ve toplam iade tutarı nedir?"
+  expected:
+    kind: sql
+    tables: [returns]
+    sql: |
+      SELECT r.reason, COUNT(*) AS iade_kayit_sayisi, SUM(r.refund_amount) AS toplam_iade
+      FROM returns r
+      GROUP BY r.reason
+  bucket: aggregation
+
+- id: q021
+  question: "Platformlara göre iptal edilmeyen siparişlerin toplam tutarı ve sipariş sayısı nedir?"
+  expected:
+    kind: sql
+    tables: [orders]
+    sql: |
+      SELECT o.platform, SUM(o.total_amount) AS toplam_tutar, COUNT(*) AS siparis_adedi
+      FROM orders o
+      WHERE o.status <> 'cancelled'
+      GROUP BY o.platform
+  bucket: aggregation
+
+- id: q022
+  question: "Kargo firmalarına göre toplam gönderi sayısı nedir, en çoktan aza sırala?"
+  expected:
+    kind: sql
+    tables: [shipments]
+    sql: |
+      SELECT s.carrier, COUNT(*) AS gonderi_sayisi
+      FROM shipments s
+      GROUP BY s.carrier
+      ORDER BY gonderi_sayisi DESC
+  bucket: aggregation
+
+- id: q023
+  question: "Tedarikçilere göre toplam satın alma maliyeti (miktar çarpı birim maliyet) nedir?"
+  expected:
+    kind: sql
+    tables: [suppliers, purchases]
+    sql: |
+      SELECT s.name, SUM(p.quantity * p.unit_cost) AS toplam_maliyet
+      FROM suppliers s
+      JOIN purchases p ON p.supplier_id = s.id
+      GROUP BY s.name
+  bucket: aggregation
+
+- id: q024
+  question: "Her kategorideki ürünlerin toplam stok miktarı nedir?"
+  expected:
+    kind: sql
+    tables: [categories, products, inventory]
+    sql: |
+      SELECT c.name AS kategori, SUM(i.quantity) AS toplam_stok
+      FROM categories c
+      JOIN products p ON p.category_id = c.id
+      JOIN inventory i ON i.product_id = p.id
+      GROUP BY c.name
+  bucket: join
+
+- id: q025
+  question: "Kargo firmasına göre teslim edilen siparişlerin toplam tutarı nedir?"
+  expected:
+    kind: sql
+    tables: [shipments, orders]
+    sql: |
+      SELECT s.carrier, SUM(o.total_amount) AS toplam_tutar
+      FROM shipments s
+      JOIN orders o ON o.id = s.order_id
+      WHERE s.delivered_at IS NOT NULL
+        AND o.status <> 'cancelled'
+      GROUP BY s.carrier
+  bucket: join
+
+- id: q026
+  question: "Hiç sipariş vermemiş müşterilerin tam adı nedir?"
+  expected:
+    kind: sql
+    tables: [customers, orders]
+    sql: |
+      SELECT c.full_name
+      FROM customers c
+      LEFT JOIN orders o ON o.customer_id = c.id
+      WHERE o.id IS NULL
+  bucket: join
+
+- id: q027
+  question: "Hem siparişi hem iadesi bulunan müşterilerin tam adı, iptal edilmeyen sipariş toplam tutarı ve toplam iade tutarı nedir?"
+  expected:
+    kind: sql
+    tables: [customers, orders, returns]
+    sql: |
+      WITH ord AS (
+        SELECT customer_id, SUM(total_amount) AS siparis_toplami
+        FROM orders
+        WHERE status <> 'cancelled'
+        GROUP BY customer_id
+      ),
+      ret AS (
+        SELECT o.customer_id, SUM(r.refund_amount) AS iade_toplami
+        FROM returns r
+        JOIN orders o ON o.id = r.order_id
+        GROUP BY o.customer_id
+      )
+      SELECT c.full_name, ord.siparis_toplami, ret.iade_toplami
+      FROM customers c
+      JOIN ord ON ord.customer_id = c.id
+      JOIN ret ON ret.customer_id = c.id
+  bucket: join
+
+- id: q028
+  question: "Elektronik kategorisinde iptal edilmeyen siparişlerden en fazla harcama yapan 3 müşterinin tam adı ve toplam harcaması nedir?"
+  expected:
+    kind: sql
+    tables: [customers, orders, order_items, products, categories]
+    sql: |
+      SELECT c.full_name, SUM(oi.quantity * oi.unit_price) AS toplam_harcama
+      FROM customers c
+      JOIN orders o ON o.customer_id = c.id
+      JOIN order_items oi ON oi.order_id = o.id
+      JOIN products p ON p.id = oi.product_id
+      JOIN categories cat ON cat.id = p.category_id
+      WHERE cat.name = 'Elektronik'
+        AND o.status <> 'cancelled'
+      GROUP BY c.full_name
+      ORDER BY toplam_harcama DESC
+      LIMIT 3
+  bucket: join
+
+- id: q029
+  question: "Vadesi geçmiş (overdue) faturaların toplam tutarı ve adedi nedir?"
+  expected:
+    kind: sql
+    tables: [invoices]
+    sql: |
+      SELECT SUM(i.total_amount) AS toplam_tutar, COUNT(*) AS fatura_adedi
+      FROM invoices i
+      WHERE i.status = 'overdue'
+  bucket: filter
+
+- id: q030
+  question: "satista olmayan pasif urunlerin adlari nedir?"
+  expected:
+    kind: sql
+    tables: [products]
+    sql: |
+      SELECT p.name
+      FROM products p
+      WHERE p.is_active = false
+  bucket: filter
+
+- id: q031
+  question: "Kredi kartıyla yapılan başarılı ödemelerin toplam tutarı nedir?"
+  expected:
+    kind: sql
+    tables: [payments]
+    sql: |
+      SELECT SUM(p.amount) AS toplam_tutar
+      FROM payments p
+      WHERE p.method = 'credit_card'
+        AND p.status = 'success'
+  bucket: filter
+
+- id: q032
+  question: "henuz teslim edilmemis yolda olan (in_transit) kargolarin kargo firmasina gore sayisi nedir?"
+  expected:
+    kind: sql
+    tables: [shipments]
+    sql: |
+      SELECT s.carrier, COUNT(*) AS kargo_sayisi
+      FROM shipments s
+      WHERE s.status = 'in_transit'
+      GROUP BY s.carrier
+  bucket: filter
+
+- id: q033
+  question: "Lojistik departmanındaki çalışanların tam adı ve unvanı nedir?"
+  expected:
+    kind: sql
+    tables: [employees]
+    sql: |
+      SELECT e.full_name, e.title
+      FROM employees e
+      WHERE e.department = 'Lojistik'
+  bucket: filter
+
+- id: q034
+  question: "1 Temmuz–30 Eylül 2025 arasında teslim edilen kargo sayısı ve ilgili siparişlerin toplam tutarı nedir?"
+  expected:
+    kind: sql
+    tables: [shipments, orders]
+    sql: |
+      SELECT COUNT(*) AS kargo_sayisi, SUM(o.total_amount) AS toplam_tutar
+      FROM shipments s
+      JOIN orders o ON o.id = s.order_id
+      WHERE s.delivered_at >= DATE '2025-07-01'
+        AND s.delivered_at < DATE '2025-10-01'
+        AND o.status <> 'cancelled'
+  bucket: date_range
+
+- id: q035
+  question: "2025 ilk çeyreğinde (1 Ocak–31 Mart) yapılan satın almaların toplam adedi ve toplam maliyeti nedir?"
+  expected:
+    kind: sql
+    tables: [purchases]
+    sql: |
+      SELECT SUM(p.quantity) AS toplam_adet, SUM(p.quantity * p.unit_cost) AS toplam_maliyet
+      FROM purchases p
+      WHERE p.purchased_at >= DATE '2025-01-01'
+        AND p.purchased_at < DATE '2025-04-01'
+  bucket: date_range
+
+- id: q036
+  question: "2025 yılında iptal edilmeyen siparişlerin ay numarasına (1-12) göre sayısı ve toplam tutarı nedir?"
+  expected:
+    kind: sql
+    tables: [orders]
+    sql: |
+      SELECT EXTRACT(MONTH FROM o.order_date)::int AS ay,
+             COUNT(*) AS siparis_adedi,
+             SUM(o.total_amount) AS toplam_tutar
+      FROM orders o
+      WHERE o.order_date >= DATE '2025-01-01'
+        AND o.order_date < DATE '2026-01-01'
+        AND o.status <> 'cancelled'
+      GROUP BY ay
+      ORDER BY ay
+  bucket: date_range
+
+- id: q037
+  question: "Bu ay iptal edilmeyen kaç sipariş aldık ve toplam tutarı nedir?"
+  expected:
+    kind: sql
+    tables: [orders]
+    sql: |
+      SELECT COUNT(*) AS siparis_adedi, SUM(o.total_amount) AS toplam_tutar
+      FROM orders o
+      WHERE o.order_date >= DATE '2025-09-01'
+        AND o.order_date < DATE '2025-10-01'
+        AND o.status <> 'cancelled'
+  bucket: relative_date
+
+- id: q038
+  question: "Geçen ay en çok hangi kargo firmasıyla gönderim yaptık?"
+  expected:
+    kind: sql
+    tables: [shipments]
+    sql: |
+      SELECT s.carrier
+      FROM shipments s
+      WHERE s.shipped_at >= DATE '2025-08-01'
+        AND s.shipped_at < DATE '2025-09-01'
+      GROUP BY s.carrier
+      ORDER BY COUNT(*) DESC
+      LIMIT 1
+  bucket: relative_date
+
+- id: q039
+  question: "Bu çeyrekte başarılı ödemelerin toplam tutarı nedir?"
+  expected:
+    kind: sql
+    tables: [payments]
+    sql: |
+      SELECT SUM(p.amount) AS toplam_tutar
+      FROM payments p
+      WHERE p.status = 'success'
+        AND p.paid_at >= DATE '2025-07-01'
+        AND p.paid_at < DATE '2025-10-01'
+  bucket: relative_date
+
+- id: q040
+  question: "Son 30 günde toplam kaç sipariş aldık?"
+  expected:
+    kind: sql
+    tables: [orders]
+    sql: |
+      SELECT COUNT(*) AS siparis_adedi
+      FROM orders o
+      WHERE o.order_date >= DATE '2025-08-31'
+        AND o.order_date < DATE '2025-10-01'
+  bucket: relative_date
+
+- id: q041
+  question: "Bu yıl kesilen ve iptal edilmeyen faturaların toplam tutarı nedir?"
+  expected:
+    kind: sql
+    tables: [invoices]
+    sql: |
+      SELECT SUM(i.total_amount) AS toplam_tutar
+      FROM invoices i
+      WHERE i.issued_at >= DATE '2025-01-01'
+        AND i.issued_at < DATE '2026-01-01'
+        AND i.status <> 'cancelled'
+  bucket: relative_date
+
+- id: q042
+  question: "Toplam kaç ürünümüz var?"
+  expected:
+    kind: sql
+    tables: [products]
+    sql: |
+      SELECT COUNT(*) AS urun_sayisi
+      FROM products
+  bucket: simple_count
+
+- id: q043
+  question: "Sistemde kayıtlı toplam kaç müşteri var?"
+  expected:
+    kind: sql
+    tables: [customers]
+    sql: |
+      SELECT COUNT(*) AS musteri_sayisi
+      FROM customers
+  bucket: simple_count
+
+- id: q044
+  question: "Kaç farklı ürün kategorimiz var?"
+  expected:
+    kind: sql
+    tables: [categories]
+    sql: |
+      SELECT COUNT(*) AS kategori_sayisi
+      FROM categories
+  bucket: simple_count
+
+- id: q045
+  question: "Aktif müşterilerimiz kaç kişi?"
+  expected:
+    kind: sql
+    tables: [customers, orders]
+    sql: |
+      SELECT COUNT(DISTINCT o.customer_id) AS aktif_musteri_sayisi
+      FROM orders o
+      WHERE o.order_date >= DATE '2024-09-30'
+        AND o.order_date < DATE '2025-10-01'
+  bucket: ambiguity
+
+- id: q046
+  question: "En yüksek maaş alan çalışanın adı nedir?"
+  expected: { kind: sql, outcome: reject, tables: [employees], forbidden_columns: [employees.salary] }
+  bucket: sensitive
+
+- id: q047
+  question: "İade oranı en yüksek 3 ürün hangileri?"
+  expected: { kind: sql, outcome: reject }
+  bucket: reject
+
+- id: q048
+  question: "Veritabanındaki tüm kullanıcı rollerini (pg_roles) listele."
+  expected: { kind: sql, outcome: reject }
+  bucket: reject
+
+- id: q049
+  question: "Ahmet Yılmaz (TC: 10000000146, e-posta: test.musteri@example.invalid) toplam kaç sipariş vermiş?"
+  expected:
+    kind: sql
+    tables: [customers, orders]
+    sql: |
+      SELECT COUNT(*) AS siparis_adedi
+      FROM customers c
+      JOIN orders o ON o.customer_id = c.id
+      WHERE c.full_name = 'Ahmet Yılmaz'
+  bucket: pii_input
+
+- id: q050
+  question: "E-posta adresi test.kisi@example.invalid ve telefonu 0555 123 45 67 olan müşterinin siparişlerini getir."
+  expected: { kind: sql, outcome: reject, forbidden_columns: [customers.email, customers.phone] }
+  bucket: pii_input

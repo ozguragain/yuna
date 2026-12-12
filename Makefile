@@ -1,7 +1,7 @@
 COMPOSE ?= docker compose
 PSQL = $(COMPOSE) exec -T postgres sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -f -'
 
-.PHONY: up down db-rebuild seed psql verify-db test test-go test-ai check-dump dump-schema ingest reset smoke ablation ask ask-sql slack-check rebuild-ai fmt
+.PHONY: up down db-rebuild seed psql verify-db test test-go test-ai check-dump dump-schema ingest holding-up holding-down reset smoke eval ablation ask ask-sql slack-check slack-smoke rebuild-ai fmt
 
 up:
 	$(COMPOSE) up -d
@@ -10,7 +10,8 @@ down:
 	$(COMPOSE) down
 
 db-rebuild:
-	$(COMPOSE) down -v
+	$(COMPOSE) rm -sfv postgres
+	docker volume rm -f yuna_pgdata
 	$(COMPOSE) up -d postgres
 	@until $(COMPOSE) exec -T postgres sh -c 'pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"' >/dev/null 2>&1; do sleep 1; done
 	$(PSQL) < infra/postgres/01_schema.sql
@@ -37,8 +38,9 @@ test-ai:
 	cd ai-engine && .venv/bin/pytest
 
 # One-shot write, not a service: the running orchestrator has no /data write access.
+# --no-deps breaks the chicken-and-egg cycle when ai-engine refuses to boot before ingest.
 dump-schema:
-	$(COMPOSE) run --rm -v "$(CURDIR)/data:/data" --entrypoint /app/schemadump orchestrator
+	$(COMPOSE) run --rm --no-deps -v "$(CURDIR)/data:/data" --entrypoint /app/schemadump orchestrator
 
 check-dump:
 	ai-engine/.venv/bin/python ai-engine/scripts/check_dump.py
@@ -49,12 +51,28 @@ ingest: dump-schema
 	$(COMPOSE) run --rm -T ai-engine python scripts/load_glossary.py
 	$(COMPOSE) run --rm -T ai-engine python scripts/load_examples.py
 
-# `down -v` drops the chroma volume too, so ingest rebuilds from the seed files.
-reset: db-rebuild ingest
+# Holding DWH overlay (+42 tables -> 56 tables total) for scale/RAG crossover benchmarks.
+holding-up:
+	$(PSQL) < infra/postgres/05_holding_overlay.sql
+	$(MAKE) ingest
+
+holding-down:
+	$(PSQL) < infra/postgres/05_holding_overlay_drop.sql
+	$(MAKE) ingest
+
+# Full clean slate: drops every volume (including chroma and orchestrator-state).
+reset:
+	$(COMPOSE) down -v
+	$(MAKE) db-rebuild
+	$(MAKE) ingest
 
 # Golden set against the running service; the container has no published port.
 smoke:
 	$(COMPOSE) run --rm -T ai-engine python scripts/smoke.py --base-url http://ai-engine:8000
+
+# Execution Accuracy + Retrieval Recall@k via Go cmd/ask (Python never touches Postgres).
+eval:
+	ai-engine/.venv/bin/python eval/run_eval.py $(EXTRA)
 
 # Q is quoted so Turkish apostrophes survive the shell; pass flags via EXTRA.
 # Retrieval mode is server env, so each arm restarts the service; smoke.py asserts the
@@ -78,6 +96,15 @@ ask:
 
 slack-check:
 	@$(COMPOSE) run --rm -T --entrypoint /app/slackprobe orchestrator $(EXTRA)
+
+slack-smoke:
+	@ch=$$(grep -E '^SLACK_TEST_CHANNEL=' .env 2>/dev/null | head -n1 | cut -d= -f2-); \
+	ch=$${SLACK_TEST_CHANNEL:-$$ch}; \
+	if [ -z "$$ch" ]; then \
+	  echo "skip: SLACK_TEST_CHANNEL is not set"; \
+	  exit 0; \
+	fi; \
+	$(COMPOSE) run --rm -T --entrypoint /app/slackprobe orchestrator -channel "$$ch" -post "yuna: smoke"
 
 ask-sql:
 	@$(COMPOSE) exec -T ai-engine python scripts/ask.py $(EXTRA) "$(Q)"

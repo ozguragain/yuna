@@ -20,6 +20,7 @@ import (
 	"github.com/slack-go/slack/socketmode"
 
 	"github.com/ozguragain/yuna/orchestrator/internal/config"
+	yunaslack "github.com/ozguragain/yuna/orchestrator/internal/slack"
 )
 
 const (
@@ -32,10 +33,16 @@ func main() { os.Exit(run()) }
 
 func run() int {
 	seconds := flag.Int("seconds", 20, "seconds to watch the socket before exiting")
+	post := flag.String("post", "", "post one message via chat.postMessage and exit")
+	channel := flag.String("channel", "", "channel ID for -post (e.g. C0...)")
 	flag.Parse()
 
-	if *seconds <= 0 {
+	if *post == "" && *seconds <= 0 {
 		log.Printf("usage: -seconds must be positive")
+		return exitUsage
+	}
+	if *post != "" && *channel == "" {
+		log.Printf("usage: -channel is required when -post is set")
 		return exitUsage
 	}
 
@@ -67,6 +74,15 @@ func run() int {
 		return exitSlack
 	}
 	log.Printf("auth ok team=%s bot=%s bot_id=%s", auth.Team, auth.User, auth.BotID)
+
+	if *post != "" {
+		if err := yunaslack.NewSender(api).Post(ctx, *channel, *post); err != nil {
+			log.Printf("chat.postMessage: %v", err)
+			return exitSlack
+		}
+		log.Printf("posted channel=%s", *channel)
+		return exitOK
+	}
 
 	client := socketmode.New(api)
 	started := time.Now()

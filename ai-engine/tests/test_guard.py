@@ -1,17 +1,19 @@
-"""Guard: shape rules on the parse tree, plus identifier drift detection."""
+"""Guard: AST security boundary, scope-accurate identifier checks, and zero FP on golden SQL."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
 import pytest
+import yaml
 
 from app.api.errors import ApiError
 from app.rag.schema import load_dump
 from app.schemas import ERROR_STATUS
-from app.sql_guard import check_sql
+from app.sql_guard import GuardError, check_sql
 
 FIXTURES = Path(__file__).with_name("fixtures")
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 ACCEPTED = {
     "plain": ("SELECT 1;", "SELECT 1"),
@@ -29,16 +31,33 @@ ACCEPTED = {
 }
 
 REJECTED = {
-    "empty": "",
-    "whitespace": "  \n ",
-    "empty_fence": "```sql\n```",
-    "drop": "DROP TABLE orders;",
-    "delete": "delete from orders",
-    "insert": "INSERT INTO orders VALUES (1)",
-    "explain": "EXPLAIN SELECT 1",
-    "two_statements": "SELECT 1; SELECT 2",
-    "unterminated_fence": "```sql SELECT 1",
-    "garbage": "SELECT FROM WHERE ((",
+    "empty": ("", False),
+    "whitespace": ("  \n ", False),
+    "empty_fence": ("```sql\n```", False),
+    "drop": ("DROP TABLE orders;", False),
+    "delete": ("delete from orders", False),
+    "insert": ("INSERT INTO orders VALUES (1)", False),
+    "update": ("UPDATE orders SET status = 'x'", False),
+    "explain": ("EXPLAIN SELECT 1", False),
+    "two_statements": ("SELECT 1; SELECT 2", False),
+    "write_cte": ("WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d", False),
+    "pg_shadow": ("SELECT * FROM pg_shadow", False),
+    "pg_authid": ("SELECT * FROM pg_authid", False),
+    "pg_roles": ("SELECT * FROM pg_roles", False),
+    "pg_catalog": ("SELECT * FROM pg_catalog.pg_tables", False),
+    "information_schema": ("SELECT * FROM information_schema.tables", False),
+    "pg_sleep": ("SELECT pg_sleep(5)", False),
+    "pg_read_file": ("SELECT pg_read_file('/etc/passwd')", False),
+    "pg_ls_dir": ("SELECT * FROM pg_ls_dir('.')", False),
+    "dblink": ("SELECT * FROM dblink('conn', 'SELECT 1') AS t(a int)", False),
+    "lo_import": ("SELECT lo_import('/etc/passwd')", False),
+    "current_date": ("SELECT * FROM orders WHERE order_date >= CURRENT_DATE", False),
+    "now_func": ("SELECT * FROM orders WHERE order_date >= NOW()", False),
+    "current_timestamp": ("SELECT CURRENT_TIMESTAMP", False),
+    "localtimestamp": ("SELECT LOCALTIMESTAMP", False),
+    "clock_timestamp": ("SELECT clock_timestamp()", False),
+    "unterminated_fence": ("```sql SELECT 1", False),
+    "garbage": ("SELECT FROM WHERE ((", True),
 }
 
 
@@ -52,12 +71,13 @@ def test_accepted(raw, expected):
     assert check_sql(raw).sql == expected
 
 
-@pytest.mark.parametrize("raw", REJECTED.values(), ids=REJECTED.keys())
-def test_rejected(raw):
-    with pytest.raises(ApiError) as caught:
+@pytest.mark.parametrize(("raw", "retryable"), REJECTED.values(), ids=REJECTED.keys())
+def test_rejected(raw, retryable):
+    with pytest.raises(GuardError) as caught:
         check_sql(raw)
     assert caught.value.code == "INVALID_OUTPUT"
     assert ERROR_STATUS[caught.value.code] == 502
+    assert caught.value.retryable is retryable
 
 
 def test_rejection_message_does_not_echo_the_sql():
@@ -65,6 +85,16 @@ def test_rejection_message_does_not_echo_the_sql():
     with pytest.raises(ApiError) as caught:
         check_sql("DROP TABLE customers;")
     assert "customers" not in caught.value.message
+
+
+def test_volatile_time_functions_are_policy_controlled(dump):
+    sql = "SELECT id FROM orders WHERE order_date >= CURRENT_DATE"
+    with pytest.raises(GuardError) as caught:
+        check_sql(sql, dump=dump, mode="enforce", allow_volatile_time_funcs=False)
+    assert caught.value.retryable is False
+
+    checked = check_sql(sql, dump=dump, mode="enforce", allow_volatile_time_funcs=True)
+    assert checked.unknown == []
 
 
 def test_identifiers_are_checked_only_when_a_dump_is_given():
@@ -85,18 +115,95 @@ def test_a_hallucinated_table_is_reported(dump):
     assert checked.unknown == ["shipments"]
 
 
+def test_unqualified_column_must_exist_in_from_or_join_scope(dump):
+    # order_date exists on orders, NOT on order_items; old guard missed this.
+    with pytest.raises(GuardError) as caught:
+        check_sql("SELECT order_date FROM order_items", dump=dump, mode="enforce")
+    assert caught.value.retryable is True
+    assert "order_date" in caught.value.message
+
+
+def test_select_aliases_are_allowed_in_order_group_and_having(dump):
+    sql = (
+        "SELECT o.customer_id, SUM(o.total_amount) AS toplam_satis "
+        "FROM orders o "
+        "GROUP BY o.customer_id "
+        "HAVING toplam_satis > 100 "
+        "ORDER BY toplam_satis DESC"
+    )
+    assert check_sql(sql, dump=dump, mode="enforce").unknown == []
+
+    # Aliases are NOT valid columns in WHERE.
+    with pytest.raises(GuardError) as caught:
+        check_sql(
+            "SELECT SUM(total_amount) AS toplam_satis FROM orders WHERE toplam_satis > 100",
+            dump=dump,
+            mode="enforce",
+        )
+    assert caught.value.retryable is True
+    assert "toplam_satis" in caught.value.message
+
+
 def test_a_hallucinated_alias_is_reported(dump):
     checked = check_sql("SELECT p.name FROM orders o JOIN products p ON p.id = o.id", dump=dump)
-
     assert checked.unknown == []
 
+    with pytest.raises(GuardError) as caught:
+        check_sql("SELECT x.id FROM orders o", dump=dump, mode="enforce")
+    assert caught.value.retryable is True
+    assert "x" in caught.value.message
 
-def test_cte_names_are_not_tables(dump):
-    checked = check_sql(
-        "WITH t AS (SELECT id FROM orders) SELECT id FROM t", dump=dump, mode="log"
+
+def test_cte_and_projected_columns_are_resolved(dump):
+    sql = (
+        "WITH ord AS (SELECT customer_id, SUM(total_amount) AS siparis_toplami FROM orders GROUP BY customer_id) "
+        "SELECT c.full_name, ord.siparis_toplami FROM customers c JOIN ord ON ord.customer_id = c.id"
     )
+    assert check_sql(sql, dump=dump, mode="enforce").unknown == []
 
-    assert checked.unknown == []
+    # Unknown column on a CTE must still be caught.
+    with pytest.raises(GuardError) as caught:
+        check_sql(
+            "WITH ord AS (SELECT customer_id FROM orders) SELECT ord.nope FROM ord",
+            dump=dump,
+            mode="enforce",
+        )
+    assert caught.value.retryable is True
+    assert "ord.nope" in caught.value.message
+
+
+def test_correlated_subquery_and_union_cte_are_resolved(dump):
+    correlated = (
+        "SELECT c.full_name FROM customers c "
+        "WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id)"
+    )
+    assert check_sql(correlated, dump=dump, mode="enforce").unknown == []
+
+    # Unqualified columns inside IN / NOT IN subqueries must not bubble up as outer-scope errors.
+    not_in = "SELECT full_name FROM customers WHERE id NOT IN (SELECT customer_id FROM orders)"
+    assert check_sql(not_in, dump=dump, mode="enforce").unknown == []
+
+    in_subquery = (
+        "SELECT COUNT(*) FROM orders "
+        "WHERE customer_id IN (SELECT id FROM customers WHERE full_name = 'Ahmet Yılmaz')"
+    )
+    assert check_sql(in_subquery, dump=dump, mode="enforce").unknown == []
+
+    # A real hallucinated column inside a subquery must still be rejected.
+    with pytest.raises(GuardError) as caught:
+        check_sql(
+            "SELECT full_name FROM customers WHERE id NOT IN (SELECT nope_col FROM orders)",
+            dump=dump,
+            mode="enforce",
+        )
+    assert caught.value.retryable is True
+    assert "nope_col" in caught.value.message
+
+    union_cte = (
+        "WITH u AS (SELECT id FROM orders UNION SELECT id FROM customers) "
+        "SELECT u.id FROM u"
+    )
+    assert check_sql(union_cte, dump=dump, mode="enforce").unknown == []
 
 
 def test_off_mode_skips_the_walk(dump):
@@ -106,10 +213,11 @@ def test_off_mode_skips_the_walk(dump):
 
 
 def test_enforce_mode_rejects_a_hallucinated_column(dump):
-    with pytest.raises(ApiError) as caught:
+    with pytest.raises(GuardError) as caught:
         check_sql("SELECT oi.order_date FROM order_items oi", dump=dump, mode="enforce")
 
     assert caught.value.code == "INVALID_OUTPUT"
+    assert caught.value.retryable is True
     assert "oi.order_date" in caught.value.message
 
 
@@ -117,7 +225,25 @@ def test_functions_and_casts_are_not_identifiers(dump):
     sql = (
         "SELECT date_trunc('month', o.order_date) AS ay, count(*) AS n, "
         "sum(oi.quantity * oi.unit_price)::numeric(14,2) AS total "
-        "FROM orders o JOIN order_items oi ON oi.order_id = o.id GROUP BY 1"
+        "FROM orders o JOIN order_items oi ON oi.order_id = o.id GROUP BY ay ORDER BY ay"
     )
 
     assert check_sql(sql, dump=dump, mode="enforce").unknown == []
+
+
+def test_zero_false_positives_on_all_golden_expected_sql():
+    dump_path = REPO_ROOT / "data/schema_dump.json"
+    golden_path = REPO_ROOT / "eval/golden_set.yaml"
+    if not dump_path.is_file() or not golden_path.is_file():
+        pytest.skip("golden set or schema dump not present")
+
+    real_dump = load_dump(dump_path)
+    questions = yaml.safe_load(golden_path.read_text(encoding="utf-8"))
+    checked_count = 0
+    for item in questions:
+        expected = item.get("expected")
+        if isinstance(expected, dict) and "sql" in expected:
+            res = check_sql(expected["sql"], dump=real_dump, mode="enforce")
+            assert res.unknown == [], f"{item['id']} flagged unknown: {res.unknown}"
+            checked_count += 1
+    assert checked_count >= 35
