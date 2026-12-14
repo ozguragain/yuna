@@ -41,6 +41,19 @@ type resultCardOptions struct {
 	ChannelNote    string
 }
 
+type approvalCardOptions struct {
+	Attempt       int
+	AutoFixed     bool
+	PreviousError string
+}
+
+func approvalActionsBlockID(attempt int) string {
+	if attempt >= 2 {
+		return fmt.Sprintf("%s_attempt_%d", BlockApprovalActions, attempt)
+	}
+	return BlockApprovalActions
+}
+
 // approvalCardBlocks builds the clean corporate ephemeral HITL approval card.
 // Button values carry only the store request ID (32-char UUID hex), never SQL.
 func approvalCardBlocks(
@@ -50,12 +63,32 @@ func approvalCardBlocks(
 	engineReqID, storeID string,
 	ttl time.Duration,
 ) []slack.Block {
+	return approvalCardBlocksWithOptions(question, res, preview, engineReqID, storeID, ttl, approvalCardOptions{})
+}
+
+func approvalCardBlocksWithOptions(
+	question string,
+	res ai.Response,
+	preview *dbexec.Preview,
+	engineReqID, storeID string,
+	ttl time.Duration,
+	opts approvalCardOptions,
+) []slack.Block {
+	title := "Sorgu Onayı"
+	if opts.Attempt >= 2 {
+		title = fmt.Sprintf("Sorgu Onayı (Deneme %d/2)", opts.Attempt)
+	}
 	blocks := []slack.Block{
-		headerBlock("Sorgu Onayı"),
+		headerBlock(title),
 		questionSectionBlock(question, res.Explanation),
+	}
+	if prev := strings.TrimSpace(opts.PreviousError); prev != "" {
+		blocks = append(blocks, contextBlock(truncateRunes("Önceki deneme hatası: "+sanitizeInline(prev), maxWarningRunes)))
+	}
+	blocks = append(blocks,
 		sqlSectionBlock(res.SQL),
 		slack.NewDividerBlock(),
-	}
+	)
 
 	model := res.Model.Name
 	if model == "" {
@@ -65,6 +98,9 @@ func approvalCardBlocks(
 	parts := []string{
 		model,
 		fmt.Sprintf("%.1f s", secs),
+	}
+	if opts.AutoFixed {
+		parts = append(parts, "1 otomatik düzeltme")
 	}
 	if preview != nil {
 		parts = append(parts, fmt.Sprintf("Tahmini ~%d satır (maliyet %.1f)", preview.PlanRows, preview.EstCost))
@@ -99,12 +135,22 @@ func approvalCardBlocks(
 	).WithStyle(slack.StyleDanger)
 
 	blocks = append(blocks, slack.NewActionBlock(
-		BlockApprovalActions,
+		approvalActionsBlockID(opts.Attempt),
 		approveChannelBtn,
 		approvePrivateBtn,
 		rejectBtn,
 	))
 	return blocks
+}
+
+// retryingCardBlocks replaces the ephemeral card in place while ai-engine
+// generates a repaired SQL statement after a retryable execution failure.
+func retryingCardBlocks(req store.Request, engineReqID string) []slack.Block {
+	return statusCardBlocks(
+		"Sorgu Düzeltiliyor",
+		req,
+		fmt.Sprintf("İlk deneme veritabanında hata verdi, düzeltilmiş SQL üretiliyor… · `%s`", engineReqID),
+	)
 }
 
 // executingCardBlocks replaces the ephemeral approval card immediately after

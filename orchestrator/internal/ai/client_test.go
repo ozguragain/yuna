@@ -120,3 +120,67 @@ func decodeRequestID(t *testing.T, r *http.Request) string {
 	}
 	return body.RequestID
 }
+
+func TestGenerateSendsPreviousAttemptAndDecodesRetryThinking(t *testing.T) {
+	var got Request
+	client := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Errorf("decode: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"request_id":"` + got.RequestID + `","sql":"SELECT id FROM orders","explanation":"fixed","retry_thinking":true,"model":{"provider":"external_api","name":"m"},"latency_ms":12}`))
+	})
+
+	reply, err := client.Generate(context.Background(), Request{
+		RequestID: "req_retry001",
+		Question:  "toplam sipariş?",
+		PreviousAttempt: &PreviousAttempt{
+			SQL:   "SELECT bad FROM orders",
+			Error: `PostgreSQL 42703: column "bad" does not exist`,
+		},
+	})
+	if err != nil {
+		t.Fatalf("generate retry: %v", err)
+	}
+	if got.PreviousAttempt == nil || got.PreviousAttempt.SQL != "SELECT bad FROM orders" {
+		t.Fatalf("previous_attempt not sent: %+v", got.PreviousAttempt)
+	}
+	if !reply.RetryThinking {
+		t.Fatalf("retry_thinking = false, want true")
+	}
+}
+
+func TestFeedbackSendsTokenAndDecodesResponse(t *testing.T) {
+	var got FeedbackRequest
+	client := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/feedback" {
+			t.Errorf("path = %s", r.URL.Path)
+		}
+		if r.Header.Get("X-Internal-Token") != "tester" {
+			t.Errorf("token = %q", r.Header.Get("X-Internal-Token"))
+		}
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Errorf("decode: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"stored":true,"example_id":"ex_fb0123456789ab"}`))
+	})
+
+	reply, err := client.Feedback(context.Background(), FeedbackRequest{
+		RequestID: "req_fb000001",
+		Question:  "en çok satan 5 ürün?",
+		SQL:       "SELECT id FROM orders",
+		Verdict:   "approved",
+		Locale:    "tr",
+		Execution: &Execution{Success: true, RowCount: 5, DurationMS: 38},
+	})
+	if err != nil {
+		t.Fatalf("feedback: %v", err)
+	}
+	if !reply.Stored || reply.ExampleID != "ex_fb0123456789ab" {
+		t.Fatalf("feedback response = %+v", reply)
+	}
+	if got.Verdict != "approved" || got.Execution == nil || got.Execution.RowCount != 5 {
+		t.Fatalf("sent feedback = %+v", got)
+	}
+}

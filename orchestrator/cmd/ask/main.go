@@ -42,6 +42,8 @@ type output struct {
 	CachedTokens      *int            `json:"cached_tokens,omitempty"`
 	CacheHitRatio     *float64        `json:"cache_hit_ratio,omitempty"`
 	ASTRetried        bool            `json:"ast_retried,omitempty"`
+	DBRetried         bool            `json:"db_retried,omitempty"`
+	RetryThinking     bool            `json:"retry_thinking,omitempty"`
 	GuardUnknown      int             `json:"guard_unknown,omitempty"`
 	PIIMaskedCount    int             `json:"pii_masked_count,omitempty"`
 	PIITypes          []string        `json:"pii_types,omitempty"`
@@ -71,6 +73,7 @@ func run() int {
 	locale := flag.String("locale", "", "explanation language (default: engine default)")
 	asJSON := flag.Bool("json", false, "print one JSON object")
 	preview := flag.Bool("preview", false, "print EXPLAIN instead of running the query")
+	retry := flag.Bool("retry", false, "retry once with previous_attempt on retryable PostgreSQL error")
 	maxRows := flag.Int("max-rows", 0, "row cap (default: QUERY_MAX_ROWS)")
 	flag.Parse()
 
@@ -86,7 +89,11 @@ func run() int {
 		return exitUsage
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), cfg.AI.Timeout+cfg.Query.Timeout+5*time.Second)
+	totalBudget := cfg.AI.Timeout + cfg.Query.Timeout + 5*time.Second
+	if *retry {
+		totalBudget = 2*cfg.AI.Timeout + 2*cfg.Query.Timeout + 5*time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), totalBudget)
 	defer cancel()
 
 	poolConfig, err := pgxpool.ParseConfig(cfg.Postgres.DSN())
@@ -106,6 +113,14 @@ func run() int {
 	q := *question
 	out := output{ID: *id, Question: q}
 	sql := *sqlText
+	var (
+		client      *ai.Client
+		requestID   string
+		userContext *ai.UserContext
+	)
+	if *locale != "" {
+		userContext = &ai.UserContext{Locale: *locale}
+	}
 	if sql == "" {
 		if cfg.PII.Mode != "off" {
 			red := redact.Text(q)
@@ -127,54 +142,18 @@ func run() int {
 			}
 		}
 
-		client := ai.New(cfg.AI)
+		client = ai.New(cfg.AI)
+		requestID = ai.NewRequestID()
 		reply, err := client.Generate(ctx, ai.Request{
-			Question: q,
-			UserContext: func() *ai.UserContext {
-				if *locale == "" {
-					return nil
-				}
-				return &ai.UserContext{Locale: *locale}
-			}(),
+			RequestID:   requestID,
+			Question:    q,
+			UserContext: userContext,
 		})
 		if err != nil {
-			var apiErr *ai.APIError
-			if errors.As(err, &apiErr) {
-				out.ErrorCode = apiErr.Code
-				out.ErrorMessage = apiErr.Message
-				out.HTTPStatus = apiErr.Status
-				if apiErr.Code == "NO_RELEVANT_SCHEMA" {
-					out.Status = "rejected"
-					emit(out, *asJSON)
-					fmt.Fprintf(os.Stderr, "ask: rejected: %s\n", apiErr.Message)
-					return exitReject
-				}
-			} else {
-				out.ErrorCode = "TRANSPORT"
-				out.ErrorMessage = err.Error()
-			}
-			out.Status = "engine_error"
-			emit(out, *asJSON)
-			fmt.Fprintf(os.Stderr, "ask: generate: %v\n", err)
-			return exitEngine
+			return emitGenerateError(out, *asJSON, err)
 		}
 		sql = reply.SQL
-		refs := reply.ContextRefs
-		out.SQL = reply.SQL
-		out.Explanation = reply.Explanation
-		out.ContextRefs = &refs
-		out.RetrievalFallback = reply.RetrievalFallback
-		out.PromptChars = reply.PromptChars
-		out.PromptVersion = reply.PromptVersion
-		out.ReferenceDate = reply.ReferenceDate
-		out.MinDistance = reply.MinDistance
-		out.PromptTokens = reply.PromptTokens
-		out.CachedTokens = reply.CachedTokens
-		out.CacheHitRatio = reply.CacheHitRatio
-		out.ASTRetried = reply.ASTRetried
-		out.GuardUnknown = reply.GuardUnknown
-		out.Model = reply.Model.Name
-		out.LatencyMS = reply.LatencyMS
+		applyReply(&out, reply, false)
 	} else {
 		out.SQL = sql
 		out.Explanation = "supplied with -sql"
@@ -190,9 +169,40 @@ func run() int {
 	}
 	executor := dbexec.NewWithNotices(pool, limits, notices)
 
+	retryOnce := func(dbErr error) (string, int) {
+		retryReply, rerr := client.Generate(ctx, ai.Request{
+			RequestID:   requestID,
+			Question:    q,
+			UserContext: userContext,
+			PreviousAttempt: &ai.PreviousAttempt{
+				SQL:   sql,
+				Error: dbexec.FormatErrorForRetry(dbErr),
+			},
+		})
+		if rerr != nil {
+			out.DBRetried = true
+			return "", emitGenerateError(out, *asJSON, rerr)
+		}
+		applyReply(&out, retryReply, true)
+		return retryReply.SQL, exitOK
+	}
+
 	if *preview {
 		plan, err := executor.Preview(ctx, dbexec.Artifact{Kind: "sql", SQL: sql})
+		if err != nil && *retry && client != nil && dbexec.IsRetryable(err) {
+			nextSQL, code := retryOnce(err)
+			if code != exitOK {
+				return code
+			}
+			sql = nextSQL
+			plan, err = executor.Preview(ctx, dbexec.Artifact{Kind: "sql", SQL: sql})
+		}
 		if err != nil {
+			out.Status = "db_error"
+			out.ErrorMessage = err.Error()
+			if *asJSON {
+				emit(out, true)
+			}
 			fmt.Fprintf(os.Stderr, "ask: %v\n", err)
 			return exitDBError
 		}
@@ -214,9 +224,21 @@ func run() int {
 		return exitOK
 	}
 
-	queryCtx, cancelQuery := context.WithTimeout(ctx, cfg.Query.Timeout)
-	defer cancelQuery()
-	result, err := executor.Execute(queryCtx, dbexec.Artifact{Kind: "sql", SQL: sql})
+	runExec := func(targetSQL string) (dbexec.Result, error) {
+		queryCtx, cancelQuery := context.WithTimeout(ctx, cfg.Query.Timeout)
+		defer cancelQuery()
+		return executor.Execute(queryCtx, dbexec.Artifact{Kind: "sql", SQL: targetSQL})
+	}
+
+	result, err := runExec(sql)
+	if err != nil && *retry && client != nil && dbexec.IsRetryable(err) {
+		nextSQL, code := retryOnce(err)
+		if code != exitOK {
+			return code
+		}
+		sql = nextSQL
+		result, err = runExec(sql)
+	}
 	if err != nil {
 		out.Status = "db_error"
 		out.ErrorMessage = err.Error()
@@ -233,6 +255,53 @@ func run() int {
 	out.DBDurationMS = result.Duration.Milliseconds()
 	emit(out, *asJSON)
 	return exitOK
+}
+
+func applyReply(out *output, reply ai.Response, isRetry bool) {
+	refs := reply.ContextRefs
+	out.SQL = reply.SQL
+	out.Explanation = reply.Explanation
+	out.ContextRefs = &refs
+	out.RetrievalFallback = reply.RetrievalFallback
+	out.PromptChars = reply.PromptChars
+	out.PromptVersion = reply.PromptVersion
+	out.ReferenceDate = reply.ReferenceDate
+	out.MinDistance = reply.MinDistance
+	out.PromptTokens = reply.PromptTokens
+	out.CachedTokens = reply.CachedTokens
+	out.CacheHitRatio = reply.CacheHitRatio
+	out.ASTRetried = out.ASTRetried || reply.ASTRetried
+	out.GuardUnknown = reply.GuardUnknown
+	out.Model = reply.Model.Name
+	if isRetry {
+		out.DBRetried = true
+		out.RetryThinking = reply.RetryThinking
+		out.LatencyMS += reply.LatencyMS
+	} else {
+		out.LatencyMS = reply.LatencyMS
+	}
+}
+
+func emitGenerateError(out output, asJSON bool, err error) int {
+	var apiErr *ai.APIError
+	if errors.As(err, &apiErr) {
+		out.ErrorCode = apiErr.Code
+		out.ErrorMessage = apiErr.Message
+		out.HTTPStatus = apiErr.Status
+		if apiErr.Code == "NO_RELEVANT_SCHEMA" {
+			out.Status = "rejected"
+			emit(out, asJSON)
+			fmt.Fprintf(os.Stderr, "ask: rejected: %s\n", apiErr.Message)
+			return exitReject
+		}
+	} else {
+		out.ErrorCode = "TRANSPORT"
+		out.ErrorMessage = err.Error()
+	}
+	out.Status = "engine_error"
+	emit(out, asJSON)
+	fmt.Fprintf(os.Stderr, "ask: generate: %v\n", err)
+	return exitEngine
 }
 
 func emit(out output, asJSON bool) {
