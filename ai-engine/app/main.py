@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from app.api.errors import register_error_handlers
+from app.api.feedback import router as feedback_router
 from app.api.generate import router as generate_router
 from app.api.health import router as health_router
 from app.config import get_settings
@@ -68,3 +69,4 @@ app = FastAPI(title="yuna ai-engine", lifespan=lifespan)
 register_error_handlers(app)
 app.include_router(health_router)
 app.include_router(generate_router)
+app.include_router(feedback_router)

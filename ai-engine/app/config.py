@@ -44,12 +44,15 @@ class Settings(BaseModel):
     llm_probe_timeout_s: float = Field(default=30.0, gt=0)
     llm_thinking: ThinkingMode | None = None
     llm_thinking_budget: int | None = Field(default=None, ge=1)
+    llm_thinking_on_retry: bool = True
+    llm_thinking_retry_budget: int = Field(default=256, ge=1)
     chroma_url: str = DEFAULT_CHROMA_URL
     dump_path: Path = DEFAULT_DUMP_PATH
     glossary_path: Path = DEFAULT_GLOSSARY_PATH
     examples_path: Path = DEFAULT_EXAMPLES_PATH
-    retrieval_mode: RetrievalMode = "ddl+glossary"
+    retrieval_mode: RetrievalMode = "full"
     examples_max_distance: float = Field(default=0.45, ge=0.0, le=2.0)
+    feedback_dedup_distance: float = Field(default=0.08, ge=0.0, le=2.0)
     max_flat_tables: int = Field(default=30, ge=1)
     glossary_sql_hints: bool = False
     reference_date: date | None = None
@@ -99,14 +102,17 @@ class Settings(BaseModel):
             llm_probe_timeout_s=_number(source, "LLM_PROBE_TIMEOUT_S", "30", float),
             llm_thinking=_thinking(source, "LLM_THINKING"),
             llm_thinking_budget=_opt_int(source, "LLM_THINKING_BUDGET"),
+            llm_thinking_on_retry=_flag(source, "LLM_THINKING_ON_RETRY", True),
+            llm_thinking_retry_budget=_number(source, "LLM_THINKING_RETRY_BUDGET", "256", int),
             chroma_url=_raw(source, "CHROMA_URL", DEFAULT_CHROMA_URL).rstrip("/"),
             dump_path=_path(source, "DUMP_PATH") or DEFAULT_DUMP_PATH,
             glossary_path=_path(source, "GLOSSARY_PATH") or DEFAULT_GLOSSARY_PATH,
             examples_path=_path(source, "EXAMPLES_PATH") or DEFAULT_EXAMPLES_PATH,
             retrieval_mode=cast(
-                RetrievalMode, _raw(source, "RETRIEVAL_MODE", "ddl+glossary").lower()
+                RetrievalMode, _raw(source, "RETRIEVAL_MODE", "full").lower()
             ),
             examples_max_distance=_number(source, "EXAMPLES_MAX_DISTANCE", "0.45", float),
+            feedback_dedup_distance=_number(source, "FEEDBACK_DEDUP_DISTANCE", "0.08", float),
             max_flat_tables=_number(source, "MAX_FLAT_TABLES", "30", int),
             glossary_sql_hints=_flag(source, "GLOSSARY_SQL_HINTS", False),
             reference_date=_opt_date(source, "REFERENCE_DATE"),

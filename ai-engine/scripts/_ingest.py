@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Any
 
 from chromadb.api import ClientAPI
 from chromadb.api.models.Collection import Collection
@@ -76,6 +77,7 @@ def upsert(
     metadatas: Sequence[dict[str, str]],
     embeddings: Sequence[Sequence[float]],
     prune_prefix: str | None = None,
+    prune_where: dict[str, Any] | None = None,
 ) -> int:
     if not (len(ids) == len(documents) == len(metadatas) == len(embeddings)):
         raise SystemExit("ingest: ids, documents, metadatas and embeddings disagree")
@@ -87,13 +89,18 @@ def upsert(
         metadatas=list(metadatas),
         embeddings=[list(vector) for vector in embeddings],
     )
-    if prune_prefix is not None:
+    if prune_prefix is not None or prune_where is not None:
         keep = set(ids)
-        existing = store.get(include=[])
+        existing = (
+            store.get(where=prune_where, include=[])
+            if prune_where is not None
+            else store.get(include=[])
+        )
         stale = [
             item_id
             for item_id in (existing.get("ids") or [])
-            if item_id.startswith(prune_prefix) and item_id not in keep
+            if item_id not in keep
+            and (prune_prefix is None or item_id.startswith(prune_prefix))
         ]
         if stale:
             store.delete(ids=stale)

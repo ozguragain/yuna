@@ -117,11 +117,14 @@ class GuardError(ApiError):
 
 
 class Checked:
-    __slots__ = ("sql", "unknown")
+    __slots__ = ("sql", "unknown", "tables")
 
-    def __init__(self, sql: str, unknown: list[str]) -> None:
+    def __init__(
+        self, sql: str, unknown: list[str], tables: tuple[str, ...] = ()
+    ) -> None:
         self.sql = sql
         self.unknown = unknown
+        self.tables = tables
 
 
 def check_sql(
@@ -131,7 +134,7 @@ def check_sql(
     mode: str = "off",
     allow_volatile_time_funcs: bool = False,
 ) -> Checked:
-    """Return the cleaned statement plus unknown identifiers, or raise GuardError."""
+    """Return the cleaned statement plus unknown identifiers and tables, or raise GuardError."""
     sql = _strip_fence(raw)
     if not sql:
         raise GuardError("output is empty", retryable=False)
@@ -148,22 +151,33 @@ def check_sql(
             "output is not a single SELECT or WITH statement", retryable=False
         )
 
-    _check_security(tree, allow_volatile_time_funcs=allow_volatile_time_funcs)
+    allowed_schema = (
+        (dump.source.schema_name or "ai").lower() if dump is not None else "ai"
+    )
+    _check_security(
+        tree,
+        allow_volatile_time_funcs=allow_volatile_time_funcs,
+        allowed_schema=allowed_schema,
+    )
 
     unknown = _unknown(tree, dump) if dump is not None and mode != "off" else []
     if unknown and mode == "enforce":
         raise GuardError(
             f"unknown identifier: {', '.join(unknown[:3])}", retryable=True
         )
-    return Checked(sql=sql.rstrip().rstrip(";").rstrip(), unknown=unknown)
+    tables = _referenced_tables(tree, dump)
+    return Checked(sql=sql.rstrip().rstrip(";").rstrip(), unknown=unknown, tables=tables)
 
 
 def _has_write_or_ddl(tree: exp.Expression) -> bool:
     return any(True for _ in tree.find_all(WRITE_OR_DDL_NODES))
 
 
-def _check_security(tree: exp.Expression, *, allow_volatile_time_funcs: bool) -> None:
+def _check_security(
+    tree: exp.Expression, *, allow_volatile_time_funcs: bool, allowed_schema: str = "ai"
+) -> None:
     for table in tree.find_all(exp.Table):
+        catalog_name = (table.catalog or "").lower()
         schema_name = (table.db or "").lower()
         table_name = (table.name or "").lower()
         if (
@@ -172,6 +186,8 @@ def _check_security(tree: exp.Expression, *, allow_volatile_time_funcs: bool) ->
             or table_name.startswith("pg_")
         ):
             raise GuardError("system catalog access is not allowed", retryable=False)
+        if catalog_name or (schema_name and schema_name != allowed_schema):
+            raise GuardError("disallowed schema qualifier", retryable=False)
 
     for func in tree.find_all(exp.Func):
         name = _func_name(func)
@@ -189,6 +205,30 @@ def _func_name(func: exp.Func) -> str:
     if isinstance(func, exp.Anonymous):
         return (func.name or "").lower()
     return (func.sql_name() or "").lower()
+
+
+def _referenced_tables(tree: exp.Expression, dump: Dump | None) -> tuple[str, ...]:
+    """Return canonical, unqualified, sorted base table names (CTEs excluded)."""
+    root = build_scope(tree)
+    if root is None:
+        return ()
+    canonical = (
+        {table.name.lower(): table.name for table in dump.tables}
+        if dump is not None
+        else None
+    )
+    found: set[str] = set()
+    for scope in root.traverse():
+        for source in scope.sources.values():
+            if not isinstance(source, exp.Table) or not source.name:
+                continue
+            table_key = source.name.lower()
+            if canonical is not None:
+                if table_key in canonical:
+                    found.add(canonical[table_key])
+            else:
+                found.add(table_key)
+    return tuple(sorted(found))
 
 
 def _unknown(tree: exp.Expression, dump: Dump) -> list[str]:

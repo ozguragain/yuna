@@ -103,6 +103,7 @@ class GenerateResponse(Wire):
     cached_tokens: int | None = Field(default=None, ge=0)
     cache_hit_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
     ast_retried: bool = False
+    retry_thinking: bool = False
     guard_unknown: int = Field(default=0, ge=0)
     model: ModelInfo
     latency_ms: int = Field(ge=0)
@@ -130,6 +131,7 @@ class FeedbackRequest(Wire):
     question: Question
     sql: SQLText
     verdict: Verdict
+    locale: Locale = "tr"
     execution: Execution | None = None  # rejected verdicts arrive before any run
 
 
