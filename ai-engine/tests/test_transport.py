@@ -157,6 +157,17 @@ def test_thinking_payload_modes() -> None:
     assert captured[-1]["chat_template_kwargs"] == {"enable_thinking": True}
     assert captured[-1]["reasoning_budget"] == 256
 
+    # Per-call retry override: escalates thinking=on with budget even when base config is off.
+    client(handler, llm_thinking="off").complete(
+        [{"role": "user", "content": "q"}],
+        json_mode=True,
+        timeout_s=60,
+        thinking="on",
+        thinking_budget=256,
+    )
+    assert captured[-1]["chat_template_kwargs"] == {"enable_thinking": True}
+    assert captured[-1]["reasoning_budget"] == 256
+
 
 def test_probe_timeout_and_week5_env_settings() -> None:
     env = {"AI_INTERNAL_TOKEN": "t" * 32, "LLM_MODE": "fake"}

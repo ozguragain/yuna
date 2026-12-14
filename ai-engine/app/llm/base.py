@@ -59,7 +59,13 @@ class LLMClient(Protocol):
     name: Provider
 
     def complete(
-        self, messages: list[Message], *, json_mode: bool, timeout_s: float
+        self,
+        messages: list[Message],
+        *,
+        json_mode: bool,
+        timeout_s: float,
+        thinking: Literal["off", "on"] | None = None,
+        thinking_budget: int | None = None,
     ) -> Completion:
         """Raises LLMError; never returns a half-parsed or truncated payload silently."""
         ...

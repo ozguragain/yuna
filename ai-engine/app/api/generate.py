@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends, Request
 from app.api.deps import require_internal_token
 from app.api.errors import ApiError, llm_failure
 from app.llm.base import Completion, LLMClient, LLMError, Message
+from app.rag.embed import embed
 from app.rag.prompt import DEFAULT_LOCALE, build_messages, prompt_version, resolve_reference_date
 from app.rag.retriever import RetrievalError, Retrieved, retrieve
 from app.schemas import ContextRefs, GenerateRequest, GenerateResponse, ModelInfo
@@ -55,6 +56,8 @@ def generate(
             settings=settings,
             glossary=glossary,
             locale=locale,
+            chroma_client=getattr(request.app.state, "chroma_client", None),
+            embedder=getattr(request.app.state, "embedder", embed),
         )
     except ApiError as exc:
         raise ApiError(exc.code, exc.message, body.request_id) from exc
@@ -98,6 +101,10 @@ def generate(
     cached_tokens: int | None = None
     cache_hit_ratio: float | None = None
     ast_retried = False
+    is_retry = body.previous_attempt is not None
+    retry_thinking = bool(
+        is_retry and settings.llm_thinking_on_retry and settings.llm_thinking != "on"
+    )
 
     fields: dict[str, Any] = {
         "event": "generate",
@@ -121,6 +128,7 @@ def generate(
         "cached_tokens": None,
         "cache_hit_ratio": None,
         "ast_retried": False,
+        "retry_thinking": retry_thinking,
         "guard_unknown": 0,
     }
 
@@ -137,9 +145,18 @@ def generate(
         fields["cache_hit_ratio"] = cache_hit_ratio
 
     def _ask(prompt_messages: list[Message]) -> tuple[Completion, _Answer]:
-        comp = client.complete(
-            prompt_messages, json_mode=True, timeout_s=settings.llm_timeout_s
-        )
+        if retry_thinking:
+            comp = client.complete(
+                prompt_messages,
+                json_mode=True,
+                timeout_s=settings.llm_timeout_s,
+                thinking="on",
+                thinking_budget=settings.llm_thinking_retry_budget,
+            )
+        else:
+            comp = client.complete(
+                prompt_messages, json_mode=True, timeout_s=settings.llm_timeout_s
+            )
         _record_usage(comp)
         fields["model"] = comp.model
         ans = _parse(comp.text, body.request_id)
@@ -166,7 +183,9 @@ def generate(
         try:
             checked = _validate(answer.sql or "")
         except GuardError as exc:
-            if not exc.retryable:
+            # Skip inner AST micro-retry when already serving a caller-driven retry
+            # (`previous_attempt`) so total LLM calls stay strictly bounded.
+            if not exc.retryable or is_retry:
                 raise ApiError(exc.code, exc.message, body.request_id) from exc
 
             # At most one append-only micro-retry so the static [system, user] KV prefix
@@ -216,6 +235,7 @@ def generate(
             cached_tokens=cached_tokens,
             cache_hit_ratio=cache_hit_ratio,
             ast_retried=ast_retried,
+            retry_thinking=retry_thinking,
             guard_unknown=len(checked.unknown),
             latency_ms=latency_ms,
         )

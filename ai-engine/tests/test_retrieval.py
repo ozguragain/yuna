@@ -266,8 +266,23 @@ def test_examples_above_max_distance_drop_to_zero_shot(dump):
     assert result.examples == ["ex_0001"]
     assert len(result.example_docs) == 1
     assert fake.stores["examples"].calls[0]["where"] == {
-        "$and": [{"source": "postgres"}, {"lang": "tr"}]
+        "$and": [
+            {"source": "postgres"},
+            {"lang": "tr"},
+            {
+                "$or": [
+                    {"origin": "seed"},
+                    {
+                        "$and": [
+                            {"origin": "feedback"},
+                            {"schema_fingerprint": dump.fingerprint},
+                        ]
+                    },
+                ]
+            },
+        ]
     }
+    assert "metadatas" in fake.stores["examples"].calls[0]["include"]
 
     far_only = chroma(
         dump,
@@ -406,6 +421,84 @@ def test_schema_fingerprint_drift_fails_validate_index_and_retrieve(dump):
 def test_an_empty_ddl_collection_is_an_error_not_a_fallback(dump):
     with pytest.raises(RetrievalError, match="make ingest"):
         run(dump, mode="full", client=chroma(dump))
+
+
+def test_empty_examples_allowed_at_validate_and_zero_shot_in_full_mode(dump, glossary):
+    from app.rag.prompt import build_messages
+
+    empty_examples = chroma(
+        dump,
+        ddl_hits=[ddl("orders", 0.2)],
+        glossary_hits=[term("aktif müşteri", "customers", 0.2)],
+        example_hits=[],
+    )
+    # Boot validation must succeed when only `examples` is empty.
+    validate_index(dump, settings(retrieval_mode="full"), chroma_client=empty_examples)
+
+    result = run(dump, mode="full", top_k_examples=3, client=empty_examples, glossary=glossary)
+    assert result.fallback is False
+    assert result.examples == []
+    assert result.example_docs == ()
+
+    messages = build_messages(
+        dump=dump,
+        retrieved=result,
+        glossary=glossary,
+        question="Toplam sipariş?",
+        locale="tr",
+        previous_attempt=None,
+    )
+    assert "Examples:" not in messages[0]["content"]
+
+
+def test_feedback_examples_filtered_by_schema_fingerprint_and_tables(dump):
+    # FakeCollection ignores `where`, exercising Python `_example_hits` fail-closed defense.
+    fake = chroma(
+        dump,
+        ddl_hits=[ddl("orders", 0.2)],
+        example_hits=[
+            {
+                "id": "ex_0001",
+                "distance": 0.15,
+                "document": "Q: seed ok\nSQL:\nSELECT id FROM orders",
+                "metadata": {"origin": "seed", "tables": "orders"},
+            },
+            {
+                "id": "ex_0002",
+                "distance": 0.10,
+                "document": "Q: seed missing table\nSQL:\nSELECT id FROM dropped_table",
+                "metadata": {"origin": "seed", "tables": "orders,dropped_table"},
+            },
+            {
+                "id": "ex_fb_stale",
+                "distance": 0.05,
+                "document": "Q: stale fb\nSQL:\nSELECT id FROM orders",
+                "metadata": {
+                    "origin": "feedback",
+                    "schema_fingerprint": "sha256:stale",
+                    "tables": "orders",
+                },
+            },
+            {
+                "id": "ex_fb_fresh",
+                "distance": 0.20,
+                "document": "Q: fresh fb\nSQL:\nSELECT id FROM orders",
+                "metadata": {
+                    "origin": "feedback",
+                    "schema_fingerprint": dump.fingerprint,
+                    "tables": "orders",
+                },
+            },
+        ],
+    )
+    result = run(
+        dump,
+        mode="full",
+        top_k_examples=5,
+        client=fake,
+        cfg=settings(examples_max_distance=0.45),
+    )
+    assert result.examples == ["ex_0001", "ex_fb_fresh"]
 
 
 def test_a_foreign_embedding_model_is_an_error(dump):
