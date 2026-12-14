@@ -10,7 +10,7 @@ keeps the fixture and `ai_readonly` enforces the column boundary.
 | --- | --- | --- |
 | `postgres` | `postgres:16-alpine` | Fixture database; schema and seed are applied by `make db-rebuild` |
 | `chromadb` | `chromadb/chroma:1.5.9` | Schema retrieval store (`ddl`, `glossary`, `examples`) |
-| `ai-engine` | `ai-engine/Dockerfile` (`python:3.12-slim`) | FastAPI service: `/healthz` and `POST /v1/sql/generate` |
+| `ai-engine` | `ai-engine/Dockerfile` (`python:3.12-slim`) | FastAPI service: `/healthz`, `POST /v1/sql/generate`, and `POST /v1/feedback` |
 | `orchestrator` | `orchestrator/Dockerfile` | Go service: SQLite store, AI client, read-only PostgreSQL executor (`dbexec`), two-connection Slack Socket Mode HITL handler, and `/healthz` |
 
 Only PostgreSQL binds a loopback host port (`127.0.0.1:${PG_HOST_PORT:-5433}:5432`)
@@ -115,7 +115,12 @@ deduplicated in SQLite (`envelopes`, 24h retention).
    `pgx` notices into `Preview.Warnings`), stores `PENDING_APPROVAL` (15m TTL),
    and sends a private **ephemeral** Block Kit approval card to the requester
    with three actions: **Onayla ve Kanala Paylaş**, **Sadece Bana Göster**, and
-   **Reddet** (button `value` carries only the store UUID, never SQL).
+   **Reddet** (button `value` carries only the store UUID, never SQL). If
+   `Preview` fails with a retryable PostgreSQL SQLSTATE (`42601`, `42703`,
+   `42P01`, `42883`, `42803`, `42P10`, `42804`, `42702`, `22007`, `22008`,
+   `22P02`, `22012`, `22003` — never `42501`/`25006`/`57014`), `orchestrator`
+   runs one silent `previous_attempt` repair and re-previews before showing the
+   approval card (`1 otomatik düzeltme`).
 2. Only the original requester can act on the card (`cb.User.ID == req.SlackUser`).
    Approving claims the row atomically (`PENDING_APPROVAL → EXECUTING`, checking
    TTL and `args_hash`), executes the stored SQL via `ai_readonly`
@@ -123,11 +128,21 @@ deduplicated in SQLite (`envelopes`, 24h retention).
    writes an append-only `audit` row (`row_count`/`truncated`/`duration_ms`,
    never row data), and renders an answer-first `TableBlock` (≤20 cols, ≤9 500
    aggregate chars; automatic monospace fallback on wider tables or `invalid_blocks`).
+   If execution fails on attempt 1 with a retryable SQLSTATE, `orchestrator`
+   calls `store.RecordFailure`, replaces the ephemeral card in place with
+   **Sorgu Düzeltiliyor**, requests one repaired SQL via `previous_attempt`,
+   verifies it with `dbexec.Preview`, transitions via `store.Retry`, and
+   replaces the card in place with **Sorgu Onayı (Deneme 2/2)** (attempt-scoped
+   `block_id`, fresh 15m TTL; repaired SQL is never auto-executed without
+   re-approval).
 3. **Onayla ve Kanala Paylaş** posts the permanent result card to the channel
    first and deletes the ephemeral card only after `chat.postMessage` succeeds;
    if channel delivery fails (`not_in_channel`, `channel_not_found`, or 5xx),
    the result is delivered ephemerally with an `/invite @yuna` hint so no executed
-   result is lost.
+   result is lost. After result delivery (channel or private) or rejection,
+   `orchestrator` sends a best-effort `POST /v1/feedback` verdict (redacted
+   question + SQL + execution counts only; never row values; failures never
+   affect the user's result or `DONE` state).
 
 | Condition | Ephemeral message (Turkish) | Store status |
 | --- | --- | --- |
@@ -202,8 +217,11 @@ Errors share one envelope, `{"request_id": "...", "error": {"code": "...", "mess
 | `LLM_PROBE_TIMEOUT_S` | boot self-test timeout in seconds, default 30 (raise to 120 for cold external providers) |
 | `LLM_THINKING` | optional `off` \| `on` (empty leaves provider default; sends `chat_template_kwargs.enable_thinking`) |
 | `LLM_THINKING_BUDGET` | optional reasoning token cap sent as `reasoning_budget` when thinking is enabled |
+| `LLM_THINKING_ON_RETRY` | escalate to low-budget thinking (`enable_thinking=true`) on `previous_attempt` retries only, default `true` |
+| `LLM_THINKING_RETRY_BUDGET` | reasoning token cap used during retry escalation, default `256` |
+| `FEEDBACK_DEDUP_DISTANCE` | cosine distance ceiling for near-duplicate deduplication in `POST /v1/feedback`, default `0.08` |
 | `REFERENCE_DATE` | optional `YYYY-MM-DD` anchor for relative date queries (empty uses live `Europe/Istanbul` date; `2025-09-30` for dev/eval) |
-| `SQL_GUARD_IDENTIFIERS` | AST identifier gate: `off` \| `log` \| `enforce` (default `enforce`; 1 append-only micro-retry on retryable syntax/identifier errors, never on security violations) |
+| `SQL_GUARD_IDENTIFIERS` | AST identifier gate: `off` \| `log` \| `enforce` (default `enforce`; 1 append-only micro-retry on initial requests, skipped on `previous_attempt` retries, never on security violations) |
 | `ALLOW_VOLATILE_TIME_FUNCS` | policy flag for `CURRENT_DATE`/`NOW()`, default `false` |
 | `PII_MASK_MODE` | Go orchestrator ingress PII redaction (`internal/redact`): `redact` (default) \| `block` \| `off` |
 
@@ -239,13 +257,29 @@ cannot serve, so a bad `.env` fails the deploy instead of the first question.
 | `flat` | every table in the dump alphabetically, no glossary or retrieval (Week 2 baseline) |
 | `canonical_full` | every table + local `glossary.yaml` alphabetically, no Chroma query (KV/prefix-cache arm) |
 | `ddl` | BM25 + dense RRF top-k tables + 2-hop undirected FK BFS bridges (capped at `MAX_TABLES=8`) |
-| `ddl+glossary` *(default)* | `ddl` plus cosine-thresholded Turkish glossary terms |
-| `full` | `ddl+glossary` plus few-shot examples within `EXAMPLES_MAX_DISTANCE` (default `0.45`) |
+| `ddl+glossary` | `ddl` plus cosine-thresholded Turkish glossary terms |
+| `full` *(default)* | `ddl+glossary` plus few-shot examples (`origin="seed"` and current-`schema_fingerprint` `origin="feedback"`) within `EXAMPLES_MAX_DISTANCE` (default `0.45`; empty collection falls back cleanly to 0-shot) |
 
 Three chroma collections back this: `ddl` (one document per table, stamped with
 `schema_fingerprint`), `glossary` (one per term, embedding aliases + definition)
-and `examples` (embedding question text only). Queries filter by `source="postgres"`
-and `lang`. Embeddings are computed in `ai-engine` with fastembed
+and `examples` (embedding question text only, storing both `origin="seed"` from
+`data/seed_examples.yaml` and `origin="feedback"` from `POST /v1/feedback`, with
+canonical unqualified `tables` metadata). `make ingest` (`load_examples.py`)
+prunes only `origin="seed"` entries so learned feedback survives re-indexing.
+Queries filter by `source="postgres"`, `lang`, and (for `origin="feedback"`)
+current `schema_fingerprint` plus table existence in the active dump so stale
+examples from an older schema never leak into prompts.
+
+### Feedback learning loop (`POST /v1/feedback`)
+
+`POST /v1/feedback` (`X-Internal-Token`) indexes approved queries into `examples`
+as `ex_fb<12hex>` (`origin="feedback"`) only after passing every gate:
+- `verdict == "approved"`, `execution.success == true`, and `execution.row_count > 0` (`rejected`, failed runs, and zero-row results return `200 {"stored": false}` and are logged only).
+- No PII redaction placeholder (`[REDACTED_EMAIL]`, `[REDACTED_TCKN]`, `[REDACTED_IBAN]`, `[REDACTED_PHONE]`, `[REDACTED_CARD]`, or short `[EMAIL_...]` variants) in `question` or `sql`.
+- `sql_guard.check_sql(..., mode="enforce")` passes (single `SELECT`/`WITH`, no `public.*` or system schemas, no unknown identifiers, no volatile clock functions); violations return `422 INVALID_REQUEST`.
+- Near-duplicate protection (`FEEDBACK_DEDUP_DISTANCE=0.08`): near-duplicates of `origin="seed"` are skipped without overwriting seeds; near-duplicates of `origin="feedback"` refresh the existing record in place with the latest `sql`, `tables`, and `schema_fingerprint`.
+
+Embeddings are computed in `ai-engine` with fastembed
 (`paraphrase-multilingual-MiniLM-L12-v2`, 384d, warmed up during FastAPI lifespan)
 in `cosine` space using a 4-worker pool and a circuit breaker that opens after 3
 consecutive failures.
@@ -266,7 +300,10 @@ stale-fingerprint index fails fast at boot.
 cold #1 vs warm 2..N latency and prompt-cache metrics. Use `make holding-up` /
 `make holding-down` to toggle the additive 42-table holding DWH overlay (56
 tables total). Week 5 before/after, prompt-cache, thinking, and 14-vs-56-table
-crossover findings live in [eval/matrix_week5.md](eval/matrix_week5.md).
+crossover findings live in [eval/matrix_week5.md](eval/matrix_week5.md); Week 7
+sibling-paraphrase learning loop, live `/v1/feedback` gate, and retry thinking
+escalation measurements (`cmd/ask -retry`) live in
+[eval/matrix_week7.md](eval/matrix_week7.md).
 
 `make check-dump` fails when `data/schema_dump.json` drifts from the views in
 `infra/postgres/03_ai_views.sql` (pass `--overlay infra/postgres/05_holding_overlay.sql`
