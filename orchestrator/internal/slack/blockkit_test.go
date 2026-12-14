@@ -523,3 +523,67 @@ func jsonResp(body string) *http.Response {
 		Body:       io.NopCloser(strings.NewReader(body)),
 	}
 }
+
+func TestApprovalCardRetryOptionsAndRetryableClassifier(t *testing.T) {
+	storeID := "0123456789abcdef0123456789abcdef"
+	engineID := engineRequestID(storeID)
+	res := ai.Response{
+		RequestID:   engineID,
+		SQL:         "SELECT id FROM orders",
+		Explanation: "Düzeltilmiş sorgu.",
+		Model:       ai.Model{Provider: "external_api", Name: "nemotron-3.5"},
+		LatencyMS:   2100,
+	}
+
+	autoFixed := approvalCardBlocksWithOptions("Toplam sipariş?", res, nil, engineID, storeID, 15*time.Minute, approvalCardOptions{
+		Attempt:   1,
+		AutoFixed: true,
+	})
+	rawAuto, _ := json.Marshal(autoFixed)
+	if !strings.Contains(string(rawAuto), "1 otomatik düzeltme") {
+		t.Fatalf("missing auto-fix context note: %s", string(rawAuto))
+	}
+
+	attempt2 := approvalCardBlocksWithOptions("Toplam sipariş?", res, nil, engineID, storeID, 15*time.Minute, approvalCardOptions{
+		Attempt:       2,
+		PreviousError: "Sorgu veritabanında doğrulanamadı (`22012`): division by zero",
+	})
+	raw2, _ := json.Marshal(attempt2)
+	wire2 := string(raw2)
+	for _, want := range []string{"Sorgu Onayı (Deneme 2/2)", "Önceki deneme hatası:", "division by zero", "yuna_approval_actions_attempt_2"} {
+		if !strings.Contains(wire2, want) {
+			t.Errorf("attempt 2 card missing %q:\n%s", want, wire2)
+		}
+	}
+
+	retrying := retryingCardBlocks(store.Request{
+		ID:       storeID,
+		Question: "Toplam sipariş?",
+		Artifact: &store.Artifact{Kind: "query", Tool: "postgres.query", SQL: "SELECT 1/0"},
+	}, engineID)
+	rawRetrying, _ := json.Marshal(retrying)
+	if !strings.Contains(string(rawRetrying), "Sorgu Düzeltiliyor") {
+		t.Fatalf("retrying card missing title: %s", string(rawRetrying))
+	}
+
+	for _, code := range []string{"42601", "42703", "42P01", "42883", "42803", "22008", "22P02", "22012"} {
+		err := &pgconn.PgError{Code: code, Message: "boom"}
+		if !isRetryableDBError(err) {
+			t.Errorf("SQLSTATE %s should be retryable", code)
+		}
+		if got := formatDBErrorForRetry(err); !strings.Contains(got, "PostgreSQL "+code) {
+			t.Errorf("formatDBErrorForRetry(%s) = %q", code, got)
+		}
+	}
+	for _, err := range []error{
+		&pgconn.PgError{Code: "42501", Message: "permission denied"},
+		&pgconn.PgError{Code: "25006", Message: "read only"},
+		&pgconn.PgError{Code: "57014", Message: "statement timeout"},
+		context.DeadlineExceeded,
+		errors.New("dial tcp refused"),
+	} {
+		if isRetryableDBError(err) {
+			t.Errorf("error %v must NOT be retryable", err)
+		}
+	}
+}

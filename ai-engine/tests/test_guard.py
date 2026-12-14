@@ -228,7 +228,32 @@ def test_functions_and_casts_are_not_identifiers(dump):
         "FROM orders o JOIN order_items oi ON oi.order_id = o.id GROUP BY ay ORDER BY ay"
     )
 
-    assert check_sql(sql, dump=dump, mode="enforce").unknown == []
+    checked = check_sql(sql, dump=dump, mode="enforce")
+    assert checked.unknown == []
+    assert checked.tables == ("order_items", "orders")
+
+
+def test_schema_qualifier_hygiene_and_cte_exclusion(dump):
+    # `ai.` prefix is allowed and stripped from Checked.tables.
+    checked = check_sql(
+        "WITH recent AS (SELECT id, customer_id FROM ai.orders) "
+        "SELECT c.full_name FROM ai.customers c JOIN recent r ON r.customer_id = c.id",
+        dump=dump,
+        mode="enforce",
+    )
+    assert checked.unknown == []
+    assert checked.tables == ("customers", "orders")
+
+    # `public.` and any other non-ai schema qualifier must be rejected (non-retryable).
+    for bad_sql in (
+        "SELECT id FROM public.orders",
+        "SELECT id FROM other_schema.orders",
+        "SELECT id FROM company.ai.orders",
+    ):
+        with pytest.raises(GuardError) as caught:
+            check_sql(bad_sql, dump=dump, mode="enforce")
+        assert caught.value.retryable is False
+        assert "schema" in caught.value.message
 
 
 def test_zero_false_positives_on_all_golden_expected_sql():

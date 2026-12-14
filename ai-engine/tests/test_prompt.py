@@ -80,7 +80,11 @@ def test_locale_does_not_touch_the_rules(dump, glossary):
     def rules(text: str) -> list[str]:
         return [line for line in text.splitlines() if re.match(r"\d+\.", line)]
 
-    assert rules(system(dump, glossary, locale="tr")) == rules(system(dump, glossary, locale="en"))
+    tr_text = system(dump, glossary, locale="tr")
+    en_text = system(dump, glossary, locale="en")
+    assert rules(tr_text) == rules(en_text)
+    assert '"reason": "OUT_OF_SCOPE"' in tr_text
+    assert "Never invent a default or fallback query" in tr_text
 
 
 def test_kv_cache_block_order_static_prefix_before_dynamic_suffix(dump, glossary):

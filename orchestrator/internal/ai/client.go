@@ -23,11 +23,17 @@ type Options struct {
 	TopKExamples *int `json:"top_k_examples,omitempty"`
 }
 
+type PreviousAttempt struct {
+	SQL   string `json:"sql"`
+	Error string `json:"error"`
+}
+
 type Request struct {
-	RequestID   string       `json:"request_id"`
-	Question    string       `json:"question"`
-	UserContext *UserContext `json:"user_context,omitempty"`
-	Options     Options      `json:"options,omitempty"`
+	RequestID       string           `json:"request_id"`
+	Question        string           `json:"question"`
+	UserContext     *UserContext     `json:"user_context,omitempty"`
+	Options         Options          `json:"options,omitempty"`
+	PreviousAttempt *PreviousAttempt `json:"previous_attempt,omitempty"`
 }
 
 // UserContext only carries the locale today; the engine defaults to tr when absent.
@@ -50,6 +56,7 @@ type Response struct {
 	CachedTokens      *int        `json:"cached_tokens,omitempty"`
 	CacheHitRatio     *float64    `json:"cache_hit_ratio,omitempty"`
 	ASTRetried        bool        `json:"ast_retried,omitempty"`
+	RetryThinking     bool        `json:"retry_thinking,omitempty"`
 	GuardUnknown      int         `json:"guard_unknown,omitempty"`
 	Model             Model       `json:"model"`
 	LatencyMS         int         `json:"latency_ms"`
@@ -64,6 +71,29 @@ type ContextRefs struct {
 type Model struct {
 	Provider string `json:"provider"`
 	Name     string `json:"name"`
+}
+
+// Execution carries counts only; row values never cross the Go -> Python seam.
+type Execution struct {
+	Success    bool `json:"success"`
+	RowCount   int  `json:"row_count"`
+	DurationMS int  `json:"duration_ms"`
+}
+
+// FeedbackRequest mirrors FeedbackRequest in ai-engine/app/schemas.py.
+type FeedbackRequest struct {
+	RequestID string     `json:"request_id"`
+	Question  string     `json:"question"`
+	SQL       string     `json:"sql"`
+	Verdict   string     `json:"verdict"`
+	Locale    string     `json:"locale,omitempty"`
+	Execution *Execution `json:"execution,omitempty"`
+}
+
+// FeedbackResponse mirrors FeedbackResponse in ai-engine/app/schemas.py.
+type FeedbackResponse struct {
+	Stored    bool   `json:"stored"`
+	ExampleID string `json:"example_id,omitempty"`
 }
 
 // APIError is the engine's envelope: the code is stable, the message is for humans.
@@ -130,6 +160,40 @@ func (c *Client) Generate(ctx context.Context, req Request) (Response, error) {
 	var out Response
 	if err := json.NewDecoder(reply.Body).Decode(&out); err != nil {
 		return Response{}, fmt.Errorf("decode: %w", err)
+	}
+	return out, nil
+}
+
+// Feedback posts an approved or rejected verdict to ai-engine's learning loop.
+func (c *Client) Feedback(ctx context.Context, req FeedbackRequest) (FeedbackResponse, error) {
+	if req.RequestID == "" {
+		req.RequestID = NewRequestID()
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		return FeedbackResponse{}, fmt.Errorf("encode: %w", err)
+	}
+
+	endpoint := c.base.JoinPath("/v1/feedback")
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), bytes.NewReader(body))
+	if err != nil {
+		return FeedbackResponse{}, fmt.Errorf("request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("X-Internal-Token", c.token.Reveal())
+
+	reply, err := c.http.Do(httpReq)
+	if err != nil {
+		return FeedbackResponse{}, fmt.Errorf("feedback: %w", err)
+	}
+	defer reply.Body.Close()
+
+	if reply.StatusCode != http.StatusOK {
+		return FeedbackResponse{}, decodeError(reply)
+	}
+	var out FeedbackResponse
+	if err := json.NewDecoder(reply.Body).Decode(&out); err != nil {
+		return FeedbackResponse{}, fmt.Errorf("decode: %w", err)
 	}
 	return out, nil
 }

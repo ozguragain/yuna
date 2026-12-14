@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import threading
 from pathlib import Path
-from typing import Final
+from typing import Any, Final, Literal
 
 from app.llm.base import Completion, LLMError, LLMSettings, Message, Provider
 
@@ -23,23 +23,35 @@ DEFAULT_ANSWER: Final = (
 class FakeClient:
     name: Provider = "fake"
 
-    def __init__(
-        self, cfg: LLMSettings, *, script: list[str | Completion | LLMError] | None = None
-    ) -> None:
+    def __init__(self, cfg: LLMSettings, *, script: list[str | Completion | LLMError] | None = None) -> None:
         self._model = cfg.llm_model or "fake"
         self._script = None if script is None else list(script)
         # The sync client runs in FastAPI's threadpool; a queue pop is shared state.
         self._lock = threading.Lock()
         self.calls: list[list[Message]] = []
+        self.call_options: list[dict[str, Any]] = []
         self._replay = (
             _load_fixtures(cfg.fake_fixtures) if cfg.fake_fixtures is not None else {}
         )
 
     def complete(
-        self, messages: list[Message], *, json_mode: bool, timeout_s: float
+        self,
+        messages: list[Message],
+        *,
+        json_mode: bool,
+        timeout_s: float,
+        thinking: Literal["off", "on"] | None = None,
+        thinking_budget: int | None = None,
     ) -> Completion:
         with self._lock:
             self.calls.append(list(messages))
+            self.call_options.append(
+                {
+                    "json_mode": json_mode,
+                    "thinking": thinking,
+                    "thinking_budget": thinking_budget,
+                }
+            )
         result = self._step(messages)
         if isinstance(result, Completion):
             return result

@@ -226,3 +226,51 @@ def test_a_hallucinated_column_still_returns_200_in_log_mode(
     assert reply.json()["sql"] == "SELECT oi.order_date FROM order_items oi"
     assert reply.json()["guard_unknown"] == 1
     assert reply.json()["ast_retried"] is False
+
+
+def test_default_retrieval_mode_is_full() -> None:
+    from app.config import Settings
+
+    cfg = Settings(ai_internal_token=AUTH["X-Internal-Token"], llm_mode="fake")
+    assert cfg.retrieval_mode == "full"
+    assert cfg.llm_thinking_on_retry is True
+    assert cfg.llm_thinking_retry_budget == 256
+    assert cfg.feedback_dedup_distance == 0.08
+
+
+def test_previous_attempt_enables_retry_thinking_and_skips_ast_micro_retry(
+    client: TestClient, script: Script
+) -> None:
+    # 1. Normal first attempt: no thinking escalation.
+    fake = script(_answer("SELECT id FROM orders"))
+    first = client.post("/v1/sql/generate", json=BODY, headers=AUTH)
+    assert first.status_code == 200
+    assert first.json()["retry_thinking"] is False
+    assert fake.call_options == [{"json_mode": True, "thinking": None, "thinking_budget": None}]
+
+    # 2. Caller retry with previous_attempt: escalates thinking with budget 256.
+    fake_retry = script(_answer("SELECT id FROM orders"))
+    retry_body = {
+        **BODY,
+        "previous_attempt": {
+            "sql": "SELECT bad_col FROM orders",
+            "error": 'PostgreSQL 42703: column "bad_col" does not exist',
+        },
+    }
+    second = client.post("/v1/sql/generate", json=retry_body, headers=AUTH)
+    assert second.status_code == 200
+    assert second.json()["retry_thinking"] is True
+    assert fake_retry.call_options == [
+        {"json_mode": True, "thinking": "on", "thinking_budget": 256}
+    ]
+
+    # 3. Caller retry that still fails AST identifier check does NOT trigger inner AST micro-retry.
+    fake_bounded = script(
+        _answer("SELECT oi.order_date FROM order_items oi"),
+        _answer("SELECT o.order_date FROM orders o"),
+    )
+    third = client.post("/v1/sql/generate", json=retry_body, headers=AUTH)
+    assert third.status_code == 502
+    assert third.json()["error"]["code"] == "INVALID_OUTPUT"
+    assert len(fake_bounded.calls) == 1
+

@@ -19,6 +19,7 @@ import (
 	"github.com/slack-go/slack"
 
 	"github.com/ozguragain/yuna/orchestrator/internal/ai"
+	"github.com/ozguragain/yuna/orchestrator/internal/dbexec"
 )
 
 const (
@@ -327,6 +328,18 @@ func errorMessage(question, reqID string, err error) string {
 	)
 }
 
+// isRetryableDBError reports whether err is a PostgreSQL SQLSTATE error that
+// the LLM can reasonably fix on a single previous_attempt retry.
+func isRetryableDBError(err error) bool {
+	return dbexec.IsRetryable(err)
+}
+
+// formatDBErrorForRetry builds a concise, DSN-free PostgreSQL error summary
+// suitable for ai-engine's previous_attempt.error field.
+func formatDBErrorForRetry(err error) string {
+	return dbexec.FormatErrorForRetry(err)
+}
+
 // dbErrorMessage maps PostgreSQL SQLSTATE errors and timeouts to concise
 // Turkish user-facing copy without leaking connection strings or stack traces.
 func dbErrorMessage(err error) string {
@@ -337,7 +350,7 @@ func dbErrorMessage(err error) string {
 			return "Yetki hatası: sorgu yalnızca izinli `ai` görünümlerini salt okunur okuyabilir."
 		case "57014":
 			return queryTimeoutMessage
-		case "42703", "42P01", "42601", "42883":
+		case "42703", "42P01", "42601", "42883", "42803", "42P10", "42804", "42702", "22007", "22008", "22P02", "22012", "22003":
 			detail := truncateRunes(sanitizeInline(pgErr.Message), maxDBDetailRunes)
 			if detail != "" {
 				return fmt.Sprintf("Sorgu veritabanında doğrulanamadı (`%s`): %s", pgErr.Code, detail)

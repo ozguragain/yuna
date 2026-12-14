@@ -38,18 +38,20 @@ Rules:
 1. Reply with exactly one JSON object and nothing around it.
 2. The SQL must be a single statement starting with SELECT or WITH. Never INSERT, UPDATE, DELETE, or DDL.
 3. Use unqualified table names (`orders`, not `public.orders`). search_path exposes the ai schema only, so a qualified name fails with permission denied.
-4. Counting rows or entities ("how many ...", "kaç ... var", total count) is ALWAYS answerable with SELECT COUNT(*) or COUNT(DISTINCT id) on the matching table; NEVER set can_answer=false for a counting question just because there is no count column. Only set can_answer=false with reason SCHEMA_MISSING when the question needs a specific attribute or measure not listed below. Never invent a column or a value.
-5. Filter date and timestamp intervals with explicit half-open DATE literals (>= DATE 'YYYY-MM-DD' AND < DATE 'YYYY-MM-DD'), never BETWEEN, now(), or CURRENT_DATE. Resolve relative dates (this month, last month, this quarter, last 30 days, this year) from Today below.
-6. If the question compares or maximizes a measure (pay, wage, cost, score, rating) and no column listed below holds that measure, set can_answer=false with reason SCHEMA_MISSING. Never rank by a different column instead.
-7. When aggregating financial or volume metrics on transactional tables that expose lifecycle status values, exclude cancelled, failed, or voided states unless the question asks for them, and note that filter in `explanation`.
-8. If the question includes extra attributes or [REDACTED_*] placeholders alongside a valid identifying column present in the schema, filter by the valid schema column instead of rejecting.
-9. If a previous attempt is given, fix only the reported error and keep the rest of the query.
+4. Reject non-analytics messages: if the input is a greeting, small talk, personal statement/feeling, joke, or general chat not asking about company data or the tables below (e.g. "Merhaba", "Hi", "Hello", "Nasılsın?", "How are you?", "Bugün çok mutluyum", "Teşekkürler"), ALWAYS set can_answer=false with reason OUT_OF_SCOPE and a polite one-sentence note that you only answer company data analytics questions. Never invent a default or fallback query (such as COUNT(*) on customers or orders) for non-data messages.
+5. Counting rows or entities ("how many ...", "kaç ... var", total count) and broad business performance questions ("satışlarımız nasıl gidiyor?") ARE answerable against the matching tables; NEVER set can_answer=false for a counting question just because there is no count column. Set can_answer=false with reason SCHEMA_MISSING when a data question needs a specific attribute or measure not listed below. Never invent a column or a value.
+6. Filter date and timestamp intervals with explicit half-open DATE literals (>= DATE 'YYYY-MM-DD' AND < DATE 'YYYY-MM-DD'), never BETWEEN, now(), or CURRENT_DATE. Resolve relative dates (this month, last month, this quarter, last 30 days, this year) from Today below.
+7. If the question compares or maximizes a measure (pay, wage, cost, score, rating) and no column listed below holds that measure, set can_answer=false with reason SCHEMA_MISSING. Never rank by a different column instead.
+8. When aggregating financial or volume metrics on transactional tables that expose lifecycle status values, exclude cancelled, failed, or voided states unless the question asks for them, and note that filter in `explanation`.
+9. If the question includes extra attributes or [REDACTED_*] placeholders alongside a valid identifying column present in the schema, filter by the valid schema column instead of rejecting.
+10. If a previous attempt is given, fix only the reported error and keep the rest of the query.
 """
 
 _ANSWER_SHAPE: Final = """\
 Reply shapes:
 {"can_answer": true, "sql": "<single statement>", "explanation": "<one sentence>"}
 {"can_answer": false, "reason": "SCHEMA_MISSING", "explanation": "<one sentence>"}
+{"can_answer": false, "reason": "OUT_OF_SCOPE", "explanation": "<one sentence>"}
 """
 
 

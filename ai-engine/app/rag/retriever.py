@@ -254,11 +254,12 @@ def _fetch(
     with_glossary: bool,
     examples_k: int,
     locale: str,
+    dump_fingerprint: str,
 ) -> dict[str, Any]:
     lang = _base_locale(locale)
 
     def run() -> dict[str, Any]:
-        out = {
+        out: dict[str, Any] = {
             "ddl": _query_collection(
                 stores["ddl"],
                 query_embeddings=[vector],
@@ -276,13 +277,38 @@ def _fetch(
                 where={"$and": [{"source": "postgres"}, {"lang": lang}]},
             )
         if examples_k:
-            out["examples"] = _query_collection(
-                stores["examples"],
-                query_embeddings=[vector],
-                n_results=examples_k,
-                include=["documents", "distances"],
-                where={"$and": [{"source": "postgres"}, {"lang": lang}]},
-            )
+            examples_store = stores["examples"]
+            if examples_store.count() > 0:
+                out["examples"] = _query_collection(
+                    examples_store,
+                    query_embeddings=[vector],
+                    n_results=examples_k,
+                    include=["documents", "distances", "metadatas"],
+                    where={
+                        "$and": [
+                            {"source": "postgres"},
+                            {"lang": lang},
+                            {
+                                "$or": [
+                                    {"origin": "seed"},
+                                    {
+                                        "$and": [
+                                            {"origin": "feedback"},
+                                            {"schema_fingerprint": dump_fingerprint},
+                                        ]
+                                    },
+                                ]
+                            },
+                        ]
+                    },
+                )
+            else:
+                out["examples"] = {
+                    "ids": [[]],
+                    "documents": [[]],
+                    "distances": [[]],
+                    "metadatas": [[]],
+                }
         return out
 
     return _bounded(run)
@@ -319,17 +345,32 @@ def _glossary_hits(result: dict[str, Any]) -> tuple[list[str], list[str], dict[s
 
 
 def _example_hits(
-    result: dict[str, Any], *, max_distance: float
+    result: dict[str, Any], *, max_distance: float, dump: Dump | None = None
 ) -> tuple[list[str], tuple[str, ...]]:
+    raw_ids = _first(result.get("ids"))
+    raw_docs = _first(result.get("documents"))
+    raw_dists = _first(result.get("distances"))
+    raw_metas = _first(result.get("metadatas"))
+    if not raw_metas:
+        raw_metas = [None] * len(raw_ids)
+    known_tables = {t.name for t in dump.tables} if dump is not None else None
     ids: list[str] = []
     docs: list[str] = []
-    for ex_id, doc, distance in zip(
-        _first(result.get("ids")),
-        _first(result.get("documents")),
-        _first(result.get("distances")),
-    ):
+    for ex_id, doc, distance, meta in zip(raw_ids, raw_docs, raw_dists, raw_metas):
         if distance is not None and float(distance) > max_distance:
             continue
+        meta = meta or {}
+        if dump is not None:
+            if (
+                meta.get("origin") == "feedback"
+                and meta.get("schema_fingerprint") != dump.fingerprint
+            ):
+                continue
+            raw_tables = str(meta.get("tables") or "").strip()
+            if raw_tables and known_tables is not None:
+                ex_tables = [part.strip() for part in raw_tables.split(",") if part.strip()]
+                if any(t not in known_tables for t in ex_tables):
+                    continue
         ids.append(str(ex_id))
         docs.append(str(doc))
     return ids, tuple(docs)
@@ -438,7 +479,8 @@ def validate_index(
         stores = {name: collection(chroma_client or client(settings), name) for name in COLLECTIONS}
         _check_index(stores, dump=dump)
         for name, store in stores.items():
-            if store.count() == 0:
+            # `examples` may start empty (zero-shot) before seeds or feedback are added.
+            if name != "examples" and store.count() == 0:
                 raise RetrievalError(f"{name}: empty; run `make ingest`")
 
     try:
@@ -483,11 +525,10 @@ def retrieve(
             with_glossary=with_glossary,
             examples_k=examples_k,
             locale=locale,
+            dump_fingerprint=dump.fingerprint,
         )
         if not _first(result["ddl"].get("ids")):
             raise RetrievalError("ddl collection is empty; run `make ingest`")
-        if examples_k and not _first(result.get("examples", {}).get("ids")):
-            raise RetrievalError("examples collection is empty; run `make ingest`")
     except (RetrievalError, ApiError):
         raise
     except RetrievalUnavailable as exc:
@@ -536,7 +577,9 @@ def retrieve(
     example_docs: tuple[str, ...] = ()
     if examples_k:
         examples, example_docs = _example_hits(
-            result.get("examples") or {}, max_distance=settings.examples_max_distance
+            result.get("examples") or {},
+            max_distance=settings.examples_max_distance,
+            dump=dump,
         )
 
     all_distances = {**distances, **glossary_distances}

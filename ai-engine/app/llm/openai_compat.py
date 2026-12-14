@@ -7,7 +7,7 @@ POST {LLM_BASE_URL}/chat/completions, only base URL, model and key differ.
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
@@ -58,7 +58,15 @@ class OpenAICompatClient:
             transport=transport,
         )
 
-    def complete(self, messages: list[Message], *, json_mode: bool, timeout_s: float) -> Completion:
+    def complete(
+        self,
+        messages: list[Message],
+        *,
+        json_mode: bool,
+        timeout_s: float,
+        thinking: Literal["off", "on"] | None = None,
+        thinking_budget: int | None = None,
+    ) -> Completion:
         payload: dict[str, Any] = {
             "model": self._model,
             "messages": messages,
@@ -68,10 +76,12 @@ class OpenAICompatClient:
         }
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
-        if self._thinking is not None:
-            payload["chat_template_kwargs"] = {"enable_thinking": self._thinking == "on"}
-        if self._thinking_budget is not None and self._thinking != "off":
-            payload["reasoning_budget"] = self._thinking_budget
+        eff_thinking = thinking if thinking is not None else self._thinking
+        eff_budget = thinking_budget if thinking_budget is not None else self._thinking_budget
+        if eff_thinking is not None:
+            payload["chat_template_kwargs"] = {"enable_thinking": eff_thinking == "on"}
+        if eff_budget is not None and eff_thinking != "off":
+            payload["reasoning_budget"] = eff_budget
 
         response = self._post(payload, httpx.Timeout(timeout_s, connect=min(CONNECT_TIMEOUT_S, timeout_s)))
         return self._completion(response)
