@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/slack-go/slack"
+	"github.com/slack-go/slack/slackevents"
 	"github.com/slack-go/slack/socketmode"
 
 	"github.com/ozguragain/yuna/orchestrator/internal/ai"
@@ -18,6 +20,8 @@ import (
 	"github.com/ozguragain/yuna/orchestrator/internal/redact"
 	"github.com/ozguragain/yuna/orchestrator/internal/store"
 )
+
+var mentionTagRe = regexp.MustCompile(`<@[A-Z0-9]+(?:\|[^>]+)?>`)
 
 const (
 	defaultAITimeout    = 120 * time.Second
@@ -35,6 +39,11 @@ type Generator interface {
 	Generate(ctx context.Context, req ai.Request) (ai.Response, error)
 }
 
+// Mentioner is the optional subset of ai.Client used to route @Yuna mentions.
+type Mentioner interface {
+	Mention(ctx context.Context, req ai.MentionRequest) (ai.MentionResponse, error)
+}
+
 // FeedbackSender is the optional subset of ai.Client used to report approved
 // and rejected SQL verdicts to ai-engine's learning loop.
 type FeedbackSender interface {
@@ -46,14 +55,16 @@ type Acker interface {
 	Ack(ctx context.Context, req *socketmode.Request) error
 }
 
-// Handler processes Socket Mode slash commands and interactive Block Kit
-// approval actions: ack first, deduplicate in SQLite, then run work async.
+// Handler processes Socket Mode slash commands, app_mention events, and
+// interactive Block Kit approval actions.
 type Handler struct {
 	store           *store.Store
 	ai              Generator
+	mentioner       Mentioner
 	feedback        FeedbackSender
 	exec            dbexec.Executor
 	poster          Poster
+	reactor         Reactor
 	aiTimeout       time.Duration
 	queryTimeout    time.Duration
 	feedbackTimeout time.Duration
@@ -80,10 +91,21 @@ func NewHandler(st *store.Store, gen Generator, poster Poster, aiTimeout time.Du
 		piiMode:         "redact",
 		now:             time.Now,
 	}
+	if m, ok := gen.(Mentioner); ok {
+		h.mentioner = m
+	}
 	if fb, ok := gen.(FeedbackSender); ok {
 		h.feedback = fb
 	}
+	if r, ok := poster.(Reactor); ok {
+		h.reactor = r
+	}
 	return h
+}
+
+// SetMentioner attaches an explicit @Yuna mention client (overrides auto-discovery).
+func (h *Handler) SetMentioner(m Mentioner) {
+	h.mentioner = m
 }
 
 // SetFeedback attaches an explicit feedback sender (overrides any FeedbackSender
@@ -101,7 +123,7 @@ func (h *Handler) SetPIIMode(mode string) {
 }
 
 // SetExecutor attaches the read-only PostgreSQL executor used for EXPLAIN
-// previews on /ask and query execution on approval clicks.
+// previews on /query and query execution on approval clicks.
 func (h *Handler) SetExecutor(exec dbexec.Executor, queryTimeout time.Duration) {
 	h.exec = exec
 	if queryTimeout > 0 {
@@ -144,11 +166,7 @@ func (h *Handler) HandleEvent(ctx context.Context, ack Acker, evt socketmode.Eve
 		if evt.Request == nil {
 			return
 		}
-		if ack != nil {
-			if err := ack.Ack(ctx, evt.Request); err != nil {
-				log.Printf("slack ack failed envelope=%s err=%v", evt.Request.EnvelopeID, err)
-			}
-		}
+		h.ackEmpty(ctx, ack, evt.Request)
 		cb, ok := evt.Data.(slack.InteractionCallback)
 		if !ok {
 			log.Printf("slack interactive unexpected payload type=%T envelope=%s", evt.Data, evt.Request.EnvelopeID)
@@ -183,21 +201,62 @@ func (h *Handler) HandleEvent(ctx context.Context, ack Acker, evt socketmode.Eve
 			h.handleAction(ctx, cb, action)
 		}()
 
+	case socketmode.EventTypeEventsAPI:
+		if evt.Request == nil {
+			return
+		}
+		h.ackEmpty(ctx, ack, evt.Request)
+		outer, ok := evt.Data.(slackevents.EventsAPIEvent)
+		if !ok {
+			log.Printf("slack events_api unexpected payload type=%T envelope=%s", evt.Data, evt.Request.EnvelopeID)
+			return
+		}
+		if outer.Type != slackevents.CallbackEvent {
+			return
+		}
+		ev, ok := outer.InnerEvent.Data.(*slackevents.AppMentionEvent)
+		if !ok || ev == nil {
+			return
+		}
+		if ev.BotID != "" || strings.TrimSpace(ev.User) == "" {
+			log.Printf("slack ignored bot/empty app_mention channel=%s bot_id=%s", ev.Channel, ev.BotID)
+			return
+		}
+		eventID := ""
+		if cbEvt, ok := outer.Data.(*slackevents.EventsAPICallbackEvent); ok && cbEvt != nil {
+			eventID = strings.TrimSpace(cbEvt.EventID)
+		}
+		dedupeKey := "event:" + eventID
+		if eventID == "" {
+			dedupeKey = "mention:" + ev.Channel + ":" + ev.TimeStamp
+		}
+		fresh, err := h.store.MarkSeen(ctx, dedupeKey, "events_api", h.now())
+		if err != nil {
+			log.Printf("slack mention dedupe failed key=%s err=%v", dedupeKey, err)
+			return
+		}
+		if !fresh {
+			log.Printf("slack duplicate mention key=%s envelope=%s retry_attempt=%d",
+				dedupeKey, evt.Request.EnvelopeID, evt.Request.RetryAttempt)
+			return
+		}
+		h.wg.Add(1)
+		go func() {
+			defer h.wg.Done()
+			h.handleMention(ctx, ev)
+		}()
+
 	case socketmode.EventTypeSlashCommand:
 		if evt.Request == nil {
 			return
 		}
-		if ack != nil {
-			if err := ack.Ack(ctx, evt.Request); err != nil {
-				log.Printf("slack ack failed envelope=%s err=%v", evt.Request.EnvelopeID, err)
-			}
-		}
+		h.ackEmpty(ctx, ack, evt.Request)
 		cmd, ok := evt.Data.(slack.SlashCommand)
 		if !ok {
 			log.Printf("slack slash command unexpected payload type=%T envelope=%s", evt.Data, evt.Request.EnvelopeID)
 			return
 		}
-		if cmd.Command != "" && cmd.Command != "/ask" {
+		if cmd.Command != "" && cmd.Command != "/query" {
 			log.Printf("slack ignored command=%q envelope=%s", cmd.Command, evt.Request.EnvelopeID)
 			return
 		}
@@ -219,10 +278,8 @@ func (h *Handler) HandleEvent(ctx context.Context, ack Acker, evt socketmode.Eve
 
 	default:
 		if evt.Request != nil {
-			if ack != nil && evt.Request.EnvelopeID != "" {
-				if err := ack.Ack(ctx, evt.Request); err != nil {
-					log.Printf("slack ack failed envelope=%s err=%v", evt.Request.EnvelopeID, err)
-				}
+			if evt.Request.EnvelopeID != "" {
+				h.ackEmpty(ctx, ack, evt.Request)
 			}
 			log.Printf("slack ignored event type=%s envelope=%s", evt.Type, evt.Request.EnvelopeID)
 		}
@@ -244,6 +301,7 @@ func (h *Handler) work(ctx context.Context, cmd slack.SlashCommand) {
 		return
 	}
 
+	piiMaskedCount := 0
 	if h.piiMode != "off" {
 		red := redact.Text(question)
 		if red.Count > 0 {
@@ -254,12 +312,17 @@ func (h *Handler) work(ctx context.Context, cmd slack.SlashCommand) {
 				return
 			}
 			question = red.Text
+			piiMaskedCount = red.Count
 		}
 	}
 
 	req, err := h.store.Create(workCtx, store.NewRequest{
-		SlackUser: cmd.UserID,
-		Question:  question,
+		SlackUser:      cmd.UserID,
+		Question:       question,
+		ChannelID:      cmd.ChannelID,
+		SourceSurface:  store.SourceSurfaceSlashQuery,
+		ActorRole:      store.DefaultActorRole,
+		PIIMaskedCount: piiMaskedCount,
 	}, started)
 	if err != nil {
 		log.Printf("slack create request failed user=%s team=%s err=%v", cmd.UserID, cmd.TeamID, err)
@@ -271,7 +334,7 @@ func (h *Handler) work(ctx context.Context, cmd slack.SlashCommand) {
 	res, err := h.ai.Generate(workCtx, ai.Request{
 		RequestID:   engineReqID,
 		Question:    question,
-		UserContext: &ai.UserContext{Locale: "tr"},
+		UserContext: &ai.UserContext{Locale: "tr", Role: req.ActorRole},
 	})
 	if err != nil {
 		log.Printf("slack generate failed req_id=%s id=%s team=%s err=%v", engineReqID, req.ID, cmd.TeamID, err)
@@ -296,7 +359,7 @@ func (h *Handler) work(ctx context.Context, cmd slack.SlashCommand) {
 			retryRes, rerr := h.ai.Generate(workCtx, ai.Request{
 				RequestID:   engineReqID,
 				Question:    question,
-				UserContext: &ai.UserContext{Locale: "tr"},
+				UserContext: &ai.UserContext{Locale: "tr", Role: req.ActorRole},
 				PreviousAttempt: &ai.PreviousAttempt{
 					SQL:   res.SQL,
 					Error: formatDBErrorForRetry(perr),
@@ -327,9 +390,11 @@ func (h *Handler) work(ctx context.Context, cmd slack.SlashCommand) {
 	}
 
 	artifact := store.Artifact{
-		Kind: "query",
-		Tool: "postgres.query",
-		SQL:  res.SQL,
+		Kind:        "query",
+		Tool:        "postgres.query",
+		SQL:         res.SQL,
+		Tables:      res.SQLTables,
+		Explanation: res.Explanation,
 	}
 	setNow := h.now()
 	if err := h.store.SetPending(workCtx, req.ID, artifact, setNow.Add(approvalTTL), setNow); err != nil {
@@ -362,6 +427,207 @@ func (h *Handler) work(ctx context.Context, cmd slack.SlashCommand) {
 		engineReqID, req.ID, cmd.TeamID, cmd.ChannelID, res.Model.Name, autoFixed, res.RetryThinking, res.LatencyMS, totalMS)
 }
 
+func (h *Handler) handleMention(ctx context.Context, ev *slackevents.AppMentionEvent) {
+	started := h.now()
+	workCtx, cancel := context.WithTimeout(ctx, h.workTimeout())
+	defer cancel()
+
+	if h.reactor != nil && ev.Channel != "" && ev.TimeStamp != "" {
+		if err := h.reactor.AddReaction(workCtx, ev.Channel, ev.TimeStamp, "eyes"); err != nil {
+			log.Printf("slack add reaction failed channel=%s err=%v", ev.Channel, err)
+		}
+		defer func() {
+			rctx := context.WithoutCancel(ctx)
+			if err := h.reactor.RemoveReaction(rctx, ev.Channel, ev.TimeStamp, "eyes"); err != nil {
+				log.Printf("slack remove reaction failed channel=%s err=%v", ev.Channel, err)
+			}
+		}()
+	}
+
+	replyThreadTS := ev.ThreadTimeStamp
+	if replyThreadTS == "" {
+		replyThreadTS = ev.TimeStamp
+	}
+
+	message := stripMentionTags(ev.Text)
+	if message == "" {
+		h.postThreadText(workCtx, ev.Channel, replyThreadTS, "", emptyMentionMessage)
+		return
+	}
+	if utf8.RuneCountInString(message) > maxQuestionRunes {
+		h.postThreadText(workCtx, ev.Channel, replyThreadTS, "", questionTooLongMessage)
+		return
+	}
+
+	piiMaskedCount := 0
+	if h.piiMode != "off" {
+		red := redact.Text(message)
+		if red.Count > 0 {
+			log.Printf("slack mention pii detected user=%s channel=%s mode=%s pii_masked_count=%d pii_types=%s",
+				ev.User, ev.Channel, h.piiMode, red.Count, red.TypesCSV())
+			if h.piiMode == "block" {
+				h.postThreadText(workCtx, ev.Channel, replyThreadTS, "", piiBlockedMessage)
+				return
+			}
+			message = red.Text
+			piiMaskedCount = red.Count
+		}
+	}
+
+	if h.mentioner == nil {
+		log.Printf("slack mention skipped: mentioner not configured channel=%s", ev.Channel)
+		return
+	}
+
+	// Thread-vs-main-channel context rule: only look up published_reports when
+	// mentioned inside a thread; main-channel mentions always start fresh.
+	var priorReport *ai.PriorReport
+	if ev.ThreadTimeStamp != "" {
+		rep, ok, lerr := h.store.LatestPublishedReportForThread(workCtx, ev.Channel, ev.ThreadTimeStamp)
+		if lerr != nil {
+			log.Printf("slack load prior report failed channel=%s err=%v", ev.Channel, lerr)
+		} else if ok {
+			priorReport = priorReportFromStore(rep)
+		}
+	}
+
+	mentionReqID := ai.NewRequestID()
+	mres, err := h.mentioner.Mention(workCtx, ai.MentionRequest{
+		RequestID:   mentionReqID,
+		Message:     message,
+		UserContext: &ai.UserContext{Locale: "tr", Role: store.DefaultActorRole},
+		PriorReport: priorReport,
+	})
+	if err != nil {
+		log.Printf("slack mention failed req_id=%s channel=%s err=%v", mentionReqID, ev.Channel, err)
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+		defer cleanupCancel()
+		h.postThreadText(cleanupCtx, ev.Channel, replyThreadTS, mentionReqID, errorMessage(message, mentionReqID, err))
+		return
+	}
+
+	if mres.Intent == "meta_chat" {
+		replyText := strings.TrimSpace(mres.Reply)
+		if replyText == "" {
+			replyText = emptyMentionMessage
+		}
+		h.postThreadText(workCtx, ev.Channel, replyThreadTS, mentionReqID, truncateMessage(replyText, maxMessageRunes))
+		log.Printf("slack mention meta_chat req_id=%s channel=%s has_prior=%v model=%s ai_latency_ms=%d total_ms=%d",
+			mentionReqID, ev.Channel, priorReport != nil, mres.Model.Name, mres.LatencyMS, h.now().Sub(started).Milliseconds())
+		return
+	}
+
+	if mres.Intent != "sql_query" || strings.TrimSpace(mres.SQL) == "" {
+		log.Printf("slack mention unexpected intent=%q req_id=%s channel=%s", mres.Intent, mentionReqID, ev.Channel)
+		h.postThreadText(workCtx, ev.Channel, replyThreadTS, mentionReqID, errorMessage(message, mentionReqID, &ai.APIError{Code: "INVALID_OUTPUT", Status: 502, Message: "unexpected mention intent"}))
+		return
+	}
+
+	req, err := h.store.Create(workCtx, store.NewRequest{
+		SlackUser:      ev.User,
+		Question:       message,
+		ChannelID:      ev.Channel,
+		ThreadTS:       ev.ThreadTimeStamp,
+		SourceSurface:  store.SourceSurfaceMention,
+		ActorRole:      store.DefaultActorRole,
+		PIIMaskedCount: piiMaskedCount,
+	}, started)
+	if err != nil {
+		log.Printf("slack mention create request failed user=%s channel=%s err=%v", ev.User, ev.Channel, err)
+		h.postThreadText(workCtx, ev.Channel, replyThreadTS, mentionReqID, errorMessage(message, mentionReqID, err))
+		return
+	}
+
+	engineReqID := engineRequestID(req.ID)
+	res := mentionToGenerateResponse(mres, engineReqID)
+
+	var (
+		preview   *dbexec.Preview
+		autoFixed bool
+	)
+	if h.exec != nil {
+		p, perr := h.previewSQL(workCtx, res.SQL)
+		if perr != nil && isRetryableDBError(perr) {
+			log.Printf("slack mention preview retry req_id=%s id=%s channel=%s err=%v", engineReqID, req.ID, ev.Channel, perr)
+			retryMres, rerr := h.mentioner.Mention(workCtx, ai.MentionRequest{
+				RequestID:   engineReqID,
+				Message:     message,
+				UserContext: &ai.UserContext{Locale: "tr", Role: req.ActorRole},
+				PriorReport: priorReport,
+				PreviousAttempt: &ai.PreviousAttempt{
+					SQL:   res.SQL,
+					Error: formatDBErrorForRetry(perr),
+				},
+			})
+			if rerr != nil {
+				log.Printf("slack mention preview retry failed req_id=%s id=%s err=%v", engineReqID, req.ID, rerr)
+				h.failMentionGenerationAndNotify(ctx, ev.Channel, replyThreadTS, req.ID, message, engineReqID, rerr, false)
+				return
+			}
+			if retryMres.Intent != "sql_query" || strings.TrimSpace(retryMres.SQL) == "" {
+				rerr = &ai.APIError{Code: "INVALID_OUTPUT", Status: 502, Message: "mention retry did not return sql_query"}
+				h.failMentionGenerationAndNotify(ctx, ev.Channel, replyThreadTS, req.ID, message, engineReqID, rerr, false)
+				return
+			}
+			retryRes := mentionToGenerateResponse(retryMres, engineReqID)
+			p2, perr2 := h.previewSQL(workCtx, retryRes.SQL)
+			if perr2 != nil {
+				log.Printf("slack mention preview retry preview failed req_id=%s id=%s err=%v", engineReqID, req.ID, perr2)
+				h.failMentionGenerationAndNotify(ctx, ev.Channel, replyThreadTS, req.ID, message, engineReqID, perr2, true)
+				return
+			}
+			res = retryRes
+			p = p2
+			perr = nil
+			autoFixed = true
+		}
+		if perr != nil {
+			log.Printf("slack mention preview failed req_id=%s id=%s err=%v", engineReqID, req.ID, perr)
+			h.failMentionGenerationAndNotify(ctx, ev.Channel, replyThreadTS, req.ID, message, engineReqID, perr, true)
+			return
+		}
+		preview = &p
+	}
+
+	artifact := store.Artifact{
+		Kind:        "query",
+		Tool:        "postgres.query",
+		SQL:         res.SQL,
+		Tables:      res.SQLTables,
+		Explanation: res.Explanation,
+	}
+	setNow := h.now()
+	if err := h.store.SetPending(workCtx, req.ID, artifact, setNow.Add(approvalTTL), setNow); err != nil {
+		log.Printf("slack mention set pending failed req_id=%s id=%s err=%v", engineReqID, req.ID, err)
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+		defer cleanupCancel()
+		_ = h.store.FailGeneration(cleanupCtx, req.ID, h.now())
+		h.postThreadText(cleanupCtx, ev.Channel, replyThreadTS, engineReqID, errorMessage(message, engineReqID, err))
+		return
+	}
+
+	fallback := sqlMessage(message, res, engineReqID)
+	blocks := approvalCardBlocksWithOptions(message, res, preview, engineReqID, req.ID, approvalTTL, approvalCardOptions{
+		Attempt:   1,
+		AutoFixed: autoFixed,
+	})
+	if err := h.poster.PostEphemeralBlocksInThread(workCtx, ev.Channel, ev.User, ev.ThreadTimeStamp, fallback, blocks...); err != nil {
+		log.Printf("slack mention post ephemeral card failed req_id=%s id=%s channel=%s err=%v", engineReqID, req.ID, ev.Channel, err)
+		if isChannelAccessError(err) {
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+			defer cleanupCancel()
+			if ferr := h.store.FailDelivery(cleanupCtx, req.ID, h.now()); ferr != nil {
+				log.Printf("slack mention fail delivery failed req_id=%s id=%s err=%v", engineReqID, req.ID, ferr)
+			}
+		}
+		return
+	}
+
+	totalMS := h.now().Sub(started).Milliseconds()
+	log.Printf("slack mention posted approval card req_id=%s id=%s channel=%s has_prior=%v model=%s auto_fixed=%v retry_thinking=%v ai_latency_ms=%d total_ms=%d",
+		engineReqID, req.ID, ev.Channel, priorReport != nil, res.Model.Name, autoFixed, res.RetryThinking, res.LatencyMS, totalMS)
+}
+
 func (h *Handler) previewSQL(ctx context.Context, sqlText string) (dbexec.Preview, error) {
 	previewCtx, cancel := context.WithTimeout(ctx, h.effectiveQueryTimeout())
 	defer cancel()
@@ -390,6 +656,25 @@ func (h *Handler) failGenerationAndNotify(
 		msg = previewErrorMessage(question, engineReqID, err)
 	}
 	h.postCommandNotice(cleanupCtx, cmd, engineReqID, msg)
+}
+
+func (h *Handler) failMentionGenerationAndNotify(
+	rootCtx context.Context,
+	channelID, replyThreadTS, storeID, question, engineReqID string,
+	err error,
+	isDBError bool,
+) {
+	cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(rootCtx), cleanupTimeout)
+	defer cleanupCancel()
+
+	if ferr := h.store.FailGeneration(cleanupCtx, storeID, h.now()); ferr != nil {
+		log.Printf("slack mention fail generation failed req_id=%s id=%s err=%v", engineReqID, storeID, ferr)
+	}
+	msg := errorMessage(question, engineReqID, err)
+	if isDBError {
+		msg = previewErrorMessage(question, engineReqID, err)
+	}
+	h.postThreadText(cleanupCtx, channelID, replyThreadTS, engineReqID, msg)
 }
 
 func (h *Handler) handleAction(ctx context.Context, cb slack.InteractionCallback, action *slack.BlockAction) {
@@ -529,8 +814,27 @@ func (h *Handler) handleApprove(
 
 	if publishToChannel {
 		target = "channel"
-		postErr := h.postResultToChannel(cleanupCtx, channelID, claimed, engineReqID, actorUserID, res, fallback)
+		postedTS, postErr := h.postResultToChannel(cleanupCtx, channelID, claimed, engineReqID, actorUserID, res, fallback)
 		if postErr == nil {
+			if postedTS != "" {
+				if _, serr := h.store.SavePublishedReport(cleanupCtx, store.NewPublishedReport{
+					RequestID:    claimed.ID,
+					ChannelID:    channelID,
+					RootThreadTS: claimed.ThreadTS,
+					MessageTS:    postedTS,
+					SlackUser:    claimed.SlackUser,
+					ActorRole:    claimed.ActorRole,
+					Question:     claimed.Question,
+					SQL:          claimed.Artifact.SQL,
+					Explanation:  claimed.Artifact.Explanation,
+					Columns:      res.Columns,
+					Tables:       claimed.Artifact.Tables,
+					RowCount:     res.RowCount,
+					Truncated:    res.Truncated,
+				}, h.now()); serr != nil {
+					log.Printf("slack save published report failed req_id=%s id=%s err=%v", engineReqID, claimed.ID, serr)
+				}
+			}
 			// Delete the ephemeral "Executing..." card ONLY AFTER chat.postMessage
 			// succeeds so a failed channel post never leaves the user with nothing.
 			if cb.ResponseURL != "" {
@@ -600,15 +904,43 @@ func (h *Handler) retryAfterExecFailure(
 	retryCtx, retryCancel := context.WithTimeout(rootCtx, h.retryTimeout())
 	defer retryCancel()
 
-	retryRes, genErr := h.ai.Generate(retryCtx, ai.Request{
-		RequestID:   engineReqID,
-		Question:    claimed.Question,
-		UserContext: &ai.UserContext{Locale: "tr"},
-		PreviousAttempt: &ai.PreviousAttempt{
-			SQL:   claimed.Artifact.SQL,
-			Error: formatDBErrorForRetry(execErr),
-		},
-	})
+	var (
+		retryRes ai.Response
+		genErr   error
+	)
+	prevAttempt := &ai.PreviousAttempt{
+		SQL:   claimed.Artifact.SQL,
+		Error: formatDBErrorForRetry(execErr),
+	}
+	if claimed.SourceSurface == store.SourceSurfaceMention && h.mentioner != nil {
+		var priorReport *ai.PriorReport
+		if claimed.ThreadTS != "" && claimed.ChannelID != "" {
+			if rep, ok, lerr := h.store.LatestPublishedReportForThread(retryCtx, claimed.ChannelID, claimed.ThreadTS); lerr == nil && ok {
+				priorReport = priorReportFromStore(rep)
+			}
+		}
+		mres, merr := h.mentioner.Mention(retryCtx, ai.MentionRequest{
+			RequestID:       engineReqID,
+			Message:         claimed.Question,
+			UserContext:     &ai.UserContext{Locale: "tr", Role: claimed.ActorRole},
+			PriorReport:     priorReport,
+			PreviousAttempt: prevAttempt,
+		})
+		if merr != nil {
+			genErr = merr
+		} else if mres.Intent != "sql_query" || strings.TrimSpace(mres.SQL) == "" {
+			genErr = &ai.APIError{Code: "INVALID_OUTPUT", Status: 502, Message: "mention retry did not return sql_query"}
+		} else {
+			retryRes = mentionToGenerateResponse(mres, engineReqID)
+		}
+	} else {
+		retryRes, genErr = h.ai.Generate(retryCtx, ai.Request{
+			RequestID:       engineReqID,
+			Question:        claimed.Question,
+			UserContext:     &ai.UserContext{Locale: "tr", Role: claimed.ActorRole},
+			PreviousAttempt: prevAttempt,
+		})
+	}
 	if genErr != nil {
 		log.Printf("slack execute retry generate failed req_id=%s id=%s err=%v", engineReqID, claimed.ID, genErr)
 		h.failExecutionAndNotify(rootCtx, cb, channelID, messageTS, claimed, engineReqID, dur, execErr)
@@ -623,9 +955,11 @@ func (h *Handler) retryAfterExecFailure(
 	}
 
 	newArtifact := store.Artifact{
-		Kind: "query",
-		Tool: "postgres.query",
-		SQL:  retryRes.SQL,
+		Kind:        "query",
+		Tool:        "postgres.query",
+		SQL:         retryRes.SQL,
+		Tables:      retryRes.SQLTables,
+		Explanation: retryRes.Explanation,
 	}
 	saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(rootCtx), cleanupTimeout)
 	defer saveCancel()
@@ -712,16 +1046,16 @@ func (h *Handler) postResultToChannel(
 	engineReqID, actorUserID string,
 	res dbexec.Result,
 	fallback string,
-) error {
+) (string, error) {
 	blocks := resultCardBlocks(claimed, engineReqID, actorUserID, res, h.effectiveMaxTableRows(), resultCardOptions{})
-	_, err := h.poster.PostBlocks(ctx, channelID, fallback, blocks...)
+	ts, err := h.poster.PostBlocksInThread(ctx, channelID, claimed.ThreadTS, fallback, blocks...)
 	if isInvalidBlocks(err) {
 		log.Printf("slack table invalid_blocks fallback target=channel req_id=%s id=%s cols=%d rows=%d",
 			engineReqID, claimed.ID, len(res.Columns), res.RowCount)
 		codeBlocks := resultCardBlocks(claimed, engineReqID, actorUserID, res, h.effectiveMaxTableRows(), resultCardOptions{ForceCodeTable: true})
-		_, err = h.poster.PostBlocks(ctx, channelID, fallback, codeBlocks...)
+		ts, err = h.poster.PostBlocksInThread(ctx, channelID, claimed.ThreadTS, fallback, codeBlocks...)
 	}
-	return err
+	return ts, err
 }
 
 func (h *Handler) deliverPrivateResult(
@@ -733,17 +1067,29 @@ func (h *Handler) deliverPrivateResult(
 	res dbexec.Result,
 	fallback, channelNote string,
 ) {
-	opts := resultCardOptions{Private: true, ChannelNote: channelNote}
+	// Always render ephemeral private results with a monospace code table:
+	// Slack's native TableBlock can render as [object Object] inside ephemeral messages.
+	opts := resultCardOptions{ForceCodeTable: true, Private: true, ChannelNote: channelNote}
 	blocks := resultCardBlocks(claimed, engineReqID, actorUserID, res, h.effectiveMaxTableRows(), opts)
-	err := h.replaceInteractiveCardErr(ctx, cb, channelID, messageTS, fallback, blocks...)
-	if isInvalidBlocks(err) {
-		log.Printf("slack table invalid_blocks fallback target=private req_id=%s id=%s cols=%d rows=%d",
-			engineReqID, claimed.ID, len(res.Columns), res.RowCount)
-		opts.ForceCodeTable = true
-		codeBlocks := resultCardBlocks(claimed, engineReqID, actorUserID, res, h.effectiveMaxTableRows(), opts)
-		err = h.replaceInteractiveCardErr(ctx, cb, channelID, messageTS, fallback, codeBlocks...)
+
+	// Inside a thread, response_url replace_original leaks a duplicate ephemeral
+	// message into the main channel. Post directly into the thread via
+	// chat.postEphemeral(thread_ts) and delete the "Executing..." card afterward.
+	if claimed.ThreadTS != "" && channelID != "" && actorUserID != "" {
+		if err := h.poster.PostEphemeralBlocksInThread(ctx, channelID, actorUserID, claimed.ThreadTS, fallback, blocks...); err != nil {
+			log.Printf("slack deliver private thread result failed req_id=%s id=%s channel=%s err=%v",
+				engineReqID, claimed.ID, channelID, err)
+			return
+		}
+		if cb.ResponseURL != "" {
+			if derr := h.poster.DeleteResponse(ctx, cb.ResponseURL); derr != nil {
+				log.Printf("slack delete thread ephemeral failed req_id=%s id=%s err=%v", engineReqID, claimed.ID, derr)
+			}
+		}
+		return
 	}
-	if err != nil {
+
+	if err := h.replaceInteractiveCardErr(ctx, cb, channelID, messageTS, fallback, blocks...); err != nil {
 		log.Printf("slack deliver private result failed req_id=%s id=%s channel=%s err=%v",
 			engineReqID, claimed.ID, channelID, err)
 	}
@@ -797,7 +1143,7 @@ func (h *Handler) handleReject(
 }
 
 // postCommandNotice sends an ephemeral error/validation message to the user who
-// ran /ask. Prefers cmd.ResponseURL so it succeeds even in private channels
+// ran /query. Prefers cmd.ResponseURL so it succeeds even in private channels
 // where @yuna is not yet a member, falling back to chat.postEphemeral.
 func (h *Handler) postCommandNotice(ctx context.Context, cmd slack.SlashCommand, reqID, text string) {
 	if cmd.ResponseURL != "" {
@@ -827,6 +1173,59 @@ func (h *Handler) postCommandCard(ctx context.Context, cmd slack.SlashCommand, r
 		log.Printf("slack post ephemeral card failed req_id=%s channel=%s err=%v", reqID, cmd.ChannelID, err)
 	}
 	return err
+}
+
+func (h *Handler) postThreadText(ctx context.Context, channelID, threadTS, reqID, text string) {
+	if err := h.poster.PostInThread(ctx, channelID, threadTS, text); err != nil {
+		log.Printf("slack post thread text failed req_id=%s channel=%s err=%v", reqID, channelID, err)
+	}
+}
+
+func (h *Handler) ackEmpty(ctx context.Context, ack Acker, req *socketmode.Request) {
+	if ack == nil {
+		return
+	}
+	if err := ack.Ack(ctx, req); err != nil {
+		log.Printf("slack ack failed envelope=%s err=%v", req.EnvelopeID, err)
+	}
+}
+
+func stripMentionTags(text string) string {
+	cleaned := mentionTagRe.ReplaceAllString(text, " ")
+	return strings.Join(strings.Fields(cleaned), " ")
+}
+
+func priorReportFromStore(rep store.PublishedReport) *ai.PriorReport {
+	return &ai.PriorReport{
+		Question:    rep.Question,
+		SQL:         rep.SQL,
+		Explanation: rep.Explanation,
+		Columns:     append([]string(nil), rep.Columns...),
+		RowCount:    rep.RowCount,
+	}
+}
+
+func mentionToGenerateResponse(m ai.MentionResponse, engineReqID string) ai.Response {
+	return ai.Response{
+		RequestID:         engineReqID,
+		SQL:               m.SQL,
+		SQLTables:         m.SQLTables,
+		Explanation:       m.Explanation,
+		ContextRefs:       m.ContextRefs,
+		RetrievalFallback: m.RetrievalFallback,
+		PromptChars:       m.PromptChars,
+		PromptVersion:     m.PromptVersion,
+		ReferenceDate:     m.ReferenceDate,
+		MinDistance:       m.MinDistance,
+		PromptTokens:      m.PromptTokens,
+		CachedTokens:      m.CachedTokens,
+		CacheHitRatio:     m.CacheHitRatio,
+		ASTRetried:        m.ASTRetried,
+		RetryThinking:     m.RetryThinking,
+		GuardUnknown:      m.GuardUnknown,
+		Model:             m.Model,
+		LatencyMS:         m.LatencyMS,
+	}
 }
 
 func (h *Handler) replaceInteractiveCard(ctx context.Context, cb slack.InteractionCallback, channelID, messageTS, reqID, fallbackText string, blocks ...slack.Block) {

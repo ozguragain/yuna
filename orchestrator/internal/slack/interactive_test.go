@@ -124,14 +124,14 @@ func TestInteractiveApproveChannelHappyPath(t *testing.T) {
 	startConn(ctx, c, h.Bind(c))
 	waitFor(t, 2*time.Second, func() bool { return c.Snapshot().Hello == 1 })
 
-	// 1. /ask -> EXPLAIN preview -> ephemeral approval card (zero channel posts!)
+	// 1. /query -> EXPLAIN preview -> ephemeral approval card (zero channel posts!)
 	f.sendSlashCommand(t, "env_slash_1", 0, "C1", "U1", "En çok satan 5 ürün?")
 	_ = f.nextAck(t, 2*time.Second)
 	card := f.nextResponse(t, 2*time.Second)
 	h.Wait()
 
 	if f.postCount() != 0 {
-		t.Fatalf("chat.postMessage calls during /ask = %d, want 0 (ephemeral approval)", f.postCount())
+		t.Fatalf("chat.postMessage calls during /query = %d, want 0 (ephemeral approval)", f.postCount())
 	}
 	if card.ResponseType != "ephemeral" {
 		t.Errorf("card response_type = %q, want ephemeral", card.ResponseType)
@@ -809,12 +809,8 @@ func TestInteractiveResultTruncationAndInvalidBlocksFallback(t *testing.T) {
 		}
 	})
 
-	t.Run("invalid_blocks on private response falls back to monospace code table", func(t *testing.T) {
+	t.Run("private ephemeral response always renders monospace code table", func(t *testing.T) {
 		f := newFakeSlack(t)
-		// Call 1 = approval card, Call 2 = executing card, Call 3 = TableBlock (fails invalid_blocks), Call 4 = monospace fallback.
-		f.failRespErr = "invalid_blocks"
-		f.failRespErrOnCall = 3
-
 		c := newTestConn(t, f)
 		st, dbPath := openTestStore(t)
 
@@ -836,7 +832,7 @@ func TestInteractiveResultTruncationAndInvalidBlocksFallback(t *testing.T) {
 		startConn(ctx, c, h.Bind(c))
 		waitFor(t, 2*time.Second, func() bool { return c.Snapshot().Hello == 1 })
 
-		f.sendSlashCommand(t, "env_fb_priv_slash", 0, "C1", "U1", "Özel fallback testi")
+		f.sendSlashCommand(t, "env_fb_priv_slash", 0, "C1", "U1", "Özel tablo testi")
 		_ = f.nextAck(t, 2*time.Second)
 		_ = f.nextResponse(t, 2*time.Second) // call 1: approval
 		h.Wait()
@@ -844,16 +840,16 @@ func TestInteractiveResultTruncationAndInvalidBlocksFallback(t *testing.T) {
 		reqID := requestIDs(t, dbPath)[0]
 		f.sendBlockAction(t, "env_fb_priv_act", 0, "C1", "1700000000.000001", "U1", ActionApprovePrivate, reqID)
 		_ = f.nextAck(t, 2*time.Second)
-		_ = f.nextResponse(t, 2*time.Second)       // call 2: executing
-		fbResp := f.nextResponse(t, 2*time.Second) // call 4: monospace fallback after call 3 invalid_blocks
+		_ = f.nextResponse(t, 2*time.Second)         // call 2: executing
+		privResp := f.nextResponse(t, 2*time.Second) // call 3: monospace private result
 		h.Wait()
 
-		if f.responseCount() != 4 {
-			t.Fatalf("response_url calls = %d, want 4", f.responseCount())
+		if f.responseCount() != 3 {
+			t.Fatalf("response_url calls = %d, want 3", f.responseCount())
 		}
-		wire := string(fbResp.Blocks)
+		wire := string(privResp.Blocks)
 		if strings.Contains(wire, `"type":"table"`) || !strings.Contains(wire, "Gömlek") {
-			t.Errorf("private fallback card unexpected:\n%s", wire)
+			t.Errorf("private result card must use monospace code table without TableBlock:\n%s", wire)
 		}
 	})
 }

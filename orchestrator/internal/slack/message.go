@@ -26,24 +26,36 @@ const (
 	maxMessageRunes  = 3000
 	maxPostAttempts  = 3
 	maxDBDetailRunes = 300
+	reactionTimeout  = 2 * time.Second
 
-	emptyQuestionMessage   = "Soru yaz: `/ask 2025'te en çok satan 5 ürün?`"
+	emptyQuestionMessage   = "Soru yaz: `/query 2025'te en çok satan 5 ürün?`"
+	emptyMentionMessage    = "Merhaba! Şirket verilerini sorgulamak için soruyu `@Yuna` etiketinin yanına yazabilir ya da doğrudan `/query` komutunu kullanabilirsin."
+	outOfScopeMessage      = "Bu mesaj bir veritabanı sorgusu gibi görünmüyor. Şema hakkında soru sormak veya benimle sohbet etmek için `@Yuna` etiketini, veri sorgulamak için `/query` komutunu kullanabilirsin."
 	questionTooLongMessage = "Soru en fazla 500 karakter olabilir."
 	piiBlockedMessage      = "Soruda kişisel veri (PII) tespit edildi; güvenlik politikası gereği işlenmedi. Kişisel bilgileri çıkarıp tekrar dene."
 	queryTimeoutMessage    = "Sorgu zaman aşımına uğradı (15 sn sınırı). Tarih aralığını veya kapsamı daraltıp tekrar dene."
 	exampleQuestionHint    = `Örnek: "2025 Haziran'da en çok satan 5 ürün?"`
 )
 
-// Poster sends and updates messages in a Slack channel and via response_url.
+// Poster sends and updates messages in a Slack channel, thread, and via response_url.
 type Poster interface {
 	Post(ctx context.Context, channel, text string) error
+	PostInThread(ctx context.Context, channel, threadTS, text string) error
 	PostBlocks(ctx context.Context, channel, fallbackText string, blocks ...slack.Block) (string, error)
+	PostBlocksInThread(ctx context.Context, channel, threadTS, fallbackText string, blocks ...slack.Block) (string, error)
 	UpdateBlocks(ctx context.Context, channel, ts, fallbackText string, blocks ...slack.Block) error
 	PostEphemeral(ctx context.Context, channel, user, text string) error
 	PostEphemeralBlocks(ctx context.Context, channel, user, fallbackText string, blocks ...slack.Block) error
+	PostEphemeralBlocksInThread(ctx context.Context, channel, user, threadTS, fallbackText string, blocks ...slack.Block) error
 	PostEphemeralResponse(ctx context.Context, responseURL, text string) error
 	PostResponseBlocks(ctx context.Context, responseURL, fallbackText string, replaceOriginal bool, blocks ...slack.Block) error
 	DeleteResponse(ctx context.Context, responseURL string) error
+}
+
+// Reactor adds and removes best-effort emoji reactions on Slack messages.
+type Reactor interface {
+	AddReaction(ctx context.Context, channel, ts, emoji string) error
+	RemoveReaction(ctx context.Context, channel, ts, emoji string) error
 }
 
 // Sender posts messages via chat.postMessage and honours Slack 429 Retry-After
@@ -65,12 +77,17 @@ func NewSender(api *slack.Client) *Sender {
 
 // Post sends text as mrkdwn to channel via chat.postMessage.
 func (s *Sender) Post(ctx context.Context, channel, text string) error {
+	return s.PostInThread(ctx, channel, "", text)
+}
+
+// PostInThread sends text as mrkdwn to channel, optionally replying inside threadTS.
+func (s *Sender) PostInThread(ctx context.Context, channel, threadTS, text string) error {
+	opts := []slack.MsgOption{slack.MsgOptionText(text, false)}
+	if threadTS != "" {
+		opts = append(opts, slack.MsgOptionTS(threadTS))
+	}
 	return s.retryOnRateLimit(ctx, "post", channel, func() error {
-		_, _, err := s.api.PostMessageContext(
-			ctx,
-			channel,
-			slack.MsgOptionText(text, false),
-		)
+		_, _, err := s.api.PostMessageContext(ctx, channel, opts...)
 		return err
 	})
 }
@@ -78,15 +95,23 @@ func (s *Sender) Post(ctx context.Context, channel, text string) error {
 // PostBlocks sends a Block Kit message with fallback text via chat.postMessage
 // and returns the Slack message timestamp.
 func (s *Sender) PostBlocks(ctx context.Context, channel, fallbackText string, blocks ...slack.Block) (string, error) {
+	return s.PostBlocksInThread(ctx, channel, "", fallbackText, blocks...)
+}
+
+// PostBlocksInThread sends a Block Kit message via chat.postMessage, optionally
+// replying inside threadTS, and returns the Slack message timestamp.
+func (s *Sender) PostBlocksInThread(ctx context.Context, channel, threadTS, fallbackText string, blocks ...slack.Block) (string, error) {
+	opts := []slack.MsgOption{
+		slack.MsgOptionText(fallbackText, false),
+		slack.MsgOptionBlocks(blocks...),
+	}
+	if threadTS != "" {
+		opts = append(opts, slack.MsgOptionTS(threadTS))
+	}
 	var ts string
 	err := s.retryOnRateLimit(ctx, "post_blocks", channel, func() error {
 		var postErr error
-		_, ts, postErr = s.api.PostMessageContext(
-			ctx,
-			channel,
-			slack.MsgOptionText(fallbackText, false),
-			slack.MsgOptionBlocks(blocks...),
-		)
+		_, ts, postErr = s.api.PostMessageContext(ctx, channel, opts...)
 		return postErr
 	})
 	return ts, err
@@ -121,16 +146,38 @@ func (s *Sender) PostEphemeral(ctx context.Context, channel, user, text string) 
 
 // PostEphemeralBlocks sends a user-only Block Kit card via chat.postEphemeral.
 func (s *Sender) PostEphemeralBlocks(ctx context.Context, channel, user, fallbackText string, blocks ...slack.Block) error {
+	return s.PostEphemeralBlocksInThread(ctx, channel, user, "", fallbackText, blocks...)
+}
+
+// PostEphemeralBlocksInThread sends a user-only Block Kit card via chat.postEphemeral,
+// optionally attached to threadTS when threadTS is non-empty.
+func (s *Sender) PostEphemeralBlocksInThread(ctx context.Context, channel, user, threadTS, fallbackText string, blocks ...slack.Block) error {
+	opts := []slack.MsgOption{
+		slack.MsgOptionText(fallbackText, false),
+		slack.MsgOptionBlocks(blocks...),
+	}
+	if threadTS != "" {
+		opts = append(opts, slack.MsgOptionTS(threadTS))
+	}
 	return s.retryOnRateLimit(ctx, "post_ephemeral_blocks", channel, func() error {
-		_, err := s.api.PostEphemeralContext(
-			ctx,
-			channel,
-			user,
-			slack.MsgOptionText(fallbackText, false),
-			slack.MsgOptionBlocks(blocks...),
-		)
+		_, err := s.api.PostEphemeralContext(ctx, channel, user, opts...)
 		return err
 	})
+}
+
+// AddReaction adds an emoji reaction with a short timeout and no 429 retry so
+// transient reaction errors never delay or block @Yuna responses.
+func (s *Sender) AddReaction(ctx context.Context, channel, ts, emoji string) error {
+	rctx, cancel := context.WithTimeout(ctx, reactionTimeout)
+	defer cancel()
+	return s.api.AddReactionContext(rctx, emoji, slack.ItemRef{Channel: channel, Timestamp: ts})
+}
+
+// RemoveReaction removes an emoji reaction with a short timeout and no 429 retry.
+func (s *Sender) RemoveReaction(ctx context.Context, channel, ts, emoji string) error {
+	rctx, cancel := context.WithTimeout(ctx, reactionTimeout)
+	defer cancel()
+	return s.api.RemoveReactionContext(rctx, emoji, slack.ItemRef{Channel: channel, Timestamp: ts})
 }
 
 // PostResponseBlocks posts an ephemeral Block Kit payload to a slash-command
@@ -291,6 +338,11 @@ func errorMessage(question, reqID string, err error) string {
 	var apiErr *ai.APIError
 	if errors.As(err, &apiErr) {
 		switch apiErr.Code {
+		case "OUT_OF_SCOPE":
+			return truncateMessage(
+				fmt.Sprintf("*%s*\n%s · `%s`", q, outOfScopeMessage, reqID),
+				maxMessageRunes,
+			)
 		case "NO_RELEVANT_SCHEMA":
 			detail := strings.TrimSpace(apiErr.Message)
 			line := "Bu soru şemayla cevaplanamıyor."

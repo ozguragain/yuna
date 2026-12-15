@@ -251,6 +251,16 @@ func TestHandlerEngineErrors(t *testing.T) {
 		forbidSub string
 	}{
 		{
+			name: "out_of_scope",
+			err:  &ai.APIError{Code: "OUT_OF_SCOPE", Status: 422, Message: "Yalnızca veri soruları."},
+			wantSubs: []string{
+				outOfScopeMessage,
+				"`@Yuna`",
+				"`/query`",
+			},
+			forbidSub: "şemayla cevaplanamıyor",
+		},
+		{
 			name: "no_relevant_schema",
 			err:  &ai.APIError{Code: "NO_RELEVANT_SCHEMA", Status: 422, Message: "`marketing_spend` diye bir tablo yok."},
 			wantSubs: []string{
@@ -301,7 +311,7 @@ func TestHandlerEngineErrors(t *testing.T) {
 				Type:    socketmode.EventTypeSlashCommand,
 				Request: &socketmode.Request{EnvelopeID: "env_" + tc.name},
 				Data: slack.SlashCommand{
-					Command:   "/ask",
+					Command:   "/query",
 					Text:      "Pazarlama harcaması ne kadar?",
 					ChannelID: "C9",
 					UserID:    "U9",
@@ -356,7 +366,7 @@ func TestHandlerValidation(t *testing.T) {
 		Type:    socketmode.EventTypeSlashCommand,
 		Request: &socketmode.Request{EnvelopeID: "env_empty"},
 		Data: slack.SlashCommand{
-			Command:   "/ask",
+			Command:   "/query",
 			Text:      "   ",
 			ChannelID: "C1",
 			UserID:    "U1",
@@ -373,7 +383,7 @@ func TestHandlerValidation(t *testing.T) {
 		Type:    socketmode.EventTypeSlashCommand,
 		Request: &socketmode.Request{EnvelopeID: "env_long"},
 		Data: slack.SlashCommand{
-			Command:   "/ask",
+			Command:   "/query",
 			Text:      tooLong,
 			ChannelID: "C1",
 			UserID:    "U1",
@@ -386,6 +396,22 @@ func TestHandlerValidation(t *testing.T) {
 	}
 	if f.postCount() != 0 {
 		t.Errorf("chat.postMessage calls = %d, want 0", f.postCount())
+	}
+
+	// Legacy /ask slash command is no longer handled (replaced by /query).
+	h.HandleEvent(context.Background(), nil, socketmode.Event{
+		Type:    socketmode.EventTypeSlashCommand,
+		Request: &socketmode.Request{EnvelopeID: "env_legacy_ask"},
+		Data: slack.SlashCommand{
+			Command:   "/ask",
+			Text:      "Toplam sipariş?",
+			ChannelID: "C1",
+			UserID:    "U1",
+		},
+	})
+	h.Wait()
+	if ids := requestIDs(t, dbPath); len(ids) != 0 {
+		t.Errorf("legacy /ask created %d requests, want 0", len(ids))
 	}
 
 	if ids := requestIDs(t, dbPath); len(ids) != 0 {
@@ -475,7 +501,7 @@ func TestHandlerAITimeoutMarksFailedAndNotifiesUser(t *testing.T) {
 		Type:    socketmode.EventTypeSlashCommand,
 		Request: &socketmode.Request{EnvelopeID: "env_timeout"},
 		Data: slack.SlashCommand{
-			Command:   "/ask",
+			Command:   "/query",
 			Text:      "Yavaş LLM sorusu?",
 			ChannelID: "C1",
 			UserID:    "U1",
@@ -540,7 +566,7 @@ func TestHandlerPrivateChannelResponseURLDeliversApprovalCard(t *testing.T) {
 		Type:    socketmode.EventTypeSlashCommand,
 		Request: &socketmode.Request{EnvelopeID: "env_priv_chan"},
 		Data: slack.SlashCommand{
-			Command:     "/ask",
+			Command:     "/query",
 			Text:        "Toplam satış?",
 			ChannelID:   "G_PRIVATE",
 			UserID:      "U1",
@@ -601,7 +627,7 @@ func TestHandlerMrkdwnSanitizationAndLogHygiene(t *testing.T) {
 		Type:    socketmode.EventTypeSlashCommand,
 		Request: &socketmode.Request{EnvelopeID: "env_hygiene"},
 		Data: slack.SlashCommand{
-			Command:   "/ask",
+			Command:   "/query",
 			Text:      injection,
 			ChannelID: "C1",
 			UserID:    "U1",
@@ -651,7 +677,7 @@ func TestHandlerPostFailureKeepsPending(t *testing.T) {
 		Type:    socketmode.EventTypeSlashCommand,
 		Request: &socketmode.Request{EnvelopeID: "env_post_fail"},
 		Data: slack.SlashCommand{
-			Command:   "/ask",
+			Command:   "/query",
 			Text:      "Toplam kullanıcı sayısı?",
 			ChannelID: "C404",
 			UserID:    "U1",
