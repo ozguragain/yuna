@@ -36,6 +36,7 @@ def test_generates_sql_with_telemetry(client: TestClient, script: Script, caplog
     assert reply.status_code == 200
     body = reply.json()
     assert body["sql"] == "SELECT id FROM orders"
+    assert body["sql_tables"] == ["orders"]
     assert body["request_id"] == BODY["request_id"]
     assert body["model"] == {"provider": "fake", "name": "fake-model"}
     assert body["latency_ms"] >= 0
@@ -74,6 +75,37 @@ def test_rejects_question_outside_schema(client: TestClient, script: Script) -> 
     assert body["error"]["code"] == "NO_RELEVANT_SCHEMA"
     assert body["error"]["message"] == "Verilen şemada maaş bilgisi yok."
     assert body["request_id"] == BODY["request_id"]
+
+
+def test_rejects_out_of_scope_with_dedicated_code(client: TestClient, script: Script) -> None:
+    script('{"can_answer": false, "reason": "OUT_OF_SCOPE", "explanation": "Yalnızca şirket verilerini sorgulayabilirim."}')
+
+    reply = client.post(
+        "/v1/sql/generate",
+        json={**BODY, "question": "Merhaba Yuna!"},
+        headers=AUTH,
+    )
+
+    assert reply.status_code == 422
+    body = reply.json()
+    assert body["error"]["code"] == "OUT_OF_SCOPE"
+    assert body["error"]["message"] == "Yalnızca şirket verilerini sorgulayabilirim."
+    assert body["request_id"] == BODY["request_id"]
+
+
+def test_generates_canonical_sql_tables_for_join(client: TestClient, script: Script) -> None:
+    script(
+        _answer(
+            "SELECT o.id, p.name FROM orders o "
+            "JOIN order_items oi ON oi.order_id = o.id "
+            "JOIN products p ON p.id = oi.product_id"
+        )
+    )
+
+    reply = client.post("/v1/sql/generate", json=BODY, headers=AUTH)
+
+    assert reply.status_code == 200
+    assert reply.json()["sql_tables"] == ["order_items", "orders", "products"]
 
 
 def test_rejects_non_json_model_output(client: TestClient, script: Script) -> None:

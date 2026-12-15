@@ -163,6 +163,12 @@ def generate(
         fields["can_answer"] = ans.can_answer
         fields["reason"] = ans.reason
         if not ans.can_answer:
+            if (ans.reason or "").upper() == "OUT_OF_SCOPE":
+                raise ApiError(
+                    "OUT_OF_SCOPE",
+                    ans.explanation or "this message is not a database query",
+                    body.request_id,
+                )
             raise ApiError(
                 "NO_RELEVANT_SCHEMA",
                 ans.explanation or "the question needs data outside the exposed schema",
@@ -219,6 +225,7 @@ def generate(
         return GenerateResponse(
             request_id=body.request_id,
             sql=sql,
+            sql_tables=list(checked.tables),
             explanation=answer.explanation[:EXPLANATION_MAX],
             model=ModelInfo(provider=client.name, name=completion.model or "unknown"),
             context_refs=ContextRefs(
