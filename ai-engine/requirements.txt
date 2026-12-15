@@ -8,6 +8,6 @@ pyyaml==6.0.3
 chromadb==1.5.9
 fastembed==0.9.1
 sqlglot==30.33.0
-pytest==8.4.2
+pytest==9.0.3
 # starlette 1.10's TestClient deprecates httpx; tests only, not imported by app/.
 httpx2==2.16.2
