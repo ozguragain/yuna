@@ -12,10 +12,13 @@ from pydantic import BaseModel, ConfigDict, Field
 
 Dialect = Literal["postgresql"]  # second dialect = widen this, not the handlers
 ArtifactKind = Literal["sql"]
+MentionIntent = Literal["sql_query", "meta_chat"]
 Verdict = Literal["approved", "rejected"]
 LLMMode = Literal["self_hosted", "external_api", "fake"]
 ErrorCode = Literal[
     "NO_RELEVANT_SCHEMA",
+    "OUT_OF_SCOPE",
+    "NOT_FOUND",
     "LLM_UNAVAILABLE",
     "LLM_TIMEOUT",
     "RETRIEVAL_UNAVAILABLE",
@@ -28,6 +31,8 @@ ErrorCode = Literal[
 # the Go client does not branch on.
 ERROR_STATUS: Final[dict[str, int]] = {
     "NO_RELEVANT_SCHEMA": 422,
+    "OUT_OF_SCOPE": 422,
+    "NOT_FOUND": 404,
     "LLM_UNAVAILABLE": 503,
     "LLM_TIMEOUT": 504,
     "RETRIEVAL_UNAVAILABLE": 503,
@@ -55,6 +60,7 @@ class UserContext(Wire):
     # Retries omit it, so the field is optional rather than required.
     slack_user_id: Annotated[str, Field(min_length=1, max_length=32)] | None = None
     locale: Locale = "tr"
+    role: Annotated[str, Field(min_length=1, max_length=32)] = "member"
 
 
 class GenerateOptions(Wire):
@@ -91,9 +97,52 @@ class GenerateResponse(Wire):
     request_id: RequestID
     kind: ArtifactKind = "sql"
     sql: SQLText
+    sql_tables: list[str] = Field(default_factory=list)
     explanation: str = ""
     context_refs: ContextRefs = Field(default_factory=ContextRefs)
     # Diagnostics the eval reads back; a caller that does not care can ignore them.
+    retrieval_fallback: bool = False
+    prompt_chars: int = Field(default=0, ge=0)
+    prompt_version: str = ""
+    reference_date: str = ""
+    min_distance: float | None = None
+    prompt_tokens: int | None = Field(default=None, ge=0)
+    cached_tokens: int | None = Field(default=None, ge=0)
+    cache_hit_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
+    ast_retried: bool = False
+    retry_thinking: bool = False
+    guard_unknown: int = Field(default=0, ge=0)
+    model: ModelInfo
+    latency_ms: int = Field(ge=0)
+
+
+class PriorReport(Wire):
+    # Metadata only: row values must never cross this boundary.
+    question: Annotated[str, Field(min_length=1, max_length=2000)]
+    sql: SQLText
+    explanation: Annotated[str, Field(max_length=2000)] = ""
+    columns: list[str] = Field(default_factory=list)
+    row_count: int = Field(ge=0)
+
+
+class MentionRequest(Wire):
+    request_id: RequestID
+    message: Question
+    dialect: Dialect = "postgresql"
+    user_context: UserContext | None = None
+    options: GenerateOptions = Field(default_factory=GenerateOptions)
+    prior_report: PriorReport | None = None
+    previous_attempt: PreviousAttempt | None = None
+
+
+class MentionResponse(Wire):
+    request_id: RequestID
+    intent: MentionIntent
+    sql: SQLText | None = None
+    sql_tables: list[str] = Field(default_factory=list)
+    explanation: str = ""
+    reply: Annotated[str, Field(max_length=2000)] = ""
+    context_refs: ContextRefs = Field(default_factory=ContextRefs)
     retrieval_fallback: bool = False
     prompt_chars: int = Field(default=0, ge=0)
     prompt_version: str = ""
@@ -138,6 +187,28 @@ class FeedbackRequest(Wire):
 class FeedbackResponse(Wire):
     stored: bool
     example_id: Annotated[str, Field(pattern=r"^ex_[A-Za-z0-9]{4,32}$")] | None = None
+
+
+class FeedbackItem(Wire):
+    example_id: str
+    origin: str = ""
+    lang: str = ""
+    question: str = ""
+    sql: str = ""
+    tables: list[str] = Field(default_factory=list)
+    schema_fingerprint: str = ""
+    request_id: str = ""
+    created_at: str = ""
+
+
+class FeedbackListResponse(Wire):
+    items: list[FeedbackItem] = Field(default_factory=list)
+    total: int = Field(default=0, ge=0)
+
+
+class FeedbackDeleteResponse(Wire):
+    deleted: bool
+    example_id: str
 
 
 class HealthResponse(Wire):

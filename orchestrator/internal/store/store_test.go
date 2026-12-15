@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -74,8 +75,8 @@ func TestOpenMigrateAndRoundTrip(t *testing.T) {
 	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("read user_version: %v", err)
 	}
-	if version != 2 {
-		t.Fatalf("user_version = %d, want 2", version)
+	if version != 3 {
+		t.Fatalf("user_version = %d, want 3", version)
 	}
 
 	var journal string
@@ -124,7 +125,7 @@ func TestOpenMigrateAndRoundTrip(t *testing.T) {
 	if got.Status != StatusPendingApproval {
 		t.Fatalf("Status = %s, want %s", got.Status, StatusPendingApproval)
 	}
-	if got.Artifact == nil || *got.Artifact != a {
+	if got.Artifact == nil || !reflect.DeepEqual(*got.Artifact, a) {
 		t.Fatalf("Artifact = %+v, want %+v", got.Artifact, a)
 	}
 	if got.ArgsHash != a.Hash() {
@@ -154,7 +155,7 @@ func TestOpenMigrateAndRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Get after reopen: %v", err)
 	}
-	if got.Status != StatusPendingApproval || got.Artifact == nil || *got.Artifact != a {
+	if got.Status != StatusPendingApproval || got.Artifact == nil || !reflect.DeepEqual(*got.Artifact, a) {
 		t.Fatalf("request did not survive reopen: %+v", got)
 	}
 }
@@ -176,8 +177,8 @@ func TestMigrateCreatesSchema(t *testing.T) {
 	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("read user_version: %v", err)
 	}
-	if version != 2 {
-		t.Fatalf("user_version = %d, want 2", version)
+	if version != 3 {
+		t.Fatalf("user_version = %d, want 3", version)
 	}
 
 	if _, err := db.ExecContext(ctx, `
@@ -217,7 +218,7 @@ func TestMigrationVersionGuard(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "state.db")
 	s := openStoreAt(t, path)
-	if _, err := s.db.ExecContext(ctx, "PRAGMA user_version = 3"); err != nil {
+	if _, err := s.db.ExecContext(ctx, "PRAGMA user_version = 99"); err != nil {
 		t.Fatalf("set user_version: %v", err)
 	}
 	if err := s.Close(); err != nil {
@@ -539,7 +540,7 @@ func TestRecordFailureAndRetry(t *testing.T) {
 		t.Fatalf("Get: %v", err)
 	}
 	if got.Status != StatusPendingApproval || got.Attempt != 1 ||
-		got.Artifact == nil || *got.Artifact != next || got.ArgsHash != next.Hash() ||
+		got.Artifact == nil || !reflect.DeepEqual(*got.Artifact, next) || got.ArgsHash != next.Hash() ||
 		got.ExpiresAt == nil || !got.ExpiresAt.Equal(nextExpiry) || got.DecidedAt != nil {
 		t.Fatalf("unexpected retried request: %+v", got)
 	}
@@ -853,5 +854,339 @@ func TestMarkSeenAndPruneEnvelopes(t *testing.T) {
 	fresh, err = s.MarkSeen(ctx, "env_3", "slash", testNow)
 	if err != nil || fresh {
 		t.Fatalf("MarkSeen recent = (%v, %v), want (false, nil)", fresh, err)
+	}
+
+	// events_api source is accepted after migration 0003.
+	fresh, err = s.MarkSeen(ctx, "event:Ev0123456", "events_api", testNow)
+	if err != nil || !fresh {
+		t.Fatalf("MarkSeen events_api = (%v, %v), want (true, nil)", fresh, err)
+	}
+	fresh, err = s.MarkSeen(ctx, "event:Ev0123456", "events_api", testNow)
+	if err != nil || fresh {
+		t.Fatalf("duplicate MarkSeen events_api = (%v, %v), want (false, nil)", fresh, err)
+	}
+}
+
+func TestArtifactTablesDoNotChangeHash(t *testing.T) {
+	base := Artifact{Kind: "query", Tool: "postgres.query", SQL: "SELECT id FROM orders"}
+	withTables := Artifact{
+		Kind:   "query",
+		Tool:   "postgres.query",
+		SQL:    "SELECT id FROM orders",
+		Tables: []string{"orders"},
+	}
+	if base.Hash() != withTables.Hash() {
+		t.Fatalf("Artifact.Hash() changed when Tables was set: %s vs %s", base.Hash(), withTables.Hash())
+	}
+
+	ctx := context.Background()
+	s := openTestStore(t)
+	req, err := s.Create(ctx, NewRequest{
+		SlackUser:      "U1",
+		Question:       "kaç sipariş?",
+		ChannelID:      "C1",
+		ThreadTS:       "1700000000.000100",
+		SourceSurface:  SourceSurfaceMention,
+		ActorRole:      "analyst",
+		PIIMaskedCount: 2,
+	}, testNow)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := s.SetPending(ctx, req.ID, withTables, testNow.Add(time.Hour), testNow); err != nil {
+		t.Fatalf("SetPending: %v", err)
+	}
+	got, err := s.Get(ctx, req.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.ChannelID != "C1" || got.ThreadTS != "1700000000.000100" ||
+		got.SourceSurface != SourceSurfaceMention || got.ActorRole != "analyst" || got.PIIMaskedCount != 2 {
+		t.Fatalf("unexpected request metadata: %+v", got)
+	}
+	if got.Artifact == nil || len(got.Artifact.Tables) != 1 || got.Artifact.Tables[0] != "orders" {
+		t.Fatalf("Artifact.Tables not persisted: %+v", got.Artifact)
+	}
+}
+
+func TestPublishedReportsRoundTripAndThreadIsolation(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	r1 := newPending(t, s, "SELECT id FROM orders")
+	r2 := newPending(t, s, "SELECT id FROM orders WHERE status = 'paid'")
+
+	// Root channel post: empty RootThreadTS defaults to MessageTS.
+	rep1, err := s.SavePublishedReport(ctx, NewPublishedReport{
+		RequestID:   r1.ID,
+		ChannelID:   "C1",
+		MessageTS:   "1700000001.000001",
+		SlackUser:   "U1",
+		Question:    "En çok satan 5 ürün?",
+		SQL:         "SELECT id FROM orders",
+		Explanation: "Siparişleri listeler.",
+		Columns:     []string{"name", "adet"},
+		Tables:      []string{"orders", "products"},
+		RowCount:    5,
+		Truncated:   false,
+	}, testNow)
+	if err != nil {
+		t.Fatalf("SavePublishedReport rep1: %v", err)
+	}
+	if rep1.RootThreadTS != "1700000001.000001" || rep1.ActorRole != DefaultActorRole {
+		t.Fatalf("rep1 defaults = %+v", rep1)
+	}
+
+	got, ok, err := s.LatestPublishedReportForThread(ctx, "C1", "1700000001.000001")
+	if err != nil || !ok {
+		t.Fatalf("LatestPublishedReportForThread(rep1) = (%+v, %v, %v)", got, ok, err)
+	}
+	if got.ID != rep1.ID || got.SQL != rep1.SQL || len(got.Tables) != 2 || got.Tables[0] != "orders" || got.Tables[1] != "products" {
+		t.Fatalf("unexpected rep1 lookup: %+v", got)
+	}
+
+	// Follow-up published in the same thread must win as latest.
+	rep2, err := s.SavePublishedReport(ctx, NewPublishedReport{
+		RequestID:    r2.ID,
+		ChannelID:    "C1",
+		RootThreadTS: "1700000001.000001",
+		MessageTS:    "1700000002.000002",
+		SlackUser:    "U2",
+		ActorRole:    "member",
+		Question:     "Sadece ödenenler?",
+		SQL:          "SELECT id FROM orders WHERE status = 'paid'",
+		Explanation:  "Ödenmiş siparişleri filtreler.",
+		Columns:      []string{"id"},
+		Tables:       []string{"orders"},
+		RowCount:     3,
+		Truncated:    true,
+	}, testNow.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("SavePublishedReport rep2: %v", err)
+	}
+
+	latest, ok, err := s.LatestPublishedReportForThread(ctx, "C1", "1700000001.000001")
+	if err != nil || !ok {
+		t.Fatalf("LatestPublishedReportForThread(latest) = (%+v, %v, %v)", latest, ok, err)
+	}
+	if latest.ID != rep2.ID || latest.RowCount != 3 || !latest.Truncated || latest.SlackUser != "U2" {
+		t.Fatalf("latest = %+v, want rep2 (%+v)", latest, rep2)
+	}
+
+	// Different channel or different thread must not match.
+	if _, ok, err := s.LatestPublishedReportForThread(ctx, "C2", "1700000001.000001"); err != nil || ok {
+		t.Fatalf("other channel leaked report: ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := s.LatestPublishedReportForThread(ctx, "C1", "1700009999.000000"); err != nil || ok {
+		t.Fatalf("other thread leaked report: ok=%v err=%v", ok, err)
+	}
+
+	// Invalid arguments rejected.
+	if _, err := s.SavePublishedReport(ctx, NewPublishedReport{RequestID: r1.ID}, testNow); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("missing fields err = %v, want ErrInvalidArgument", err)
+	}
+	if _, _, err := s.LatestPublishedReportForThread(ctx, "", "1700.1"); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("blank channel err = %v, want ErrInvalidArgument", err)
+	}
+}
+
+func TestMigration0003PreservesWeek7Data(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "week7.db")
+
+	// 1. Seed a real Week 7 database (0001 + 0002 only, user_version = 2).
+	rawDB, err := openDB(ctx, path)
+	if err != nil {
+		t.Fatalf("openDB: %v", err)
+	}
+	m1, err := migrationsFS.ReadFile("migrations/0001_init.sql")
+	if err != nil {
+		t.Fatalf("read 0001: %v", err)
+	}
+	m2, err := migrationsFS.ReadFile("migrations/0002_envelopes.sql")
+	if err != nil {
+		t.Fatalf("read 0002: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, string(m1)); err != nil {
+		t.Fatalf("exec 0001: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, string(m2)); err != nil {
+		t.Fatalf("exec 0002: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, "PRAGMA user_version = 2"); err != nil {
+		t.Fatalf("set user_version=2: %v", err)
+	}
+
+	artDone := testArtifact("SELECT COUNT(*) FROM orders")
+	artDoneJSON, _ := json.Marshal(artDone)
+	artPending := testArtifact("SELECT id FROM products LIMIT 5")
+	artPendingJSON, _ := json.Marshal(artPending)
+
+	created := formatTime(testNow)
+	expires := formatTime(testNow.Add(15 * time.Minute))
+	decided := formatTime(testNow.Add(time.Minute))
+
+	for _, stmt := range []struct {
+		sql  string
+		args []any
+	}{
+		{
+			`INSERT INTO requests (id, slack_user, question, status, artifact_json, tool, args_hash, attempt, created_at, expires_at, decided_at)
+			 VALUES (?, ?, ?, 'DONE', ?, 'postgres.query', ?, 1, ?, ?, ?)`,
+			[]any{"req_done_w7", "U100", "Toplam sipariş?", string(artDoneJSON), artDone.Hash(), created, expires, decided},
+		},
+		{
+			`INSERT INTO requests (id, slack_user, question, status, artifact_json, tool, args_hash, attempt, created_at, expires_at, decided_at)
+			 VALUES (?, ?, ?, 'PENDING_APPROVAL', ?, 'postgres.query', ?, 0, ?, ?, NULL)`,
+			[]any{"req_pend_w7", "U200", "İlk 5 ürün?", string(artPendingJSON), artPending.Hash(), created, expires},
+		},
+		{
+			`INSERT INTO requests (id, slack_user, question, status, artifact_json, tool, args_hash, attempt, created_at, expires_at, decided_at)
+			 VALUES (?, ?, ?, 'FAILED', NULL, 'postgres.query', NULL, 0, ?, NULL, ?)`,
+			[]any{"req_fail_w7", "U300", "Maaşlar?", created, decided},
+		},
+		{
+			`INSERT INTO audit (request_id, slack_user, question, kind, tool, args_hash, sql, attempt, verdict, duration_ms, row_count, truncated, error, created_at)
+			 VALUES (?, ?, ?, 'execution', 'postgres.query', ?, ?, 1, 'approved', 42, 5, 0, NULL, ?)`,
+			[]any{"req_done_w7", "U100", "Toplam sipariş?", artDone.Hash(), artDone.SQL, decided},
+		},
+		{
+			`INSERT INTO audit (request_id, slack_user, question, kind, tool, args_hash, sql, attempt, verdict, duration_ms, row_count, truncated, error, created_at)
+			 VALUES (?, ?, ?, 'approval', 'postgres.query', ?, ?, 0, 'rejected', NULL, NULL, 0, NULL, ?)`,
+			[]any{"req_pend_w7", "U200", "İlk 5 ürün?", artPending.Hash(), artPending.SQL, decided},
+		},
+		{
+			`INSERT INTO envelopes (envelope_id, source, received_at) VALUES (?, 'slash', ?)`,
+			[]any{"env_w7_slash", created},
+		},
+		{
+			`INSERT INTO envelopes (envelope_id, source, received_at) VALUES (?, 'interactive', ?)`,
+			[]any{"env_w7_inter", decided},
+		},
+	} {
+		if _, err := rawDB.ExecContext(ctx, stmt.sql, stmt.args...); err != nil {
+			t.Fatalf("seed week7 row (%s): %v", stmt.sql, err)
+		}
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close rawDB: %v", err)
+	}
+
+	// 2. Upgrade via store.Open (applies 0003_mentions_and_prep.sql).
+	s := openStoreAt(t, path)
+
+	var version int
+	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		t.Fatalf("read user_version: %v", err)
+	}
+	if version != 3 {
+		t.Fatalf("user_version after upgrade = %d, want 3", version)
+	}
+
+	// Invariant 1: Zero row loss across requests, audit, envelopes.
+	for table, wantCount := range map[string]int{
+		"requests":  3,
+		"audit":     2,
+		"envelopes": 2,
+	} {
+		var got int
+		if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(&got); err != nil {
+			t.Fatalf("count %s: %v", table, err)
+		}
+		if got != wantCount {
+			t.Fatalf("%s count after upgrade = %d, want %d", table, got, wantCount)
+		}
+	}
+
+	// Invariant 2: Existing rows preserved & backfilled with safe defaults.
+	for _, id := range []string{"req_done_w7", "req_pend_w7", "req_fail_w7"} {
+		req, err := s.Get(ctx, id)
+		if err != nil {
+			t.Fatalf("Get(%s) after upgrade: %v", id, err)
+		}
+		if req.ActorRole != DefaultActorRole {
+			t.Errorf("%s actor_role = %q, want %q", id, req.ActorRole, DefaultActorRole)
+		}
+		if req.SourceSurface != SourceSurfaceSlashQuery {
+			t.Errorf("%s source_surface = %q, want %q", id, req.SourceSurface, SourceSurfaceSlashQuery)
+		}
+		if req.PIIMaskedCount != 0 || req.ChannelID != "" || req.ThreadTS != "" {
+			t.Errorf("%s unexpected defaults: pii=%d channel=%q thread=%q", id, req.PIIMaskedCount, req.ChannelID, req.ThreadTS)
+		}
+	}
+	doneReq, _ := s.Get(ctx, "req_done_w7")
+	if doneReq.Status != StatusDone || doneReq.Artifact == nil || doneReq.Artifact.SQL != artDone.SQL || doneReq.ArgsHash != artDone.Hash() {
+		t.Fatalf("migrated DONE request corrupted: %+v", doneReq)
+	}
+	// Existing envelopes still deduplicate.
+	if fresh, err := s.MarkSeen(ctx, "env_w7_slash", "slash", testNow); err != nil || fresh {
+		t.Fatalf("migrated slash envelope lost: fresh=%v err=%v", fresh, err)
+	}
+	if fresh, err := s.MarkSeen(ctx, "env_w7_inter", "interactive", testNow); err != nil || fresh {
+		t.Fatalf("migrated interactive envelope lost: fresh=%v err=%v", fresh, err)
+	}
+
+	// Invariant 3: All expected indexes exist in sqlite_master.
+	wantIndexes := []string{
+		"requests_pending_expiry",
+		"audit_request",
+		"audit_execution",
+		"audit_created",
+		"envelopes_received_at",
+		"published_reports_thread_lookup",
+	}
+	rows, err := s.db.QueryContext(ctx, "SELECT name FROM sqlite_master WHERE type = 'index'")
+	if err != nil {
+		t.Fatalf("query sqlite_master indexes: %v", err)
+	}
+	gotIndexes := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatalf("scan index: %v", err)
+		}
+		gotIndexes[name] = true
+	}
+	_ = rows.Close()
+	for _, idx := range wantIndexes {
+		if !gotIndexes[idx] {
+			t.Errorf("missing expected index %q after 0003 upgrade", idx)
+		}
+	}
+
+	// Invariant 4: audit_no_update and audit_no_delete triggers still fire.
+	if _, err := s.db.ExecContext(ctx, "UPDATE audit SET question = 'tampered' WHERE request_id = 'req_done_w7'"); err == nil {
+		t.Fatal("audit UPDATE succeeded after 0003 upgrade; audit_no_update trigger broken")
+	}
+	if _, err := s.db.ExecContext(ctx, "DELETE FROM audit WHERE request_id = 'req_done_w7'"); err == nil {
+		t.Fatal("audit DELETE succeeded after 0003 upgrade; audit_no_delete trigger broken")
+	}
+
+	// Invariant 5: PRAGMA foreign_key_check returns 0 rows.
+	fkRows, err := s.db.QueryContext(ctx, "PRAGMA foreign_key_check")
+	if err != nil {
+		t.Fatalf("PRAGMA foreign_key_check: %v", err)
+	}
+	defer fkRows.Close()
+	if fkRows.Next() {
+		t.Fatal("PRAGMA foreign_key_check returned violations after 0003 upgrade")
+	}
+
+	// Post-upgrade: new events_api envelope and published_reports referencing migrated request work.
+	if fresh, err := s.MarkSeen(ctx, "event:Ev999", "events_api", testNow); err != nil || !fresh {
+		t.Fatalf("post-upgrade events_api MarkSeen = (%v, %v), want (true, nil)", fresh, err)
+	}
+	if _, err := s.SavePublishedReport(ctx, NewPublishedReport{
+		RequestID: "req_done_w7",
+		ChannelID: "C1",
+		MessageTS: "1700000100.000001",
+		SlackUser: "U100",
+		Question:  "Toplam sipariş?",
+		SQL:       artDone.SQL,
+		Columns:   []string{"count"},
+		Tables:    []string{"orders"},
+		RowCount:  1,
+	}, testNow); err != nil {
+		t.Fatalf("post-upgrade SavePublishedReport: %v", err)
 	}
 }

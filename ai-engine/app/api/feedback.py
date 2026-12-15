@@ -1,4 +1,4 @@
-"""POST /v1/feedback: gate, deduplicate, and index approved queries into `examples`."""
+"""Feedback API: POST/GET/DELETE /v1/feedback over the Chroma `examples` collection."""
 
 from __future__ import annotations
 
@@ -7,16 +7,23 @@ import json
 import logging
 import re
 import time
-from typing import Any, Final
+from datetime import UTC, datetime
+from typing import Any, Final, Literal
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 
 from app.api.deps import require_internal_token
 from app.api.errors import ApiError
 from app.rag.chroma import SPACE, client as chroma_client_factory, collection
 from app.rag.embed import DIM, MODEL_NAME, embed
 from app.rag.retriever import RetrievalUnavailable, _base_locale, _bounded, _first, _query_collection
-from app.schemas import FeedbackRequest, FeedbackResponse
+from app.schemas import (
+    FeedbackDeleteResponse,
+    FeedbackItem,
+    FeedbackListResponse,
+    FeedbackRequest,
+    FeedbackResponse,
+)
 from app.sql_guard import GuardError, check_sql
 
 log = logging.getLogger(__name__)
@@ -156,7 +163,10 @@ def feedback(
                 "kind": "example",
                 "origin": "feedback",
                 "lang": lang,
+                "question": question_clean,
                 "sql": checked.sql,
+                "request_id": body.request_id,
+                "created_at": datetime.now(UTC).isoformat(),
                 "schema_fingerprint": dump.fingerprint,
                 "embed_model": MODEL_NAME,
                 "dim": str(DIM),
@@ -193,3 +203,138 @@ def feedback(
         fields["latency_ms"] = int((time.perf_counter() - started) * 1000)
         # Structured log only: never emit raw question, SQL, or PII.
         log.info(json.dumps(fields, separators=(",", ":"), default=str))
+
+
+def _extract_question(meta: dict[str, Any], document: str | None) -> str:
+    raw_q = meta.get("question")
+    if isinstance(raw_q, str) and raw_q.strip():
+        return raw_q.strip()
+    if isinstance(document, str) and document.startswith("Q: "):
+        head, _, _ = document.partition("\nSQL:\n")
+        return head[3:].strip()
+    return ""
+
+
+def _extract_sql(meta: dict[str, Any], document: str | None) -> str:
+    raw_sql = meta.get("sql")
+    if isinstance(raw_sql, str) and raw_sql.strip():
+        return raw_sql.strip()
+    if isinstance(document, str) and "\nSQL:\n" in document:
+        _, _, tail = document.partition("\nSQL:\n")
+        return tail.strip()
+    return ""
+
+
+def _parse_tables(raw: Any) -> list[str]:
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+@router.get("/v1/feedback", response_model=FeedbackListResponse)
+def list_feedback(
+    request: Request,
+    origin: Literal["all", "seed", "feedback"] = Query(default="all"),
+    _: None = Depends(require_internal_token),
+) -> FeedbackListResponse:
+    settings = request.app.state.settings
+    chroma_override = getattr(request.app.state, "chroma_client", None)
+
+    def _read() -> list[FeedbackItem]:
+        c = chroma_override or chroma_client_factory(settings)
+        store = collection(c, "examples")
+        kwargs: dict[str, Any] = {"include": ["documents", "metadatas"]}
+        if origin != "all":
+            kwargs["where"] = {"origin": origin}
+        rows = store.get(**kwargs)
+
+        ids = rows.get("ids") or []
+        docs = rows.get("documents") or [None] * len(ids)
+        metas = rows.get("metadatas") or [None] * len(ids)
+
+        items: list[FeedbackItem] = []
+        for ex_id, doc, raw_meta in zip(ids, docs, metas):
+            meta = raw_meta if isinstance(raw_meta, dict) else {}
+            items.append(
+                FeedbackItem(
+                    example_id=str(ex_id),
+                    origin=str(meta.get("origin") or ""),
+                    lang=str(meta.get("lang") or ""),
+                    question=_extract_question(meta, doc),
+                    sql=_extract_sql(meta, doc),
+                    tables=_parse_tables(meta.get("tables")),
+                    schema_fingerprint=str(meta.get("schema_fingerprint") or ""),
+                    request_id=str(meta.get("request_id") or ""),
+                    created_at=str(meta.get("created_at") or ""),
+                )
+            )
+        items.sort(key=lambda item: (item.created_at or item.example_id, item.example_id))
+        return items
+
+    try:
+        items = _bounded(_read)
+    except RetrievalUnavailable as exc:
+        raise ApiError("RETRIEVAL_UNAVAILABLE", "chroma unavailable") from exc
+    except Exception as exc:  # noqa: BLE001
+        log.warning("feedback list chroma read failed: %s", exc)
+        raise ApiError("RETRIEVAL_UNAVAILABLE", "chroma unavailable") from exc
+
+    return FeedbackListResponse(items=items, total=len(items))
+
+
+@router.delete("/v1/feedback/{example_id}", response_model=FeedbackDeleteResponse)
+def delete_feedback(
+    request: Request,
+    example_id: str,
+    _: None = Depends(require_internal_token),
+) -> FeedbackDeleteResponse:
+    settings = request.app.state.settings
+    chroma_override = getattr(request.app.state, "chroma_client", None)
+    started = time.perf_counter()
+    log_fields: dict[str, Any] = {
+        "event": "feedback_delete",
+        "example_id": example_id,
+        "deleted": False,
+        "error": None,
+        "latency_ms": None,
+    }
+
+    def _delete() -> str:
+        c = chroma_override or chroma_client_factory(settings)
+        store = collection(c, "examples")
+        existing = store.get(ids=[example_id], include=["metadatas"])
+        ids = existing.get("ids") or []
+        if not ids:
+            return "not_found"
+        metas = existing.get("metadatas") or [{}]
+        meta = metas[0] if isinstance(metas[0], dict) else {}
+        if meta.get("origin") != "feedback":
+            return "not_feedback"
+        store.delete(ids=[example_id])
+        return "deleted"
+
+    try:
+        outcome = _bounded(_delete)
+        if outcome == "not_found":
+            raise ApiError("NOT_FOUND", f"feedback example '{example_id}' not found")
+        if outcome == "not_feedback":
+            raise ApiError(
+                "INVALID_REQUEST",
+                "only feedback examples can be deleted; seed examples are protected",
+            )
+
+        log_fields["deleted"] = True
+        return FeedbackDeleteResponse(deleted=True, example_id=example_id)
+    except ApiError as exc:
+        log_fields["error"] = exc.code
+        raise
+    except RetrievalUnavailable as exc:
+        log_fields["error"] = "RETRIEVAL_UNAVAILABLE"
+        raise ApiError("RETRIEVAL_UNAVAILABLE", "chroma unavailable") from exc
+    except Exception as exc:  # noqa: BLE001
+        log.warning("feedback delete chroma failed example_id=%s: %s", example_id, exc)
+        log_fields["error"] = "RETRIEVAL_UNAVAILABLE"
+        raise ApiError("RETRIEVAL_UNAVAILABLE", "chroma unavailable") from exc
+    finally:
+        log_fields["latency_ms"] = int((time.perf_counter() - started) * 1000)
+        log.info(json.dumps(log_fields, separators=(",", ":"), default=str))
