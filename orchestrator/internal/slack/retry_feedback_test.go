@@ -417,7 +417,7 @@ func TestExecuteRetryHappyPathInPlaceDeneme2AndReApproval(t *testing.T) {
 	startConn(ctx, c, h.Bind(c))
 	waitFor(t, 2*time.Second, func() bool { return c.Snapshot().Hello == 1 })
 
-	// 1. /ask -> Attempt 1 approval card
+	// 1. /query -> Attempt 1 approval card
 	f.sendSlashCommand(t, "env_exretry_slash", 0, "C1", "U1", "Sipariş ortalaması?")
 	_ = f.nextAck(t, 2*time.Second)
 	_ = f.nextResponse(t, 2*time.Second)

@@ -1,4 +1,4 @@
-// Package ai is the HTTP client for the Python engine's generate endpoint.
+// Package ai is the HTTP client for the Python engine's generate, mention, and feedback endpoints.
 package ai
 
 import (
@@ -36,15 +36,17 @@ type Request struct {
 	PreviousAttempt *PreviousAttempt `json:"previous_attempt,omitempty"`
 }
 
-// UserContext only carries the locale today; the engine defaults to tr when absent.
+// UserContext carries locale and actor role; the engine defaults to tr and member when absent.
 type UserContext struct {
 	Locale string `json:"locale,omitempty"`
+	Role   string `json:"role,omitempty"`
 }
 
 // Response mirrors GenerateResponse in ai-engine/app/schemas.py.
 type Response struct {
 	RequestID         string      `json:"request_id"`
 	SQL               string      `json:"sql"`
+	SQLTables         []string    `json:"sql_tables,omitempty"`
 	Explanation       string      `json:"explanation"`
 	ContextRefs       ContextRefs `json:"context_refs"`
 	RetrievalFallback bool        `json:"retrieval_fallback"`
@@ -71,6 +73,49 @@ type ContextRefs struct {
 type Model struct {
 	Provider string `json:"provider"`
 	Name     string `json:"name"`
+}
+
+// PriorReport carries metadata only (never row values) for a thread's latest published report.
+type PriorReport struct {
+	Question    string   `json:"question"`
+	SQL         string   `json:"sql"`
+	Explanation string   `json:"explanation,omitempty"`
+	Columns     []string `json:"columns,omitempty"`
+	RowCount    int      `json:"row_count"`
+}
+
+// MentionRequest mirrors MentionRequest in ai-engine/app/schemas.py.
+type MentionRequest struct {
+	RequestID       string           `json:"request_id"`
+	Message         string           `json:"message"`
+	UserContext     *UserContext     `json:"user_context,omitempty"`
+	Options         Options          `json:"options,omitempty"`
+	PriorReport     *PriorReport     `json:"prior_report,omitempty"`
+	PreviousAttempt *PreviousAttempt `json:"previous_attempt,omitempty"`
+}
+
+// MentionResponse mirrors MentionResponse in ai-engine/app/schemas.py.
+type MentionResponse struct {
+	RequestID         string      `json:"request_id"`
+	Intent            string      `json:"intent"`
+	SQL               string      `json:"sql,omitempty"`
+	SQLTables         []string    `json:"sql_tables,omitempty"`
+	Explanation       string      `json:"explanation,omitempty"`
+	Reply             string      `json:"reply,omitempty"`
+	ContextRefs       ContextRefs `json:"context_refs"`
+	RetrievalFallback bool        `json:"retrieval_fallback"`
+	PromptChars       int         `json:"prompt_chars"`
+	PromptVersion     string      `json:"prompt_version,omitempty"`
+	ReferenceDate     string      `json:"reference_date,omitempty"`
+	MinDistance       *float64    `json:"min_distance,omitempty"`
+	PromptTokens      *int        `json:"prompt_tokens,omitempty"`
+	CachedTokens      *int        `json:"cached_tokens,omitempty"`
+	CacheHitRatio     *float64    `json:"cache_hit_ratio,omitempty"`
+	ASTRetried        bool        `json:"ast_retried,omitempty"`
+	RetryThinking     bool        `json:"retry_thinking,omitempty"`
+	GuardUnknown      int         `json:"guard_unknown,omitempty"`
+	Model             Model       `json:"model"`
+	LatencyMS         int         `json:"latency_ms"`
 }
 
 // Execution carries counts only; row values never cross the Go -> Python seam.
@@ -160,6 +205,40 @@ func (c *Client) Generate(ctx context.Context, req Request) (Response, error) {
 	var out Response
 	if err := json.NewDecoder(reply.Body).Decode(&out); err != nil {
 		return Response{}, fmt.Errorf("decode: %w", err)
+	}
+	return out, nil
+}
+
+// Mention routes an @Yuna message through ai-engine's single-pass mention endpoint.
+func (c *Client) Mention(ctx context.Context, req MentionRequest) (MentionResponse, error) {
+	if req.RequestID == "" {
+		req.RequestID = NewRequestID()
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		return MentionResponse{}, fmt.Errorf("encode: %w", err)
+	}
+
+	endpoint := c.base.JoinPath("/v1/mention")
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), bytes.NewReader(body))
+	if err != nil {
+		return MentionResponse{}, fmt.Errorf("request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("X-Internal-Token", c.token.Reveal())
+
+	reply, err := c.http.Do(httpReq)
+	if err != nil {
+		return MentionResponse{}, fmt.Errorf("mention: %w", err)
+	}
+	defer reply.Body.Close()
+
+	if reply.StatusCode != http.StatusOK {
+		return MentionResponse{}, decodeError(reply)
+	}
+	var out MentionResponse
+	if err := json.NewDecoder(reply.Body).Decode(&out); err != nil {
+		return MentionResponse{}, fmt.Errorf("decode: %w", err)
 	}
 	return out, nil
 }

@@ -14,7 +14,7 @@ func (s *Store) MarkSeen(ctx context.Context, envelopeID, source string, now tim
 	if strings.TrimSpace(envelopeID) == "" {
 		return false, fmt.Errorf("%w: envelope id is required", ErrInvalidArgument)
 	}
-	if source != "slash" && source != "interactive" {
+	if source != "slash" && source != "interactive" && source != "events_api" {
 		return false, fmt.Errorf("%w: invalid envelope source %q", ErrInvalidArgument, source)
 	}
 

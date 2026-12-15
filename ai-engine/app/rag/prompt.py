@@ -1,12 +1,14 @@
-"""Prompt builder: KV-cache-friendly static prefix followed by dynamic suffix.
+"""Prompt builder: KV-cache-friendly shared static prefix followed by dynamic suffix.
 
-Static prefix (cache region):
-    role + rules + answer shape + language + canonical glossary + canonical tables + date hints
-Dynamic suffix (after cache boundary):
-    Today is YYYY-MM-DD (Europe/Istanbul) + dynamic few-shot examples + previous attempt
+Shared static prefix (cache region — byte-identical between /v1/sql/generate and /v1/mention):
+    role + shared SQL/schema rules + language + canonical glossary + canonical tables + date hints
+Dynamic / mode-specific suffix (after cache boundary):
+    Today is YYYY-MM-DD (Europe/Istanbul) + mode rules & reply shape
+    + optional prior published report metadata + dynamic few-shot examples + previous attempt
 
 The skeleton is English because 7B-class models follow English instructions more
-reliably and Turkish costs ~1.5-2x tokens; only `explanation` follows the locale.
+reliably and Turkish costs ~1.5-2x tokens; only natural-language output fields
+follow the locale.
 """
 
 from __future__ import annotations
@@ -21,7 +23,7 @@ from app.llm.base import Message
 from app.rag.glossary import Glossary
 from app.rag.retriever import Retrieved
 from app.rag.schema import Column, Dump, Table, render_table
-from app.schemas import PreviousAttempt
+from app.schemas import PreviousAttempt, PriorReport
 
 log = logging.getLogger(__name__)
 
@@ -31,27 +33,58 @@ ISTANBUL_TZ: Final = ZoneInfo("Europe/Istanbul")
 # Only these get a language name; anything else falls back instead of failing the request.
 LOCALE_NAMES: Final[dict[str, str]] = {"tr": "Turkish", "en": "English"}
 
-_ROLE: Final = "You write PostgreSQL for a read-only analytics schema.\n"
+_ROLE: Final = "You are Yuna, an analytics assistant for a read-only PostgreSQL schema.\n"
 
-_RULES: Final = """\
+# Universal SQL/schema/safety rules only. Mode-specific output contracts live
+# after the KV-cache boundary so /v1/sql/generate and /v1/mention share a
+# byte-identical prefix without conflicting rule instructions.
+_SHARED_RULES: Final = """\
 Rules:
 1. Reply with exactly one JSON object and nothing around it.
-2. The SQL must be a single statement starting with SELECT or WITH. Never INSERT, UPDATE, DELETE, or DDL.
-3. Use unqualified table names (`orders`, not `public.orders`). search_path exposes the ai schema only, so a qualified name fails with permission denied.
-4. Reject non-analytics messages: if the input is a greeting, small talk, personal statement/feeling, joke, or general chat not asking about company data or the tables below (e.g. "Merhaba", "Hi", "Hello", "Nasılsın?", "How are you?", "Bugün çok mutluyum", "Teşekkürler"), ALWAYS set can_answer=false with reason OUT_OF_SCOPE and a polite one-sentence note that you only answer company data analytics questions. Never invent a default or fallback query (such as COUNT(*) on customers or orders) for non-data messages.
-5. Counting rows or entities ("how many ...", "kaç ... var", total count) and broad business performance questions ("satışlarımız nasıl gidiyor?") ARE answerable against the matching tables; NEVER set can_answer=false for a counting question just because there is no count column. Set can_answer=false with reason SCHEMA_MISSING when a data question needs a specific attribute or measure not listed below. Never invent a column or a value.
+2. Any SQL you write must be a single read-only statement starting with SELECT or WITH (never INSERT, UPDATE, DELETE, or DDL).
+3. Use unqualified table names (`orders`, not `public.orders`); search_path exposes the ai schema only, so a qualified name fails with permission denied.
+4. Never invent a table, column, measure, or value not listed in the schema below; never rank by a substitute column when a requested measure is missing.
+5. Counting rows or entities ("how many ...", "kaç ... var", COUNT(*)) and broad business performance questions ARE answerable against matching tables even without a count column.
 6. Filter date and timestamp intervals with explicit half-open DATE literals (>= DATE 'YYYY-MM-DD' AND < DATE 'YYYY-MM-DD'), never BETWEEN, now(), or CURRENT_DATE. Resolve relative dates (this month, last month, this quarter, last 30 days, this year) from Today below.
-7. If the question compares or maximizes a measure (pay, wage, cost, score, rating) and no column listed below holds that measure, set can_answer=false with reason SCHEMA_MISSING. Never rank by a different column instead.
-8. When aggregating financial or volume metrics on transactional tables that expose lifecycle status values, exclude cancelled, failed, or voided states unless the question asks for them, and note that filter in `explanation`.
-9. If the question includes extra attributes or [REDACTED_*] placeholders alongside a valid identifying column present in the schema, filter by the valid schema column instead of rejecting.
-10. If a previous attempt is given, fix only the reported error and keep the rest of the query.
+7. When aggregating financial or volume metrics on transactional tables that expose lifecycle status values, exclude cancelled, failed, or voided states unless asked, and note that filter in the explanation.
+8. If [REDACTED_*] placeholders appear alongside a valid schema identifier, filter by the valid schema column instead of rejecting.
+9. If a previous attempt is given, fix only the reported error and keep the rest of the query.
 """
 
-_ANSWER_SHAPE: Final = """\
+_SQL_MODE_RULES: Final = """\
+Mode rules (/query — strict SQL generation):
+- Reject non-analytics messages: if the input is a greeting, small talk, personal statement/feeling, joke, or general chat not asking about company data or the tables above (e.g. "Merhaba", "Hi", "Hello", "Nasılsın?", "How are you?", "Bugün çok mutluyum", "Teşekkürler"), ALWAYS set can_answer=false with reason OUT_OF_SCOPE and a polite one-sentence note that you only answer company data analytics questions. Never invent a default or fallback query (such as COUNT(*) on customers or orders) for non-data messages.
+- Set can_answer=false with reason SCHEMA_MISSING when a data question needs a specific attribute, table, or measure (pay, wage, cost, score, rating) not listed in the schema above. Never invent a column or rank by a substitute column instead.
+- Style for explanation: write one short active-voice sentence in plain business language without filler or raw table/column names; state applied date, status, or limit filters accurately (past tense for query actions, e.g. "İptal edilen siparişleri hariç tuttum").
+"""
+
+_SQL_ANSWER_SHAPE: Final = """\
 Reply shapes:
 {"can_answer": true, "sql": "<single statement>", "explanation": "<one sentence>"}
 {"can_answer": false, "reason": "SCHEMA_MISSING", "explanation": "<one sentence>"}
 {"can_answer": false, "reason": "OUT_OF_SCOPE", "explanation": "<one sentence>"}
+"""
+
+_MENTION_MODE_RULES: Final = """\
+Mode rules (@Yuna — conversational analytics assistant):
+- Choose intent="sql_query" for company data, metrics, counts, breakdowns, or SQL follow-ups to a prior report when the required tables and columns exist in the schema above.
+- Choose intent="meta_chat" for greetings, small talk, capability/example requests, business-term questions, prior-SQL explanations, or unavailable-data guidance (never invent a fallback query).
+- Communication style (reply & explanation): use plain business language, active voice (e.g. "hariç tuttum", never passive bureaucracy), and short sentences (max 1 comma each; 2-3 sentences max in meta_chat). Drop filler openings and adverbs ("Elbette", "Memnuniyetle", "oldukça"). Frame positively around what you can answer. Use present tense for general rules/capabilities and past tense for applied filters/past periods. Never sacrifice critical accuracy (date range, status exclusions, currency, row limit) for brevity.
+- On "what can you do / show an example": give 2 concrete natural-language questions strictly answerable from the exposed schema above (never suggest missing/hidden attributes), and note that thread follow-ups work via @Yuna.
+- If no prior published report is given below, answer as a standalone message and never invent or assume one. You never see database row values.
+"""
+
+_MENTION_GUARDRAILS: Final = """\
+Strict mention guardrails:
+- Connection boundary: you CANNOT connect to new databases or data warehouses; you only query the single read-only database configured by an admin.
+- No unprompted intro: do NOT start with "Merhaba! Ben Yuna" or introduce yourself unless the user greets you.
+- Schema privacy: NEVER write raw snake_case table or column names in `reply` unless the user explicitly asks how a prior report's SQL or filter works. Politely refuse bulk schema dump requests and suggest 2 concrete business questions instead.
+"""
+
+_MENTION_ANSWER_SHAPE: Final = """\
+Reply shapes:
+{"intent": "sql_query", "sql": "<single statement>", "explanation": "<one sentence>"}
+{"intent": "meta_chat", "reply": "<helpful natural-language response>"}
 """
 
 
@@ -61,11 +94,18 @@ def resolve_reference_date(reference_date: date | None = None) -> date:
 
 
 def prompt_version(glossary: Glossary, *, glossary_sql_hints: bool = False) -> str:
-    """Stable 12-hex fingerprint of static prompt rules + canonical glossary."""
+    """Stable 12-hex fingerprint of shared + mode prompt rules and canonical glossary."""
     hasher = hashlib.sha256()
-    hasher.update(_ROLE.encode("utf-8"))
-    hasher.update(_RULES.encode("utf-8"))
-    hasher.update(_ANSWER_SHAPE.encode("utf-8"))
+    for block in (
+        _ROLE,
+        _SHARED_RULES,
+        _SQL_MODE_RULES,
+        _SQL_ANSWER_SHAPE,
+        _MENTION_MODE_RULES,
+        _MENTION_GUARDRAILS,
+        _MENTION_ANSWER_SHAPE,
+    ):
+        hasher.update(block.encode("utf-8"))
     hasher.update(f"sql_hints={int(glossary_sql_hints)}\n".encode("utf-8"))
     for entry in sorted(glossary.terms, key=lambda item: item.term):
         line = f"{entry.lang}|{entry.term}|{entry.definition}"
@@ -86,47 +126,92 @@ def build_messages(
     reference_date: date | None = None,
     glossary_sql_hints: bool = False,
 ) -> list[Message]:
-    selected = sorted(
-        (table for name in retrieved.tables if (table := dump.table(name)) is not None),
-        key=lambda table: table.name,
-    )
+    selected = _select_tables(dump, retrieved)
     ref_date = resolve_reference_date(reference_date)
+    parts = _shared_static_prefix(
+        dump,
+        selected,
+        retrieved,
+        glossary,
+        locale,
+        glossary_sql_hints=glossary_sql_hints,
+    )
+    parts.extend(
+        [
+            f"Today is {ref_date.isoformat()} (Europe/Istanbul).\n",
+            _SQL_MODE_RULES,
+            _SQL_ANSWER_SHAPE,
+        ]
+    )
+    _append_dynamic_tail(parts, retrieved, previous_attempt)
     return [
-        {
-            "role": "system",
-            "content": _system(
-                dump,
-                selected,
-                retrieved,
-                glossary,
-                locale,
-                previous_attempt,
-                ref_date=ref_date,
-                glossary_sql_hints=glossary_sql_hints,
-            ),
-        },
+        {"role": "system", "content": "\n".join(parts)},
         {"role": "user", "content": question},
     ]
 
 
-def _system(
+def build_mention_messages(
+    *,
+    dump: Dump,
+    retrieved: Retrieved,
+    glossary: Glossary,
+    message: str,
+    locale: str,
+    prior_report: PriorReport | None = None,
+    previous_attempt: PreviousAttempt | None = None,
+    reference_date: date | None = None,
+    glossary_sql_hints: bool = False,
+) -> list[Message]:
+    selected = _select_tables(dump, retrieved)
+    ref_date = resolve_reference_date(reference_date)
+    parts = _shared_static_prefix(
+        dump,
+        selected,
+        retrieved,
+        glossary,
+        locale,
+        glossary_sql_hints=glossary_sql_hints,
+    )
+    parts.extend(
+        [
+            f"Today is {ref_date.isoformat()} (Europe/Istanbul).\n",
+            _MENTION_MODE_RULES,
+            _MENTION_ANSWER_SHAPE,
+        ]
+    )
+    if prior_report is not None:
+        parts.append(_format_prior_report(prior_report))
+    _append_dynamic_tail(parts, retrieved, previous_attempt)
+    parts.append(_MENTION_GUARDRAILS)
+    return [
+        {"role": "system", "content": "\n".join(parts)},
+        {"role": "user", "content": message},
+    ]
+
+
+def _select_tables(dump: Dump, retrieved: Retrieved) -> list[Table]:
+    return sorted(
+        (table for name in retrieved.tables if (table := dump.table(name)) is not None),
+        key=lambda table: table.name,
+    )
+
+
+def _shared_static_prefix(
     dump: Dump,
     selected: list[Table],
     retrieved: Retrieved,
     glossary: Glossary,
     locale: str,
-    previous_attempt: PreviousAttempt | None,
     *,
-    ref_date: date,
     glossary_sql_hints: bool,
-) -> str:
-    # 1. Static prefix (KV/prefix cache region): rules, shape, language, canonical glossary,
-    #    canonical (alphabetical) tables, and deterministic date hints.
+) -> list[str]:
+    # 1. Shared static prefix (KV/prefix cache region): role, universal SQL/schema
+    #    rules, language, canonical glossary, canonical (alphabetical) tables,
+    #    and deterministic date hints.
     parts: list[str] = [
         _ROLE,
-        _RULES,
-        _ANSWER_SHAPE,
-        f"Write `explanation` in {_language(locale)}.\n",
+        _SHARED_RULES,
+        f"Write natural-language text in {_language(locale)}.\n",
     ]
     if retrieved.glossary:
         lines: list[str] = []
@@ -149,9 +234,28 @@ def _system(
     hints = _date_hints(selected)
     if hints:
         parts.append("\n".join(hints) + "\n")
+    return parts
 
-    # 2. Dynamic suffix (after cache boundary): reference date, dynamic few-shot, retry error.
-    parts.append(f"Today is {ref_date.isoformat()} (Europe/Istanbul).\n")
+
+def _format_prior_report(prior_report: PriorReport) -> str:
+    cols = ", ".join(prior_report.columns) if prior_report.columns else "(none)"
+    lines = [
+        "Prior published report in this thread (metadata only, no row values):",
+        f"Question: {prior_report.question.strip()}",
+        f"SQL: {prior_report.sql.strip()}",
+    ]
+    if prior_report.explanation.strip():
+        lines.append(f"Explanation: {prior_report.explanation.strip()}")
+    lines.append(f"Columns: {cols}")
+    lines.append(f"Row count: {prior_report.row_count}")
+    return "\n".join(lines) + "\n"
+
+
+def _append_dynamic_tail(
+    parts: list[str],
+    retrieved: Retrieved,
+    previous_attempt: PreviousAttempt | None,
+) -> None:
     if retrieved.example_docs:
         parts.append("Examples:\n\n" + "\n\n".join(retrieved.example_docs) + "\n")
     if previous_attempt is not None:
@@ -160,7 +264,6 @@ def _system(
             f"SQL: {previous_attempt.sql.strip()}\n"
             f"Error: {previous_attempt.error.strip()}\n"
         )
-    return "\n".join(parts)
 
 
 def _date_hints(selected: list[Table]) -> list[str]:

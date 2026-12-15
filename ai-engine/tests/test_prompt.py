@@ -9,10 +9,17 @@ from pathlib import Path
 import pytest
 
 from app.rag.glossary import load_glossary
-from app.rag.prompt import DEFAULT_LOCALE, LOCALE_NAMES, build_messages, prompt_version
+from app.rag.prompt import (
+    DEFAULT_LOCALE,
+    LOCALE_NAMES,
+    _SHARED_RULES,
+    build_mention_messages,
+    build_messages,
+    prompt_version,
+)
 from app.rag.retriever import Retrieved, retrieve
 from app.rag.schema import load_dump
-from app.schemas import PreviousAttempt
+from app.schemas import PreviousAttempt, PriorReport
 
 FIXTURES = Path(__file__).with_name("fixtures")
 HIDDEN_COLUMNS = ("city", "contact_email", "email", "national_id", "phone", "salary")
@@ -68,7 +75,7 @@ def test_hidden_columns_never_reach_the_prompt(dump, glossary, locale):
 
 @pytest.mark.parametrize(("locale", "language"), sorted(LOCALE_NAMES.items()))
 def test_locale_sets_explanation_language(dump, glossary, locale, language):
-    assert f"Write `explanation` in {language}." in system(dump, glossary, locale=locale)
+    assert f"Write natural-language text in {language}." in system(dump, glossary, locale=locale)
 
 
 def test_unknown_locale_falls_back_with_a_warning(dump, glossary, caplog):
@@ -102,12 +109,11 @@ def test_kv_cache_block_order_static_prefix_before_dynamic_suffix(dump, glossary
         previous_attempt=PreviousAttempt(sql="SELECT bad FROM orders", error="unknown column"),
     )
 
-    # Static prefix: rules -> answer shape -> language -> glossary -> alphabetical tables -> date hints
-    # Dynamic suffix: Today -> Examples -> Previous attempt
+    # Static prefix: shared rules -> language -> glossary -> alphabetical tables -> date hints
+    # Dynamic suffix: Today -> mode rules -> reply shapes -> Examples -> Previous attempt
     positions = [
         text.index("Rules:"),
-        text.index("Reply shapes:"),
-        text.index("Write `explanation` in Turkish."),
+        text.index("Write natural-language text in Turkish."),
         text.index("Turkish business terms:"),
         text.index("Schema: 3 of 4 tables."),
         text.index("customers —"),
@@ -115,10 +121,153 @@ def test_kv_cache_block_order_static_prefix_before_dynamic_suffix(dump, glossary
         text.index("orders —"),
         text.index("order_items has no date column; filter dates on orders."),
         text.index("Today is 2025-09-30 (Europe/Istanbul)."),
+        text.index("Mode rules (/query"),
+        text.index("Reply shapes:"),
         text.index("Examples:"),
         text.index("Previous attempt:"),
     ]
     assert positions == sorted(positions)
+
+
+def test_generate_and_mention_share_byte_identical_static_prefix(dump, glossary):
+    ret = _retrieved(
+        tables=["orders", "customers", "order_items"],
+        glossary=["aktif müşteri"],
+        examples=["ex_0001"],
+        example_docs=("Q: Kaç sipariş var?\nSQL:\nSELECT COUNT(*) FROM orders",),
+    )
+    gen_sys = build_messages(
+        dump=dump,
+        retrieved=ret,
+        glossary=glossary,
+        question="Toplam sipariş?",
+        locale="tr",
+        previous_attempt=None,
+        reference_date=date(2025, 9, 30),
+    )[0]["content"]
+    men_sys = build_mention_messages(
+        dump=dump,
+        retrieved=ret,
+        glossary=glossary,
+        message="Hangi tablolar var?",
+        locale="tr",
+        prior_report=PriorReport(
+            question="En çok satan 5 ürün?",
+            sql="SELECT id FROM orders LIMIT 5",
+            explanation="İlk 5 sipariş",
+            columns=["id"],
+            row_count=5,
+        ),
+        reference_date=date(2025, 9, 30),
+    )[0]["content"]
+
+    marker = "Today is "
+    gen_prefix = gen_sys[: gen_sys.index(marker)]
+    men_prefix = men_sys[: men_sys.index(marker)]
+    assert gen_prefix == men_prefix
+    assert len(gen_prefix) > 0
+
+
+def test_shared_prefix_has_zero_mode_rule_leakage(dump, glossary):
+    forbidden = (
+        "can_answer",
+        "OUT_OF_SCOPE",
+        "SCHEMA_MISSING",
+        "meta_chat",
+        "sql_query",
+        "intent",
+        "active voice",
+        "max 1 comma",
+        "Schema privacy",
+        "Connection boundary",
+        "No unprompted intro",
+        "Elbette",
+        "hariç tuttum",
+    )
+    for token in forbidden:
+        assert token not in _SHARED_RULES
+
+    gen_sys = system(dump, glossary, reference_date=date(2025, 9, 30))
+    prefix = gen_sys[: gen_sys.index("Today is ")]
+    for token in forbidden:
+        assert token not in prefix
+
+
+def test_prior_report_only_appears_in_dynamic_suffix(dump, glossary):
+    ret = _retrieved(tables=["orders", "customers"])
+    without = build_mention_messages(
+        dump=dump,
+        retrieved=ret,
+        glossary=glossary,
+        message="Kaç müşteri var?",
+        locale="tr",
+        prior_report=None,
+        reference_date=date(2025, 9, 30),
+    )[0]["content"]
+    with_prior = build_mention_messages(
+        dump=dump,
+        retrieved=ret,
+        glossary=glossary,
+        message="Bunu ilk 3 ile sınırla",
+        locale="tr",
+        prior_report=PriorReport(
+            question="En çok satan ürünler?",
+            sql="SELECT id FROM orders",
+            explanation="Siparişleri listeler.",
+            columns=["id"],
+            row_count=12,
+        ),
+        reference_date=date(2025, 9, 30),
+    )[0]["content"]
+
+    assert "Prior published report in this thread" not in without
+    assert without[: without.index("Today is ")] == with_prior[: with_prior.index("Today is ")]
+    assert with_prior.index("Today is ") < with_prior.index("Reply shapes:") < with_prior.index(
+        "Prior published report in this thread"
+    )
+    assert "Row count: 12" in with_prior
+    assert "Columns: id" in with_prior
+
+
+def test_mention_mode_rules_enforce_business_language_and_refuse_schema_dumps(dump, glossary):
+    men_sys = build_mention_messages(
+        dump=dump,
+        retrieved=_retrieved(),
+        glossary=glossary,
+        message="Neler yapabilirsin?",
+        locale="tr",
+        prior_report=PriorReport(
+            question="En çok satan ürünler?",
+            sql="SELECT id FROM orders",
+            explanation="Siparişler",
+            columns=["id"],
+            row_count=5,
+        ),
+        reference_date=date(2025, 9, 30),
+    )[0]["content"]
+    suffix = men_sys[men_sys.index("Today is ") :]
+    for expected in (
+        "Communication style (reply & explanation)",
+        "active voice",
+        "max 1 comma each; 2-3 sentences max in meta_chat",
+        "Drop filler openings and adverbs",
+        "Frame positively",
+        "Never sacrifice critical accuracy",
+        "Strict mention guardrails:",
+        "Connection boundary: you CANNOT connect to new databases or data warehouses",
+        'No unprompted intro: do NOT start with "Merhaba! Ben Yuna"',
+        "Schema privacy: NEVER write raw snake_case table or column names",
+        "Politely refuse bulk schema dump requests",
+        "give 2 concrete natural-language questions",
+        "thread follow-ups work via @Yuna",
+    ):
+        assert expected in suffix
+    # Guardrails must sit at the very end of the dynamic suffix for small-model recency.
+    assert suffix.index("Prior published report in this thread") < suffix.index("Strict mention guardrails:")
+
+    sql_sys = system(dump, glossary, reference_date=date(2025, 9, 30))
+    sql_suffix = sql_sys[sql_sys.index("Today is ") :]
+    assert "Style for explanation: write one short active-voice sentence" in sql_suffix
 
 
 def test_reference_date_defaults_to_istanbul_today(dump, glossary):

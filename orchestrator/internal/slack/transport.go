@@ -1,4 +1,4 @@
-// Package slack owns the Socket Mode transport and the /ask request path.
+// Package slack owns the Socket Mode transport and the /query request path.
 package slack
 
 import (

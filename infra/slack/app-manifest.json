@@ -1,7 +1,7 @@
 {
   "display_information": {
     "name": "yuna",
-    "description": "Ask the analytics schema in plain language"
+    "description": "Kanalda hızlı SQL için /query, sohbet ve thread içi takip soruları için @Yuna kullanın."
   },
   "features": {
     "bot_user": {
@@ -10,8 +10,8 @@
     },
     "slash_commands": [
       {
-        "command": "/ask",
-        "description": "Ask a question; get PostgreSQL back",
+        "command": "/query",
+        "description": "Kanalda salt okunur analitik SQL sorgusu çalıştır (thread içi takip için @Yuna kullan)",
         "usage_hint": "2025 Haziran'da en çok satan 5 ürün?",
         "should_escape": false
       }
@@ -19,10 +19,13 @@
   },
   "oauth_config": {
     "scopes": {
-      "bot": ["chat:write", "commands"]
+      "bot": ["chat:write", "commands", "app_mentions:read", "reactions:write"]
     }
   },
   "settings": {
+    "event_subscriptions": {
+      "bot_events": ["app_mention"]
+    },
     "interactivity": {
       "is_enabled": true
     },

@@ -11,13 +11,32 @@ import (
 )
 
 type NewRequest struct {
-	SlackUser string
-	Question  string
+	SlackUser      string
+	Question       string
+	ChannelID      string
+	ThreadTS       string
+	SourceSurface  string
+	ActorRole      string
+	PIIMaskedCount int
 }
 
 func (s *Store) Create(ctx context.Context, in NewRequest, now time.Time) (Request, error) {
 	if strings.TrimSpace(in.SlackUser) == "" || strings.TrimSpace(in.Question) == "" {
 		return Request{}, fmt.Errorf("%w: slack user and question are required", ErrInvalidArgument)
+	}
+	sourceSurface := strings.TrimSpace(in.SourceSurface)
+	if sourceSurface == "" {
+		sourceSurface = SourceSurfaceSlashQuery
+	}
+	if sourceSurface != SourceSurfaceSlashQuery && sourceSurface != SourceSurfaceMention {
+		return Request{}, fmt.Errorf("%w: invalid source surface %q", ErrInvalidArgument, sourceSurface)
+	}
+	actorRole := strings.TrimSpace(in.ActorRole)
+	if actorRole == "" {
+		actorRole = DefaultActorRole
+	}
+	if in.PIIMaskedCount < 0 {
+		return Request{}, fmt.Errorf("%w: pii masked count must be non-negative", ErrInvalidArgument)
 	}
 
 	id, err := newID()
@@ -26,17 +45,28 @@ func (s *Store) Create(ctx context.Context, in NewRequest, now time.Time) (Reque
 	}
 	now = utc(now)
 	req := Request{
-		ID:        id,
-		SlackUser: in.SlackUser,
-		Question:  in.Question,
-		Status:    StatusGenerating,
-		CreatedAt: now,
+		ID:             id,
+		SlackUser:      in.SlackUser,
+		Question:       in.Question,
+		Status:         StatusGenerating,
+		ChannelID:      in.ChannelID,
+		ThreadTS:       in.ThreadTS,
+		SourceSurface:  sourceSurface,
+		ActorRole:      actorRole,
+		PIIMaskedCount: in.PIIMaskedCount,
+		CreatedAt:      now,
 	}
 
 	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO requests (id, slack_user, question, status, tool, attempt, created_at)
-		VALUES (?, ?, ?, ?, ?, 0, ?)`,
-		req.ID, req.SlackUser, req.Question, string(req.Status), defaultTool, formatTime(now))
+		INSERT INTO requests (
+			id, slack_user, question, status, tool, attempt,
+			channel_id, thread_ts, source_surface, actor_role, pii_masked_count,
+			created_at
+		)
+		VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
+		req.ID, req.SlackUser, req.Question, string(req.Status), defaultTool,
+		req.ChannelID, req.ThreadTS, req.SourceSurface, req.ActorRole, req.PIIMaskedCount,
+		formatTime(now))
 	if err != nil {
 		return Request{}, fmt.Errorf("store: create request: %w", err)
 	}
@@ -466,7 +496,7 @@ func (s *Store) Get(ctx context.Context, id string) (Request, error) {
 	return req, nil
 }
 
-const requestColumns = `id, slack_user, question, status, artifact_json, args_hash, attempt, created_at, expires_at, decided_at`
+const requestColumns = `id, slack_user, question, status, artifact_json, args_hash, attempt, channel_id, thread_ts, source_surface, actor_role, pii_masked_count, created_at, expires_at, decided_at`
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -485,7 +515,9 @@ func scanRequest(row rowScanner) (Request, error) {
 
 	if err := row.Scan(
 		&req.ID, &req.SlackUser, &req.Question, &status, &artifactJSON,
-		&argsHash, &req.Attempt, &createdAt, &expiresAt, &decidedAt,
+		&argsHash, &req.Attempt,
+		&req.ChannelID, &req.ThreadTS, &req.SourceSurface, &req.ActorRole, &req.PIIMaskedCount,
+		&createdAt, &expiresAt, &decidedAt,
 	); err != nil {
 		return Request{}, err
 	}

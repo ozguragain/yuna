@@ -20,10 +20,18 @@ const (
 	StatusFailed          Status = "FAILED"
 )
 
+const (
+	SourceSurfaceSlashQuery = "slash_query"
+	SourceSurfaceMention    = "mention"
+	DefaultActorRole        = "member"
+)
+
 type Artifact struct {
-	Kind string `json:"kind"`
-	Tool string `json:"tool"`
-	SQL  string `json:"sql,omitempty"`
+	Kind        string   `json:"kind"`
+	Tool        string   `json:"tool"`
+	SQL         string   `json:"sql,omitempty"`
+	Tables      []string `json:"tables,omitempty"`
+	Explanation string   `json:"explanation,omitempty"`
 }
 
 func (a Artifact) Hash() string {
@@ -36,16 +44,21 @@ func (a Artifact) Hash() string {
 }
 
 type Request struct {
-	ID        string
-	SlackUser string
-	Question  string
-	Status    Status
-	Artifact  *Artifact
-	ArgsHash  string
-	Attempt   int
-	CreatedAt time.Time  // non-null
-	ExpiresAt *time.Time // nullable
-	DecidedAt *time.Time // nullable
+	ID             string
+	SlackUser      string
+	Question       string
+	Status         Status
+	Artifact       *Artifact
+	ArgsHash       string
+	Attempt        int
+	ChannelID      string
+	ThreadTS       string
+	SourceSurface  string
+	ActorRole      string
+	PIIMaskedCount int
+	CreatedAt      time.Time  // non-null
+	ExpiresAt      *time.Time // nullable
+	DecidedAt      *time.Time // nullable
 }
 
 type Execution struct {

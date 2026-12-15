@@ -116,6 +116,9 @@ def test_feedback_stores_approved_query_with_canonical_tables_and_fingerprint(
     assert meta["lang"] == "tr"
     assert meta["source"] == "postgres"
     assert meta["tool"] == "postgres.query"
+    assert meta["question"] == "2025 Haziran en çok satan 5 ürün?"
+    assert meta["request_id"] == "req_fb0001"
+    assert meta["created_at"]
     # `ai.` prefix stripped and canonical sorted table names stored.
     assert meta["tables"] == "order_items,orders,products"
     assert meta["schema_fingerprint"] == app.state.dump.fingerprint
@@ -425,4 +428,111 @@ def test_feedback_to_generate_learning_loop_and_fingerprint_isolation(
             assert "Examples:" not in fake_llm.calls[1][0]["content"]
     finally:
         get_settings.cache_clear()
+
+
+def test_list_and_delete_feedback_endpoints(client: TestClient, chroma_client):
+    app.state.chroma_client = chroma_client
+    app.state.embedder = _embed_by_key({})
+
+    # Auth required on both GET and DELETE.
+    assert client.get("/v1/feedback").status_code == 401
+    assert client.delete("/v1/feedback/ex_fb000000000001").status_code == 401
+
+    col = collection(chroma_client, "examples")
+    col.upsert(
+        ids=["ex_0002", "ex_0001"],
+        documents=[
+            "Q: Aktif müşteri sayısı?\nSQL:\nSELECT COUNT(*) FROM customers",
+            "Q: Toplam sipariş?\nSQL:\nSELECT COUNT(*) FROM orders",
+        ],
+        metadatas=[
+            {
+                "source": "postgres",
+                "origin": "seed",
+                "lang": "tr",
+                "tables": "customers",
+                "sql": "SELECT COUNT(*) FROM customers",
+            },
+            {
+                "source": "postgres",
+                "origin": "seed",
+                "lang": "tr",
+                "tables": "orders",
+                "sql": "SELECT COUNT(*) FROM orders",
+            },
+        ],
+        embeddings=[_unit_vec(10), _unit_vec(11)],
+    )
+
+    # Create two feedback entries via POST /v1/feedback so created_at/request_id/question are set.
+    r1 = client.post(
+        "/v1/feedback",
+        headers=AUTH,
+        json=_feedback_payload(
+            request_id="req_fb0101",
+            question="2025 Haziran en çok satan 5 ürün?",
+        ),
+    )
+    r2 = client.post(
+        "/v1/feedback",
+        headers=AUTH,
+        json=_feedback_payload(
+            request_id="req_fb0102",
+            question="İstanbul müşterilerinin toplam siparişi?",
+            sql="SELECT COUNT(*) FROM orders",
+        ),
+    )
+    assert r1.status_code == 200 and r2.status_code == 200
+    fb1_id = r1.json()["example_id"]
+    fb2_id = r2.json()["example_id"]
+
+    # GET origin=all: returns all 4 items, dated feedback items ordered by created_at then seed by id.
+    all_res = client.get("/v1/feedback", headers=AUTH)
+    assert all_res.status_code == 200
+    all_body = all_res.json()
+    assert all_body["total"] == 4
+    assert [it["example_id"] for it in all_body["items"]] == [fb1_id, fb2_id, "ex_0001", "ex_0002"]
+
+    fb1_item = all_body["items"][0]
+    assert fb1_item["origin"] == "feedback"
+    assert fb1_item["request_id"] == "req_fb0101"
+    assert fb1_item["question"] == "2025 Haziran en çok satan 5 ürün?"
+    assert fb1_item["tables"] == ["order_items", "orders", "products"]
+    assert fb1_item["created_at"]
+
+    seed1_item = all_body["items"][2]
+    assert seed1_item["origin"] == "seed"
+    assert seed1_item["question"] == "Toplam sipariş?"
+    assert seed1_item["tables"] == ["orders"]
+
+    # GET origin=seed & origin=feedback filters.
+    seed_res = client.get("/v1/feedback?origin=seed", headers=AUTH)
+    assert seed_res.status_code == 200
+    assert [it["example_id"] for it in seed_res.json()["items"]] == ["ex_0001", "ex_0002"]
+
+    fb_res = client.get("/v1/feedback?origin=feedback", headers=AUTH)
+    assert fb_res.status_code == 200
+    assert [it["example_id"] for it in fb_res.json()["items"]] == [fb1_id, fb2_id]
+
+    # Invalid origin rejected with 422 INVALID_REQUEST.
+    bad_origin = client.get("/v1/feedback?origin=bogus", headers=AUTH)
+    assert bad_origin.status_code == 422
+    assert bad_origin.json()["error"]["code"] == "INVALID_REQUEST"
+
+    # DELETE seed example is forbidden (422 INVALID_REQUEST) and leaves seed intact.
+    del_seed = client.delete("/v1/feedback/ex_0001", headers=AUTH)
+    assert del_seed.status_code == 422
+    assert del_seed.json()["error"]["code"] == "INVALID_REQUEST"
+    assert len(col.get(ids=["ex_0001"])["ids"]) == 1
+
+    # DELETE feedback example succeeds (200) and removes it.
+    del_fb = client.delete(f"/v1/feedback/{fb1_id}", headers=AUTH)
+    assert del_fb.status_code == 200
+    assert del_fb.json() == {"deleted": True, "example_id": fb1_id}
+    assert col.get(ids=[fb1_id])["ids"] == []
+
+    # DELETE missing example returns 404 NOT_FOUND.
+    del_missing = client.delete(f"/v1/feedback/{fb1_id}", headers=AUTH)
+    assert del_missing.status_code == 404
+    assert del_missing.json()["error"]["code"] == "NOT_FOUND"
 

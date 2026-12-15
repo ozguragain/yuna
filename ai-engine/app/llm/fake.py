@@ -13,9 +13,13 @@ from typing import Any, Final, Literal
 
 from app.llm.base import Completion, LLMError, LLMSettings, Message, Provider
 
-# Valid per the answer contract, so a demo run needs no fixtures.
+# Valid per the answer contracts, so a demo run needs no fixtures.
 DEFAULT_ANSWER: Final = (
     '{"can_answer": true, "sql": "SELECT 1 AS ok", '
+    '"explanation": "fake mode: no fixture matched"}'
+)
+DEFAULT_MENTION_ANSWER: Final = (
+    '{"intent": "sql_query", "sql": "SELECT 1 AS ok", '
     '"explanation": "fake mode: no fixture matched"}'
 )
 
@@ -83,7 +87,16 @@ class FakeClient:
                 raise RuntimeError(f"no fixture for question: {question[:80]!r}")
             return self._replay[question]
 
+        if _is_mention_prompt(messages):
+            return DEFAULT_MENTION_ANSWER
         return DEFAULT_ANSWER
+
+
+def _is_mention_prompt(messages: list[Message]) -> bool:
+    for message in messages:
+        if message["role"] == "system" and "Mode rules (@Yuna" in message["content"]:
+            return True
+    return False
 
 
 def _last_user(messages: list[Message]) -> str:

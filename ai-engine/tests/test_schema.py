@@ -115,3 +115,23 @@ def test_boot_fails_when_the_dump_is_missing(
                 pass
     finally:
         get_settings.cache_clear()
+
+
+def test_wire_contract_week8_error_codes_and_defaults() -> None:
+    from app.schemas import ERROR_STATUS, GenerateResponse, ModelInfo, UserContext
+
+    assert ERROR_STATUS["OUT_OF_SCOPE"] == 422
+    assert ERROR_STATUS["NOT_FOUND"] == 404
+
+    ctx = UserContext()
+    assert ctx.locale == "tr"
+    assert ctx.role == "member"
+    assert UserContext(role="analyst").role == "analyst"
+
+    resp = GenerateResponse(
+        request_id="req_123456",
+        sql="SELECT 1",
+        model=ModelInfo(provider="fake", name="fake"),
+        latency_ms=1,
+    )
+    assert resp.sql_tables == []
