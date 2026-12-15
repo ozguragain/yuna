@@ -22,6 +22,19 @@ services:
 
   chromadb:
     image: chromadb/chroma:1.5.9
+    # Hardening (CVE-2026-45829/45833 have no upstream patch): no host port, no egress
+    # (internal-only network shared with ai-engine), non-root, read-only rootfs.
+    # One-time volume prep: chown -R 10001:10001 on chroma-data (see README).
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    networks:
+      - chroma-internal
     environment:
       IS_PERSISTENT: "TRUE"
       ANONYMIZED_TELEMETRY: "FALSE"
@@ -84,6 +97,9 @@ services:
       retries: 6
       start_period: 10s
     init: true
+    networks:
+      - default
+      - chroma-internal
 
   orchestrator:
     build:
@@ -118,6 +134,10 @@ services:
       retries: 6
       start_period: 5s
     init: true
+
+networks:
+  chroma-internal:
+    internal: true
 
 volumes:
   pgdata:
