@@ -1,7 +1,7 @@
 # Week 9 Evaluation Matrix — Yönlendirme Sınırı, Tanısal Same-SQL Guard, Sayısal Sadakat ve Prompt-Injection Red-Team
 
 **Ölçüm tarihi:** 2026-12-16  
-**Model & Ortam:** `nvidia/nemotron-3.5-lightning-30b-a3b` (`LLM_MODE=external_api`, NVIDIA NIM), `RETRIEVAL_MODE=full`, `ALLOW_EXTERNAL_RESULT_ANALYSIS=true` *(yalnızca fixture eval koşumu için geçici açıldı; koşum sonrası varsayılan `false` değerine döndürülüp `403 ANALYSIS_EXTERNAL_DISABLED` doğrulandı)*, `INLINE_MAX_TOKENS=256`, `DEEP_MAX_TOKENS=600`, 14 tablo (`schema_fingerprint=sha256:0009d553cb73b39de9d7fbb96edd15a45a34032230883824c19ca6c3b1ee2d7b`).  
+**Model & Ortam:** `nvidia/nemotron-3.5-super-vl-120b-a12b` (`LLM_MODE=external_api`, NVIDIA NIM), `RETRIEVAL_MODE=full`, `ALLOW_EXTERNAL_RESULT_ANALYSIS=true` *(yalnızca fixture eval koşumu için geçici açıldı; koşum sonrası varsayılan `false` değerine döndürülüp `403 ANALYSIS_EXTERNAL_DISABLED` doğrulandı)*, `INLINE_MAX_TOKENS=256`, `DEEP_MAX_TOKENS=600`, 14 tablo (`schema_fingerprint=sha256:0009d553cb73b39de9d7fbb96edd15a45a34032230883824c19ca6c3b1ee2d7b`).  
 **Koşum artefaktı:** [eval/runs/week9_analyze_eval.json](file:///Users/oz/yuna/eval/runs/week9_analyze_eval.json) · **Veri seti:** [eval/analyze_cases.yaml](file:///Users/oz/yuna/eval/analyze_cases.yaml) · **Koşucu:** [eval/run_analyze_eval.py](file:///Users/oz/yuna/eval/run_analyze_eval.py). Python veritabanına hiç bağlanmadı.
 
 ---
