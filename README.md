@@ -10,7 +10,7 @@ keeps the fixture and `ai_readonly` enforces the column boundary.
 | --- | --- | --- |
 | `postgres` | `postgres:16-alpine` | Fixture database; schema and seed are applied by `make db-rebuild` |
 | `chromadb` | `chromadb/chroma:1.5.9` | Schema retrieval store (`ddl`, `glossary`, `examples`) |
-| `ai-engine` | `ai-engine/Dockerfile` (`python:3.12-slim`) | FastAPI service: `/healthz`, `POST /v1/sql/generate`, `POST /v1/mention`, and `GET`/`POST`/`DELETE /v1/feedback` |
+| `ai-engine` | `ai-engine/Dockerfile` (`python:3.12-slim`) | FastAPI service: `/healthz`, `POST /v1/sql/generate`, `POST /v1/mention`, `POST /v1/analyze`, and `GET`/`POST`/`DELETE /v1/feedback` |
 | `orchestrator` | `orchestrator/Dockerfile` | Go service: SQLite store, AI client, read-only PostgreSQL executor (`dbexec`), two-connection Slack Socket Mode HITL handler, and `/healthz` |
 
 Only PostgreSQL binds a loopback host port (`127.0.0.1:${PG_HOST_PORT:-5433}:5432`)
@@ -336,6 +336,13 @@ engine degrades to `canonical_full` (preserving the local glossary,
 `503 RETRIEVAL_UNAVAILABLE` rather than overflowing context. A contradictory or
 stale-fingerprint index fails fast at boot.
 
+### Result analysis, auto inline insights & Zero-Egress fallback (`POST /v1/analyze`)
+
+- Every approved query computes deterministic Go statistics (`orchestrator/internal/stats`: sum, mean, median, min/max, pre-computed Top-N percentage shares, period deltas, and OLS trend) and renders a clean 3-layer report card (**1–2 sentence insight headline → `TableBlock` → single gray `context` footer**; raw SQL stays in the HITL approval card and `audit`/`published_reports`).
+- **Dual-sided Zero-Egress gate:** When `LLM_MODE=external_api` and `ALLOW_EXTERNAL_RESULT_ANALYSIS=false` (default), Go makes **0 HTTP calls** to `/v1/analyze` and renders its deterministic local summary (`🔒 Yerel özet`); direct calls to `POST /v1/analyze` fail closed with `403 ANALYSIS_EXTERNAL_DISABLED` (surfaced via `GET /healthz` `result_analysis_enabled`).
+- When enabled (`LLM_MODE=self_hosted` or explicit fixture opt-in `ALLOW_EXTERNAL_RESULT_ANALYSIS=true`), `POST /v1/analyze` runs with a DDL-free `<UNTRUSTED_TABLE_DATA>` prompt (`mode="inline"` `max_tokens=256` within `INLINE_ANALYZE_TIMEOUT=8s`; `mode="deep"` `max_tokens=600`), Slack broadcast mention escaping, and `numeric_guard` (`app/fidelity.py`) verifying numbers against Go stats + visible rows.
+- Published channel/thread results (never ephemeral `"Sadece Bana Göster"` results) are cached in RAM only (`orchestrator/internal/resultcache`, `RESULT_CACHE_TTL=30m`, max `RESULT_CACHE_MAX_ROWS=50`) alongside lightweight `@Yuna`-only `thread_turns` keyed by `(channel_id, thread_ts)`. Unambiguous follow-up summaries take Go's negative-guarded Fast-Path (0 extra `/v1/mention` roundtrips); diagnostic `"why"` mentions use AST `is_same_sql` 1× retry (with an explicit refresh exemption for `"tekrar çalıştır"`/`"yenile"`).
+
 ### Evaluation
 
 `make eval` runs [eval/run_eval.py](eval/run_eval.py) over the 50-question
@@ -350,7 +357,10 @@ sibling-paraphrase learning loop, live `/v1/feedback` gate, and retry thinking
 escalation measurements (`cmd/ask -retry`) live in
 [eval/matrix_week7.md](eval/matrix_week7.md); Week 8 prompt refactor regression,
 `OUT_OF_SCOPE` calibration, `@Yuna` intent/follow-up matrix, and live feedback
-CRUD verification live in [eval/matrix_week8.md](eval/matrix_week8.md).
+CRUD verification live in [eval/matrix_week8.md](eval/matrix_week8.md); Week 9
+routing boundary, diagnostic same-SQL guard, numerical fidelity (`inline`/`deep`),
+and prompt-injection red-team measurements live in
+[eval/matrix_week9.md](eval/matrix_week9.md).
 
 `make check-dump` fails when `data/schema_dump.json` drifts from the views in
 `infra/postgres/03_ai_views.sql` (pass `--overlay infra/postgres/05_holding_overlay.sql`

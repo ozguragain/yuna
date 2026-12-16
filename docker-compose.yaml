@@ -76,6 +76,7 @@ services:
       REFERENCE_DATE: ${REFERENCE_DATE:-}
       SQL_GUARD_IDENTIFIERS: ${SQL_GUARD_IDENTIFIERS:-enforce}
       ALLOW_VOLATILE_TIME_FUNCS: ${ALLOW_VOLATILE_TIME_FUNCS:-false}
+      ALLOW_EXTERNAL_RESULT_ANALYSIS: ${ALLOW_EXTERNAL_RESULT_ANALYSIS:-false}
       AI_INTERNAL_TOKEN: ${AI_INTERNAL_TOKEN:?gerekli}
       TZ: Europe/Istanbul
     # Fixtures are eval artefacts, not image content: dev-only read-only mount.
@@ -119,6 +120,12 @@ services:
       QUERY_TIMEOUT: ${QUERY_TIMEOUT:-20s}
       QUERY_MAX_ROWS: ${QUERY_MAX_ROWS:-100}
       PII_MASK_MODE: ${PII_MASK_MODE:-redact}
+      LLM_MODE: ${LLM_MODE:-self_hosted}
+      ALLOW_EXTERNAL_RESULT_ANALYSIS: ${ALLOW_EXTERNAL_RESULT_ANALYSIS:-false}
+      RESULT_CACHE_TTL: ${RESULT_CACHE_TTL:-30m}
+      RESULT_CACHE_MAX_ROWS: ${RESULT_CACHE_MAX_ROWS:-50}
+      RESULT_CACHE_MAX_ENTRIES: ${RESULT_CACHE_MAX_ENTRIES:-256}
+      INLINE_ANALYZE_TIMEOUT: ${INLINE_ANALYZE_TIMEOUT:-8s}
       TZ: Europe/Istanbul
     volumes:
       - orchestrator-state:/var/lib/orchestrator
