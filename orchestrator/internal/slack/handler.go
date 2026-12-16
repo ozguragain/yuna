@@ -922,16 +922,21 @@ func (h *Handler) handleApprove(
 	summary := stats.Compute(res.Columns, visibleForStats, res.RowCount, res.Truncated || len(res.Rows) > cacheRowLimit)
 	insight, localInsightNote := h.buildInlineInsight(actionCtx, claimed, engineReqID, res, visibleForStats, summary)
 
+	// Start a fresh delivery context AFTER buildInlineInsight so an 8s inline
+	// analysis timeout never exhausts the 5s Slack delivery deadline.
+	deliverCtx, deliverCancel := context.WithTimeout(context.WithoutCancel(rootCtx), cleanupTimeout)
+	defer deliverCancel()
+
 	fallback := fmt.Sprintf("Sorgu tamamlandı: %d satır · %d ms · %s", res.RowCount, res.Duration.Milliseconds(), engineReqID)
 	target := "private"
 
 	if publishToChannel {
 		target = "channel"
-		postedTS, postErr := h.postResultToChannel(cleanupCtx, channelID, claimed, engineReqID, actorUserID, res, fallback, insight, localInsightNote)
+		postedTS, postErr := h.postResultToChannel(deliverCtx, channelID, claimed, engineReqID, actorUserID, res, fallback, insight, localInsightNote)
 		if postErr == nil {
 			if postedTS != "" {
 				now := h.now()
-				if _, serr := h.store.SavePublishedReport(cleanupCtx, store.NewPublishedReport{
+				if _, serr := h.store.SavePublishedReport(deliverCtx, store.NewPublishedReport{
 					RequestID:    claimed.ID,
 					ChannelID:    channelID,
 					RootThreadTS: claimed.ThreadTS,
@@ -976,18 +981,18 @@ func (h *Handler) handleApprove(
 			// Delete the ephemeral "Executing..." card ONLY AFTER chat.postMessage
 			// succeeds so a failed channel post never leaves the user with nothing.
 			if cb.ResponseURL != "" {
-				if derr := h.poster.DeleteResponse(cleanupCtx, cb.ResponseURL); derr != nil {
+				if derr := h.poster.DeleteResponse(deliverCtx, cb.ResponseURL); derr != nil {
 					log.Printf("slack delete ephemeral failed req_id=%s id=%s err=%v", engineReqID, claimed.ID, derr)
 				}
 			}
 		} else {
 			log.Printf("slack publish channel result failed req_id=%s id=%s channel=%s err=%v",
 				engineReqID, claimed.ID, channelID, postErr)
-			h.deliverPrivateResult(cleanupCtx, cb, channelID, messageTS, claimed, engineReqID, actorUserID, res, fallback, channelPublishFallbackNote(postErr), insight, localInsightNote)
+			h.deliverPrivateResult(deliverCtx, cb, channelID, messageTS, claimed, engineReqID, actorUserID, res, fallback, channelPublishFallbackNote(postErr), insight, localInsightNote)
 		}
 	} else {
 		// Private ("Sadece Bana Göster") never writes to published_reports, resultCache, or thread_turns.
-		h.deliverPrivateResult(cleanupCtx, cb, channelID, messageTS, claimed, engineReqID, actorUserID, res, fallback, "", insight, localInsightNote)
+		h.deliverPrivateResult(deliverCtx, cb, channelID, messageTS, claimed, engineReqID, actorUserID, res, fallback, "", insight, localInsightNote)
 	}
 
 	h.sendFeedback(rootCtx, ai.FeedbackRequest{
