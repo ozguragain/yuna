@@ -58,7 +58,12 @@ class Settings(BaseModel):
     reference_date: date | None = None
     sql_guard_identifiers: IdentifierMode = "enforce"
     allow_volatile_time_funcs: bool = False
+    allow_external_result_analysis: bool = False
     fake_fixtures: Path | None = None
+
+    @property
+    def result_analysis_enabled(self) -> bool:
+        return self.llm_mode in ("self_hosted", "fake") or self.allow_external_result_analysis
 
     @field_validator("ai_internal_token")
     @classmethod
@@ -120,6 +125,7 @@ class Settings(BaseModel):
                 IdentifierMode, _raw(source, "SQL_GUARD_IDENTIFIERS", "enforce").lower()
             ),
             allow_volatile_time_funcs=_flag(source, "ALLOW_VOLATILE_TIME_FUNCS", False),
+            allow_external_result_analysis=_flag(source, "ALLOW_EXTERNAL_RESULT_ANALYSIS", False),
             fake_fixtures=_path(source, "FAKE_FIXTURES"),
         )
 

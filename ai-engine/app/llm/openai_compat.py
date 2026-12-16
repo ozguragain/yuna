@@ -66,13 +66,14 @@ class OpenAICompatClient:
         timeout_s: float,
         thinking: Literal["off", "on"] | None = None,
         thinking_budget: int | None = None,
+        max_tokens: int | None = None,
     ) -> Completion:
         payload: dict[str, Any] = {
             "model": self._model,
             "messages": messages,
             "stream": False,
             "temperature": 0,
-            "max_tokens": self._max_tokens,
+            "max_tokens": max_tokens if max_tokens is not None else self._max_tokens,
         }
         if json_mode:
             payload["response_format"] = {"type": "json_object"}

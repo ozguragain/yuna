@@ -12,12 +12,14 @@ from pydantic import BaseModel, ConfigDict, Field
 
 Dialect = Literal["postgresql"]  # second dialect = widen this, not the handlers
 ArtifactKind = Literal["sql"]
-MentionIntent = Literal["sql_query", "meta_chat"]
+MentionIntent = Literal["sql_query", "meta_chat", "analyze_result"]
+AnalyzeMode = Literal["inline", "deep"]
 Verdict = Literal["approved", "rejected"]
 LLMMode = Literal["self_hosted", "external_api", "fake"]
 ErrorCode = Literal[
     "NO_RELEVANT_SCHEMA",
     "OUT_OF_SCOPE",
+    "ANALYSIS_EXTERNAL_DISABLED",
     "NOT_FOUND",
     "LLM_UNAVAILABLE",
     "LLM_TIMEOUT",
@@ -32,6 +34,7 @@ ErrorCode = Literal[
 ERROR_STATUS: Final[dict[str, int]] = {
     "NO_RELEVANT_SCHEMA": 422,
     "OUT_OF_SCOPE": 422,
+    "ANALYSIS_EXTERNAL_DISABLED": 403,
     "NOT_FOUND": 404,
     "LLM_UNAVAILABLE": 503,
     "LLM_TIMEOUT": 504,
@@ -125,6 +128,14 @@ class PriorReport(Wire):
     row_count: int = Field(ge=0)
 
 
+class ThreadTurn(Wire):
+    # Metadata-only @Yuna turn summary; row data must never cross this boundary.
+    speaker: Literal["user", "yuna"]
+    actor: Annotated[str, Field(max_length=32)] = ""
+    intent: Annotated[str, Field(max_length=32)] = ""
+    text: Annotated[str, Field(min_length=1, max_length=240)]
+
+
 class MentionRequest(Wire):
     request_id: RequestID
     message: Question
@@ -132,6 +143,7 @@ class MentionRequest(Wire):
     user_context: UserContext | None = None
     options: GenerateOptions = Field(default_factory=GenerateOptions)
     prior_report: PriorReport | None = None
+    thread_turns: list[ThreadTurn] = Field(default_factory=list, max_length=6)
     previous_attempt: PreviousAttempt | None = None
 
 
@@ -152,8 +164,94 @@ class MentionResponse(Wire):
     cached_tokens: int | None = Field(default=None, ge=0)
     cache_hit_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
     ast_retried: bool = False
+    same_sql_retry: bool = False
     retry_thinking: bool = False
     guard_unknown: int = Field(default=0, ge=0)
+    model: ModelInfo
+    latency_ms: int = Field(ge=0)
+
+
+class NumericColStats(Wire):
+    name: Annotated[str, Field(min_length=1, max_length=128)]
+    count: int = Field(ge=0)
+    non_null: int = Field(ge=0)
+    sum: float
+    mean: float
+    median: float
+    min: float
+    max: float
+
+
+class ShareItem(Wire):
+    rank: int = Field(ge=1)
+    label: Annotated[str, Field(max_length=200)]
+    value: float
+    share_pct: float
+
+
+class ShareGroup(Wire):
+    label_column: Annotated[str, Field(min_length=1, max_length=128)]
+    metric_column: Annotated[str, Field(min_length=1, max_length=128)]
+    basis: Literal["all_rows", "visible_rows"] = "all_rows"
+    total: float
+    top3_share_pct: float = 0.0
+    other_share_pct: float = 0.0
+    items: list[ShareItem] = Field(default_factory=list, max_length=10)
+
+
+class TimeSeriesStats(Wire):
+    time_column: Annotated[str, Field(min_length=1, max_length=128)]
+    metric_column: Annotated[str, Field(min_length=1, max_length=128)]
+    period_count: int = Field(ge=2)
+    first_period: str
+    first_value: float
+    prev_period: str = ""
+    prev_value: float = 0.0
+    last_period: str
+    last_value: float
+    overall_delta: float
+    overall_pct_change: float | None = None
+    latest_delta: float
+    latest_pct_change: float | None = None
+    slope_per_period: float
+    direction: Literal["up", "down", "flat"]
+
+
+class ResultStats(Wire):
+    row_count: int = Field(ge=0)
+    visible_rows: int = Field(ge=0)
+    truncated: bool = False
+    numeric_columns: list[NumericColStats] = Field(default_factory=list)
+    top_shares: list[ShareGroup] = Field(default_factory=list)
+    time_series: list[TimeSeriesStats] = Field(default_factory=list)
+
+
+class AnalyzeRequest(Wire):
+    request_id: RequestID
+    mode: AnalyzeMode = "deep"
+    question: Question
+    report_question: Question
+    sql: SQLText
+    columns: list[str] = Field(default_factory=list, max_length=50)
+    rows: list[list[str]] = Field(default_factory=list, max_length=50)
+    row_count: int = Field(ge=0)
+    truncated: bool = False
+    stats: ResultStats
+    user_context: UserContext | None = None
+
+
+class AnalyzeResponse(Wire):
+    request_id: RequestID
+    mode: AnalyzeMode
+    summary: Annotated[str, Field(max_length=2000)]
+    highlights: list[str] = Field(default_factory=list, max_length=5)
+    caveats: list[str] = Field(default_factory=list, max_length=5)
+    fidelity_ok: bool
+    fallback_required: bool = False
+    ungrounded_numbers: list[str] = Field(default_factory=list)
+    prompt_tokens: int | None = Field(default=None, ge=0)
+    cached_tokens: int | None = Field(default=None, ge=0)
+    cache_hit_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
     model: ModelInfo
     latency_ms: int = Field(ge=0)
 
@@ -223,3 +321,4 @@ class HealthResponse(Wire):
     dump_tables: int
     llm: Literal["up", "down"]
     llm_mode: LLMMode
+    result_analysis_enabled: bool = True

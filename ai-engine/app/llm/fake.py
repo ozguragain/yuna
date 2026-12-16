@@ -22,6 +22,9 @@ DEFAULT_MENTION_ANSWER: Final = (
     '{"intent": "sql_query", "sql": "SELECT 1 AS ok", '
     '"explanation": "fake mode: no fixture matched"}'
 )
+DEFAULT_ANALYZE_ANSWER: Final = (
+    '{"summary": "Fake mode analiz özeti.", "highlights": [], "caveats": []}'
+)
 
 
 class FakeClient:
@@ -46,16 +49,18 @@ class FakeClient:
         timeout_s: float,
         thinking: Literal["off", "on"] | None = None,
         thinking_budget: int | None = None,
+        max_tokens: int | None = None,
     ) -> Completion:
         with self._lock:
             self.calls.append(list(messages))
-            self.call_options.append(
-                {
-                    "json_mode": json_mode,
-                    "thinking": thinking,
-                    "thinking_budget": thinking_budget,
-                }
-            )
+            opts: dict[str, Any] = {
+                "json_mode": json_mode,
+                "thinking": thinking,
+                "thinking_budget": thinking_budget,
+            }
+            if max_tokens is not None:
+                opts["max_tokens"] = max_tokens
+            self.call_options.append(opts)
         result = self._step(messages)
         if isinstance(result, Completion):
             return result
@@ -87,9 +92,18 @@ class FakeClient:
                 raise RuntimeError(f"no fixture for question: {question[:80]!r}")
             return self._replay[question]
 
+        if _is_analyze_prompt(messages):
+            return DEFAULT_ANALYZE_ANSWER
         if _is_mention_prompt(messages):
             return DEFAULT_MENTION_ANSWER
         return DEFAULT_ANSWER
+
+
+def _is_analyze_prompt(messages: list[Message]) -> bool:
+    for message in messages:
+        if message["role"] == "system" and "<UNTRUSTED_TABLE_DATA>" in message["content"]:
+            return True
+    return False
 
 
 def _is_mention_prompt(messages: list[Message]) -> bool:

@@ -27,6 +27,7 @@ def test_reports_the_serving_client(client: TestClient) -> None:
         "dump_tables": len(DUMP.tables),
         "llm": "up",
         "llm_mode": "fake",
+        "result_analysis_enabled": True,
     }
 
 

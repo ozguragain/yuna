@@ -49,4 +49,5 @@ def healthz(request: Request) -> HealthResponse:
         dump_tables=len(request.app.state.dump.tables),
         llm=llm,
         llm_mode=request.app.state.llm.name,
+        result_analysis_enabled=settings.result_analysis_enabled,
     )
