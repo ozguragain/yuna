@@ -99,7 +99,7 @@ func FormatInlineSummary(s Summary) string {
 		)
 		if len(g.Items) >= 3 && g.Top3SharePct < 100 {
 			return fmt.Sprintf(
-				"%s İlk 3 öğe toplamın %%%s'ini oluşturuyor.",
+				"%s İlk 3 öğe toplamda %%%s paya sahip.",
 				sentence1, FormatTRNumber(g.Top3SharePct),
 			)
 		}
