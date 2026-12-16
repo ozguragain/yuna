@@ -390,3 +390,56 @@ func TestAnalyzeEphemeralIsolationAndCacheMissNeverRequeriesDB(t *testing.T) {
 		t.Fatalf("expected cache-miss message in threadTexts, got %+v", poster.threadTexts)
 	}
 }
+
+func TestInlineAnalyzeTimeoutStillDeliversFreshContextCard(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	st, _ := openTestStore(t)
+	req := seedPendingRequest(t, st, now)
+
+	ctxChecked := false
+	poster := &ctxCheckingPoster{
+		memPoster: &memPoster{},
+		onPost: func(ctx context.Context) error {
+			ctxChecked = true
+			return ctx.Err()
+		},
+	}
+	analyzer := &stubAnalyzer{
+		fn: func(ctx context.Context, _ ai.AnalyzeRequest) (ai.AnalyzeResponse, error) {
+			<-ctx.Done()
+			return ai.AnalyzeResponse{}, ctx.Err()
+		},
+	}
+	exec := &stubExecutor{execFn: func(context.Context, dbexec.Artifact) (dbexec.Result, error) { return sampleExecResult(), nil }}
+
+	h := NewHandler(st, &stubGenerator{}, poster, 30*time.Second)
+	h.now = func() time.Time { return now }
+	h.SetExecutor(exec, 20*time.Second)
+	h.SetAnalyzer(analyzer)
+	h.SetAnalysisPolicy("self_hosted", false, 50*time.Millisecond, 50)
+
+	fireApproveAction(h, "env_to1", ActionApproveChannel, req.ID, "U_ALICE")
+
+	if !ctxChecked {
+		t.Fatal("expected channel post after inline analyze timeout")
+	}
+	if len(poster.channelBlocks) != 1 {
+		t.Fatalf("expected 1 fallback channel card delivered, got %d", len(poster.channelBlocks))
+	}
+	raw := blocksJSON(t, poster.channelBlocks[0])
+	if !strings.Contains(raw, localInsightFallbackNote) {
+		t.Fatalf("expected local fallback note in card: %s", raw)
+	}
+}
+
+type ctxCheckingPoster struct {
+	*memPoster
+	onPost func(context.Context) error
+}
+
+func (p *ctxCheckingPoster) PostBlocksInThread(ctx context.Context, ch, ts, fb string, blocks ...slack.Block) (string, error) {
+	if err := p.onPost(ctx); err != nil {
+		return "", err
+	}
+	return p.memPoster.PostBlocksInThread(ctx, ch, ts, fb, blocks...)
+}
