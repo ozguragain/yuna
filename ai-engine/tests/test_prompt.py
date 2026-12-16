@@ -175,6 +175,7 @@ def test_shared_prefix_has_zero_mode_rule_leakage(dump, glossary):
         "SCHEMA_MISSING",
         "meta_chat",
         "sql_query",
+        "analyze_result",
         "intent",
         "active voice",
         "max 1 comma",

@@ -22,8 +22,8 @@ from app.rag.prompt import (
     resolve_reference_date,
 )
 from app.rag.retriever import RetrievalError, Retrieved, retrieve
-from app.schemas import ContextRefs, MentionRequest, MentionResponse, ModelInfo
-from app.sql_guard import Checked, GuardError, check_sql
+from app.schemas import ContextRefs, MentionIntent, MentionRequest, MentionResponse, ModelInfo
+from app.sql_guard import Checked, GuardError, check_sql, is_same_sql
 
 log = logging.getLogger(__name__)
 
@@ -41,6 +41,36 @@ _SAFE_SCHEMA_FALLBACK: Final[dict[str, str]] = {
         "'How many orders were placed this year?'"
     ),
 }
+
+_NO_PRIOR_ANALYZE_FALLBACK: Final[dict[str, str]] = {
+    "tr": (
+        "Bu thread'de yorumlayabileceğim yayınlanmış bir rapor bulunmuyor. "
+        "Önce `/query` veya `@Yuna` ile bir sorgu çalıştırıp paylaşabilirsin."
+    ),
+    "en": (
+        "There is no published report in this thread to analyze yet. "
+        "Run and share a query with `/query` or `@Yuna` first."
+    ),
+}
+
+_EXPLICIT_REFRESH_RE: Final = re.compile(
+    r"(?i)(?:"
+    r"\btekrar\s+çalıştır\b"
+    r"|\byeniden\s+çalıştır\b"
+    r"|\byenile\b"
+    r"|\bgüncelle\b"
+    r"|\btazele\b"
+    r"|\brefresh\b"
+    r"|\bre-?run\b"
+    r"|\brun\s+again\b"
+    r")"
+)
+
+
+def is_explicit_refresh(message: str) -> bool:
+    """Return True when the user explicitly asks to re-run/refresh the prior query."""
+    return bool(_EXPLICIT_REFRESH_RE.search(message or ""))
+
 
 router = APIRouter()
 
@@ -81,7 +111,7 @@ def _guard_meta_chat_schema_leak(
 
 @dataclass(frozen=True, slots=True)
 class _MentionAnswer:
-    intent: Literal["sql_query", "meta_chat"]
+    intent: MentionIntent
     sql: str | None
     explanation: str
     reply: str
@@ -146,6 +176,7 @@ def mention(
         message=body.message,
         locale=locale,
         prior_report=body.prior_report,
+        thread_turns=body.thread_turns,
         previous_attempt=body.previous_attempt,
         reference_date=ref_date,
         glossary_sql_hints=settings.glossary_sql_hints,
@@ -156,6 +187,7 @@ def mention(
     cached_tokens: int | None = None
     cache_hit_ratio: float | None = None
     ast_retried = False
+    same_sql_retry = False
     is_retry = body.previous_attempt is not None
     retry_thinking = bool(
         is_retry and settings.llm_thinking_on_retry and settings.llm_thinking != "on"
@@ -164,10 +196,16 @@ def mention(
     fields: dict[str, Any] = {
         "event": "mention",
         "request_id": body.request_id,
+        "analysis_mode": "none",
+        "llm_egress": settings.llm_mode == "external_api",
+        "numeric_guard_ok": True,
+        "fallback_reason": "none",
+        "same_sql_retry": False,
         "mode": client.name,
         "model": None,
         "intent": None,
         "has_prior_report": body.prior_report is not None,
+        "thread_turns_n": len(body.thread_turns),
         "latency_ms": None,
         "sql_len": 0,
         "reply_len": 0,
@@ -230,6 +268,77 @@ def mention(
 
     try:
         completion, answer = _call(messages)
+
+        if answer.intent == "analyze_result":
+            if is_retry:
+                raise ApiError(
+                    "INVALID_OUTPUT",
+                    "retry with previous_attempt must return sql_query",
+                    body.request_id,
+                )
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            fields["latency_ms"] = latency_ms
+            if body.prior_report is None:
+                lang = (locale or DEFAULT_LOCALE).lower().split("-")[0]
+                fallback_reply = _NO_PRIOR_ANALYZE_FALLBACK.get(
+                    lang, _NO_PRIOR_ANALYZE_FALLBACK["tr"]
+                )
+                fields["intent"] = "meta_chat"
+                fields["reply_len"] = len(fallback_reply)
+                return MentionResponse(
+                    request_id=body.request_id,
+                    intent="meta_chat",
+                    sql=None,
+                    sql_tables=[],
+                    explanation="",
+                    reply=fallback_reply,
+                    model=ModelInfo(provider=client.name, name=completion.model or "unknown"),
+                    context_refs=ContextRefs(
+                        tables=retrieved.tables,
+                        glossary=retrieved.glossary,
+                        examples=retrieved.examples,
+                    ),
+                    retrieval_fallback=retrieved.fallback,
+                    prompt_chars=len(messages[0]["content"]),
+                    prompt_version=p_version,
+                    reference_date=ref_date_str,
+                    min_distance=min_dist,
+                    prompt_tokens=prompt_tokens,
+                    cached_tokens=cached_tokens,
+                    cache_hit_ratio=cache_hit_ratio,
+                    ast_retried=False,
+                    same_sql_retry=False,
+                    retry_thinking=retry_thinking,
+                    guard_unknown=0,
+                    latency_ms=latency_ms,
+                )
+            return MentionResponse(
+                request_id=body.request_id,
+                intent="analyze_result",
+                sql=None,
+                sql_tables=[],
+                explanation="",
+                reply="",
+                model=ModelInfo(provider=client.name, name=completion.model or "unknown"),
+                context_refs=ContextRefs(
+                    tables=retrieved.tables,
+                    glossary=retrieved.glossary,
+                    examples=retrieved.examples,
+                ),
+                retrieval_fallback=retrieved.fallback,
+                prompt_chars=len(messages[0]["content"]),
+                prompt_version=p_version,
+                reference_date=ref_date_str,
+                min_distance=min_dist,
+                prompt_tokens=prompt_tokens,
+                cached_tokens=cached_tokens,
+                cache_hit_ratio=cache_hit_ratio,
+                ast_retried=False,
+                same_sql_retry=False,
+                retry_thinking=retry_thinking,
+                guard_unknown=0,
+                latency_ms=latency_ms,
+            )
 
         if answer.intent == "meta_chat":
             if is_retry:
@@ -307,6 +416,40 @@ def mention(
             except GuardError as retry_exc:
                 raise ApiError(retry_exc.code, retry_exc.message, body.request_id) from retry_exc
 
+        if (
+            body.prior_report is not None
+            and not is_retry
+            and not is_explicit_refresh(body.message)
+            and is_same_sql(checked.sql, body.prior_report.sql)
+        ):
+            same_sql_retry = True
+            fields["same_sql_retry"] = True
+            diag_messages: list[Message] = [
+                *messages,
+                {"role": "assistant", "content": completion.text},
+                {
+                    "role": "user",
+                    "content": (
+                        "The SQL you generated is identical to the prior published report. "
+                        "Do not repeat the same query; add a diagnostic breakdown or "
+                        "comparison metric (e.g. order count, average basket/unit price, "
+                        "cancellation/return rate, unique customers/products, or prior-period "
+                        "comparison) that answers the user's question, using the same sql_query JSON shape."
+                    ),
+                },
+            ]
+            completion, answer = _call(diag_messages)
+            if answer.intent != "sql_query":
+                raise ApiError(
+                    "INVALID_OUTPUT",
+                    "same-SQL diagnostic retry must return sql_query",
+                    body.request_id,
+                ) from None
+            try:
+                checked = _validate(answer.sql or "")
+            except GuardError as diag_exc:
+                raise ApiError(diag_exc.code, diag_exc.message, body.request_id) from diag_exc
+
         latency_ms = int((time.perf_counter() - started) * 1000)
         sql = checked.sql
         fields["latency_ms"] = latency_ms
@@ -335,6 +478,7 @@ def mention(
             cached_tokens=cached_tokens,
             cache_hit_ratio=cache_hit_ratio,
             ast_retried=ast_retried,
+            same_sql_retry=same_sql_retry,
             retry_thinking=retry_thinking,
             guard_unknown=len(checked.unknown),
             latency_ms=latency_ms,
@@ -361,8 +505,11 @@ def _parse_mention(text: str, request_id: str) -> _MentionAnswer:
         raise ApiError("INVALID_OUTPUT", "output is not a JSON object", request_id)
 
     intent = payload.get("intent")
-    if intent not in ("sql_query", "meta_chat"):
+    if intent not in ("sql_query", "meta_chat", "analyze_result"):
         raise ApiError("INVALID_OUTPUT", "output has invalid or missing intent", request_id)
+
+    if intent == "analyze_result":
+        return _MentionAnswer(intent="analyze_result", sql=None, explanation="", reply="")
 
     if intent == "meta_chat":
         reply = payload.get("reply")

@@ -338,3 +338,111 @@ def test_mention_schema_leak_shield_blocks_standalone_and_thread_dumps(
     assert res5.status_code == 200
     assert "order_items" not in res5.json()["reply"]
     assert "analiz edebilirim" in res5.json()["reply"]
+
+
+def test_is_same_sql_ast_normalization() -> None:
+    from app.sql_guard import is_same_sql
+
+    a = "SELECT id, status FROM orders WHERE status = 'paid' LIMIT 5;"
+    b = "  select   id, status  -- comment\n from orders where status = 'paid' limit 5 "
+    c = "SELECT status, COUNT(*) AS cnt FROM orders GROUP BY status"
+    assert is_same_sql(a, b) is True
+    assert is_same_sql(a, c) is False
+
+
+def test_mention_analyze_result_with_and_without_prior_report(
+    client: TestClient, script: Script
+) -> None:
+    # 1. With prior_report -> returns intent=analyze_result and sql=None.
+    script('{"intent": "analyze_result"}')
+    res = client.post(
+        "/v1/mention",
+        json={
+            "request_id": "req_an0001",
+            "message": "İlk 3 ürünün payını değerlendir",
+            "prior_report": PRIOR_REPORT,
+        },
+        headers=AUTH,
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["intent"] == "analyze_result"
+    assert body["sql"] is None
+
+    # 2. Without prior_report -> graceful meta_chat fallback (never analyze_result).
+    script('{"intent": "analyze_result"}')
+    res_no_prior = client.post(
+        "/v1/mention",
+        json={"request_id": "req_an0002", "message": "Bunu özetle"},
+        headers=AUTH,
+    )
+    assert res_no_prior.status_code == 200
+    assert res_no_prior.json()["intent"] == "meta_chat"
+    assert res_no_prior.json()["reply"]
+
+    # 3. On DB retry (previous_attempt) -> analyze_result is rejected with 502.
+    script('{"intent": "analyze_result"}')
+    res_retry = client.post(
+        "/v1/mention",
+        json={
+            "request_id": "req_an0003",
+            "message": "Bunu düzelt",
+            "prior_report": PRIOR_REPORT,
+            "previous_attempt": {"sql": "SELECT bad FROM orders", "error": "42703"},
+        },
+        headers=AUTH,
+    )
+    assert res_retry.status_code == 502
+
+
+def test_mention_same_sql_diagnostic_retry_and_explicit_refresh_exception(
+    client: TestClient, script: Script
+) -> None:
+    same_prior = {
+        "question": "Haziran siparişleri",
+        "sql": "SELECT id FROM orders LIMIT 5",
+        "explanation": "İlk 5 sipariş",
+        "columns": ["id"],
+        "row_count": 5,
+    }
+
+    # 1. Diagnostic question repeating prior SQL -> 1x diagnostic retry triggers.
+    fake_diag = script(
+        _sql_reply("select id from orders limit 5;"),
+        _sql_reply("SELECT order_date, COUNT(*) AS cnt FROM orders GROUP BY order_date"),
+    )
+    res = client.post(
+        "/v1/mention",
+        json={
+            "request_id": "req_diag01",
+            "message": "Haziran satışları neden düşük?",
+            "prior_report": same_prior,
+            "thread_turns": [
+                {"speaker": "yuna", "intent": "report_published", "text": "Haziran raporu yayınlandı."},
+                {"speaker": "user", "actor": "U_AHMET", "intent": "sql_query", "text": "Haziran siparişleri"},
+            ],
+        },
+        headers=AUTH,
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["same_sql_retry"] is True
+    assert "GROUP BY order_date" in body["sql"]
+    assert len(fake_diag.calls) == 2
+    assert "Recent @Yuna turns in this thread" in fake_diag.calls[0][0]["content"]
+    assert "U_AHMET" in fake_diag.calls[0][0]["content"]
+
+    # 2. Explicit refresh request -> same SQL is ALLOWED without retry!
+    fake_refresh = script(_sql_reply("SELECT id FROM orders LIMIT 5"))
+    res_ref = client.post(
+        "/v1/mention",
+        json={
+            "request_id": "req_ref001",
+            "message": "Bu raporu tekrar çalıştır",
+            "prior_report": same_prior,
+        },
+        headers=AUTH,
+    )
+    assert res_ref.status_code == 200
+    assert res_ref.json()["same_sql_retry"] is False
+    assert len(fake_refresh.calls) == 1

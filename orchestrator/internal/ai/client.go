@@ -14,6 +14,7 @@ import (
 	"net/url"
 
 	"github.com/ozguragain/yuna/orchestrator/internal/config"
+	"github.com/ozguragain/yuna/orchestrator/internal/stats"
 )
 
 // apiErrorMaxBody keeps a chatty upstream from filling the log line.
@@ -84,6 +85,14 @@ type PriorReport struct {
 	RowCount    int      `json:"row_count"`
 }
 
+// ThreadTurn mirrors ThreadTurn in ai-engine/app/schemas.py (metadata only, no rows).
+type ThreadTurn struct {
+	Speaker string `json:"speaker"`
+	Actor   string `json:"actor,omitempty"`
+	Intent  string `json:"intent,omitempty"`
+	Text    string `json:"text"`
+}
+
 // MentionRequest mirrors MentionRequest in ai-engine/app/schemas.py.
 type MentionRequest struct {
 	RequestID       string           `json:"request_id"`
@@ -91,6 +100,7 @@ type MentionRequest struct {
 	UserContext     *UserContext     `json:"user_context,omitempty"`
 	Options         Options          `json:"options,omitempty"`
 	PriorReport     *PriorReport     `json:"prior_report,omitempty"`
+	ThreadTurns     []ThreadTurn     `json:"thread_turns,omitempty"`
 	PreviousAttempt *PreviousAttempt `json:"previous_attempt,omitempty"`
 }
 
@@ -112,10 +122,43 @@ type MentionResponse struct {
 	CachedTokens      *int        `json:"cached_tokens,omitempty"`
 	CacheHitRatio     *float64    `json:"cache_hit_ratio,omitempty"`
 	ASTRetried        bool        `json:"ast_retried,omitempty"`
+	SameSQLRetry      bool        `json:"same_sql_retry,omitempty"`
 	RetryThinking     bool        `json:"retry_thinking,omitempty"`
 	GuardUnknown      int         `json:"guard_unknown,omitempty"`
 	Model             Model       `json:"model"`
 	LatencyMS         int         `json:"latency_ms"`
+}
+
+// AnalyzeRequest mirrors AnalyzeRequest in ai-engine/app/schemas.py.
+type AnalyzeRequest struct {
+	RequestID      string        `json:"request_id"`
+	Mode           string        `json:"mode"` // "inline" or "deep"
+	Question       string        `json:"question"`
+	ReportQuestion string        `json:"report_question"`
+	SQL            string        `json:"sql"`
+	Columns        []string      `json:"columns"`
+	Rows           [][]string    `json:"rows"`
+	RowCount       int           `json:"row_count"`
+	Truncated      bool          `json:"truncated"`
+	Stats          stats.Summary `json:"stats"`
+	UserContext    *UserContext  `json:"user_context,omitempty"`
+}
+
+// AnalyzeResponse mirrors AnalyzeResponse in ai-engine/app/schemas.py.
+type AnalyzeResponse struct {
+	RequestID         string   `json:"request_id"`
+	Mode              string   `json:"mode"`
+	Summary           string   `json:"summary"`
+	Highlights        []string `json:"highlights,omitempty"`
+	Caveats           []string `json:"caveats,omitempty"`
+	FidelityOK        bool     `json:"fidelity_ok"`
+	FallbackRequired  bool     `json:"fallback_required,omitempty"`
+	UngroundedNumbers []string `json:"ungrounded_numbers,omitempty"`
+	PromptTokens      *int     `json:"prompt_tokens,omitempty"`
+	CachedTokens      *int     `json:"cached_tokens,omitempty"`
+	CacheHitRatio     *float64 `json:"cache_hit_ratio,omitempty"`
+	Model             Model    `json:"model"`
+	LatencyMS         int      `json:"latency_ms"`
 }
 
 // Execution carries counts only; row values never cross the Go -> Python seam.
@@ -273,6 +316,45 @@ func (c *Client) Feedback(ctx context.Context, req FeedbackRequest) (FeedbackRes
 	var out FeedbackResponse
 	if err := json.NewDecoder(reply.Body).Decode(&out); err != nil {
 		return FeedbackResponse{}, fmt.Errorf("decode: %w", err)
+	}
+	return out, nil
+}
+
+// Analyze calls POST /v1/analyze to narrate a PII-redacted result table and
+// deterministic Go stats (gated by ALLOW_EXTERNAL_RESULT_ANALYSIS on both sides).
+func (c *Client) Analyze(ctx context.Context, req AnalyzeRequest) (AnalyzeResponse, error) {
+	if req.RequestID == "" {
+		req.RequestID = NewRequestID()
+	}
+	if req.Mode == "" {
+		req.Mode = "deep"
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		return AnalyzeResponse{}, fmt.Errorf("encode: %w", err)
+	}
+
+	endpoint := c.base.JoinPath("/v1/analyze")
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), bytes.NewReader(body))
+	if err != nil {
+		return AnalyzeResponse{}, fmt.Errorf("request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("X-Internal-Token", c.token.Reveal())
+	httpReq.Header.Set("X-Request-ID", req.RequestID)
+
+	reply, err := c.http.Do(httpReq)
+	if err != nil {
+		return AnalyzeResponse{}, fmt.Errorf("analyze: %w", err)
+	}
+	defer reply.Body.Close()
+
+	if reply.StatusCode != http.StatusOK {
+		return AnalyzeResponse{}, decodeError(reply)
+	}
+	var out AnalyzeResponse
+	if err := json.NewDecoder(reply.Body).Decode(&out); err != nil {
+		return AnalyzeResponse{}, fmt.Errorf("decode: %w", err)
 	}
 	return out, nil
 }

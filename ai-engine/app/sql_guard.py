@@ -406,3 +406,21 @@ def _strip_fence(raw: str) -> str:
     # Trailing semicolons are noise, not a second statement: sqlglot drops the empty
     # ones anyway, so stripping them keeps the returned text equal to what parsed.
     return text.strip().rstrip(";").rstrip()
+
+
+def _canonical_sql(raw: str) -> str:
+    cleaned = _strip_fence(raw)
+    if not cleaned:
+        return ""
+    try:
+        expr = sqlglot.parse_one(cleaned, read=DIALECT)
+    except ParseError:
+        return " ".join(cleaned.lower().split())
+    return expr.sql(dialect=DIALECT, normalize=True, comments=False).lower()
+
+
+def is_same_sql(sql_a: str, sql_b: str) -> bool:
+    """Return True when two PostgreSQL statements normalize to the same AST."""
+    ca = _canonical_sql(sql_a)
+    cb = _canonical_sql(sql_b)
+    return bool(ca) and ca == cb
