@@ -3,6 +3,7 @@ package slack
 import (
 	"bytes"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/ozguragain/yuna/orchestrator/internal/ai"
 	"github.com/ozguragain/yuna/orchestrator/internal/dbexec"
+	"github.com/ozguragain/yuna/orchestrator/internal/stats"
 	"github.com/ozguragain/yuna/orchestrator/internal/store"
 )
 
@@ -36,9 +38,17 @@ const (
 )
 
 type resultCardOptions struct {
-	ForceCodeTable bool
-	Private        bool
-	ChannelNote    string
+	ForceCodeTable   bool
+	Private          bool
+	ChannelNote      string
+	InsightSummary   string
+	LocalInsightNote string
+}
+
+var reSlackBroadcastMention = regexp.MustCompile(`(?i)<!(?:channel|here|everyone|subteam\^[^>]+)>`)
+
+func sanitizeSlackMentions(s string) string {
+	return reSlackBroadcastMention.ReplaceAllString(s, "[mention_blocked]")
 }
 
 type approvalCardOptions struct {
@@ -163,8 +173,9 @@ func executingCardBlocks(req store.Request, engineReqID, actorUserID string) []s
 	)
 }
 
-// resultCardBlocks renders the answer-first result card:
-// header -> question -> result table (or 0-row note) -> truncation/channel notes -> divider -> SQL -> metadata.
+// resultCardBlocks renders the clean 3-layer report card:
+// 1) 1-2 sentence active insight headline -> 2) clean TableBlock -> 3) single gray context footer.
+// Raw SQL is intentionally omitted (already reviewed in the HITL card and stored in audit/published_reports).
 func resultCardBlocks(
 	req store.Request,
 	engineReqID, actorUserID string,
@@ -173,14 +184,20 @@ func resultCardBlocks(
 	opts resultCardOptions,
 ) []slack.Block {
 	limit := clampTableRows(maxRows)
-	blocks := []slack.Block{
-		headerBlock("Sorgu Sonucu"),
-		questionSectionBlock(req.Question, ""),
+	headline := strings.TrimSpace(sanitizeSlackMentions(opts.InsightSummary))
+	if headline == "" {
+		if res.RowCount == 0 || len(res.Columns) == 0 {
+			headline = "_Bu kriterlere uyan kayıt bulunamadı._"
+		} else {
+			headline = fmt.Sprintf("*%s*", truncateRunes(strings.TrimSpace(req.Question), maxSectionRunes-4))
+		}
 	}
 
-	if res.RowCount == 0 || len(res.Columns) == 0 {
-		blocks = append(blocks, mrkdwnSection("_Sorgu 0 satır döndürdü._"))
-	} else {
+	blocks := []slack.Block{
+		mrkdwnSection(truncateRunes(headline, maxSectionRunes)),
+	}
+
+	if res.RowCount > 0 && len(res.Columns) > 0 {
 		shown := min(len(res.Rows), limit)
 		visibleRows := res.Rows[:shown]
 
@@ -203,23 +220,155 @@ func resultCardBlocks(
 		blocks = append(blocks, contextBlock(truncateRunes(note, maxSectionRunes)))
 	}
 
-	blocks = append(blocks, slack.NewDividerBlock())
-
-	if req.Artifact != nil && strings.TrimSpace(req.Artifact.SQL) != "" {
-		blocks = append(blocks, sqlSectionBlock(req.Artifact.SQL))
-	}
-
 	metaParts := []string{
 		fmt.Sprintf("%s sordu ve onayladı", formatActor(actorUserID)),
 		fmt.Sprintf("%d satır", res.RowCount),
 		fmt.Sprintf("%d ms", res.Duration.Milliseconds()),
 		fmt.Sprintf("`%s`", engineReqID),
 	}
+	if note := strings.TrimSpace(opts.LocalInsightNote); note != "" {
+		metaParts = append(metaParts, note)
+	}
 	if opts.Private {
 		metaParts = append(metaParts, "Geçici görünüm (yenilenince kaybolur)")
 	}
 	blocks = append(blocks, contextBlock(strings.Join(metaParts, " · ")))
 	return blocks
+}
+
+// analysisCardBlocks renders a deep @Yuna analysis reply in a thread.
+// When fidelityOK is false (1-2 minor mismatches), it appends a transparent warning
+// and Go's deterministic stats summary below the narrative.
+func analysisCardBlocks(
+	ares ai.AnalyzeResponse,
+	summary stats.Summary,
+	reqID string,
+) []slack.Block {
+	var body strings.Builder
+	body.WriteString(sanitizeSlackMentions(strings.TrimSpace(ares.Summary)))
+	if len(ares.Highlights) > 0 {
+		body.WriteString("\n")
+		for _, h := range ares.Highlights {
+			clean := sanitizeSlackMentions(strings.TrimSpace(h))
+			if clean != "" {
+				body.WriteString("\n• ")
+				body.WriteString(clean)
+			}
+		}
+	}
+	for _, c := range ares.Caveats {
+		clean := sanitizeSlackMentions(strings.TrimSpace(c))
+		if clean != "" {
+			body.WriteString("\n_")
+			body.WriteString(clean)
+			body.WriteString("_")
+		}
+	}
+
+	blocks := []slack.Block{
+		mrkdwnSection(truncateRunes(body.String(), maxSectionRunes)),
+	}
+
+	if !ares.FidelityOK {
+		blocks = append(blocks,
+			contextBlock("⚠️ Bazı yuvarlanmış veya türetilmiş sayılar kesin tablo özetiyle birebir eşleşmedi; kesin değerler aşağıdadır."),
+			mrkdwnSection(truncateRunes(formatDeterministicStatsBody(summary), maxSectionRunes)),
+		)
+	}
+
+	footer := fmt.Sprintf("Önbellekten analiz edildi · %d satır · %d ms · `%s`", summary.RowCount, ares.LatencyMS, reqID)
+	blocks = append(blocks, contextBlock(footer))
+	return blocks
+}
+
+// deterministicStatsCardBlocks renders the Zero-Egress local statistics card
+// (used when external LLM analysis is disabled or when LLM/fidelity fallback triggers).
+func deterministicStatsCardBlocks(summary stats.Summary, reqID, notice string) []slack.Block {
+	body := formatDeterministicStatsBody(summary)
+	blocks := []slack.Block{
+		mrkdwnSection(truncateRunes(body, maxSectionRunes)),
+	}
+	parts := []string{fmt.Sprintf("%d satır", summary.RowCount)}
+	if summary.Truncated {
+		parts = append(parts, fmt.Sprintf("ilk %d satır üzerinden", summary.VisibleRows))
+	}
+	if strings.TrimSpace(notice) != "" {
+		parts = append(parts, strings.TrimSpace(notice))
+	}
+	if reqID != "" {
+		parts = append(parts, fmt.Sprintf("`%s`", reqID))
+	}
+	blocks = append(blocks, contextBlock(strings.Join(parts, " · ")))
+	return blocks
+}
+
+func formatDeterministicStatsBody(s stats.Summary) string {
+	var b strings.Builder
+	b.WriteString(sanitizeSlackMentions(stats.FormatInlineSummary(s)))
+
+	if len(s.NumericColumns) > 0 {
+		b.WriteString("\n\n*Sayısal Özet*")
+		for i, nc := range s.NumericColumns {
+			if i >= 4 {
+				break
+			}
+			fmt.Fprintf(&b, "\n• `%s`: Toplam %s · Ort. %s · Medyan %s · Min–Max %s–%s",
+				nc.Name,
+				stats.FormatTRNumber(nc.Sum),
+				stats.FormatTRNumber(nc.Mean),
+				stats.FormatTRNumber(nc.Median),
+				stats.FormatTRNumber(nc.Min),
+				stats.FormatTRNumber(nc.Max),
+			)
+		}
+	}
+
+	if len(s.TopShares) > 0 && len(s.TopShares[0].Items) > 0 {
+		g := s.TopShares[0]
+		scope := ""
+		if g.Basis == "visible_rows" {
+			scope = " (görünen ilk satırlar)"
+		}
+		fmt.Fprintf(&b, "\n\n*Pay Dağılımı (`%s`)%s*", g.MetricColumn, scope)
+		for _, item := range g.Items {
+			fmt.Fprintf(&b, "\n%d. %s: %s (%%%s)",
+				item.Rank,
+				sanitizeSlackMentions(item.Label),
+				stats.FormatTRNumber(item.Value),
+				stats.FormatTRNumber(item.SharePct),
+			)
+		}
+	}
+
+	if len(s.TimeSeries) > 0 {
+		ts := s.TimeSeries[0]
+		arrow := "→"
+		switch ts.Direction {
+		case "up":
+			arrow = "▲"
+		case "down":
+			arrow = "▼"
+		}
+		pctStr := ""
+		if ts.OverallPctChange != nil {
+			sign := "+"
+			if *ts.OverallPctChange < 0 {
+				sign = ""
+			}
+			pctStr = fmt.Sprintf(" (%s%%%s)", sign, stats.FormatTRNumber(*ts.OverallPctChange))
+		}
+		fmt.Fprintf(&b, "\n\n*Trend (`%s`)*: %s %s → %s: %s → %s%s",
+			ts.MetricColumn,
+			arrow,
+			ts.FirstPeriod,
+			ts.LastPeriod,
+			stats.FormatTRNumber(ts.FirstValue),
+			stats.FormatTRNumber(ts.LastValue),
+			pctStr,
+		)
+	}
+
+	return b.String()
 }
 
 // rejectedCardBlocks replaces the ephemeral approval card when the requester rejects.

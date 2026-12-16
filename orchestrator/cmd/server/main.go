@@ -20,6 +20,7 @@ import (
 	"github.com/ozguragain/yuna/orchestrator/internal/ai"
 	"github.com/ozguragain/yuna/orchestrator/internal/config"
 	"github.com/ozguragain/yuna/orchestrator/internal/dbexec"
+	"github.com/ozguragain/yuna/orchestrator/internal/resultcache"
 	yunaslack "github.com/ozguragain/yuna/orchestrator/internal/slack"
 	"github.com/ozguragain/yuna/orchestrator/internal/store"
 )
@@ -129,9 +130,10 @@ func run(ctx context.Context, cfg config.Config, ready chan<- string) error {
 	}
 
 	var (
-		wg      sync.WaitGroup
-		conns   []*yunaslack.Conn
-		handler *yunaslack.Handler
+		wg          sync.WaitGroup
+		conns       []*yunaslack.Conn
+		handler     *yunaslack.Handler
+		resultCache = resultcache.New(cfg.Analysis.CacheTTL, cfg.Analysis.CacheMaxRows, cfg.Analysis.CacheMaxEntries)
 	)
 
 	if cfg.Slack.Enabled() {
@@ -143,6 +145,13 @@ func run(ctx context.Context, cfg config.Config, ready chan<- string) error {
 		handler = yunaslack.NewHandler(st, aiClient, sender, cfg.AI.Timeout)
 		handler.SetPIIMode(cfg.PII.Mode)
 		handler.SetMaxTableRows(cfg.Slack.MaxTableRows)
+		handler.SetResultCache(resultCache)
+		handler.SetAnalysisPolicy(
+			cfg.Analysis.LLMMode,
+			cfg.Analysis.AllowExternalResultAnalysis,
+			cfg.Analysis.InlineTimeout,
+			cfg.Analysis.CacheMaxRows,
+		)
 		if pgExec != nil {
 			handler.SetExecutor(pgExec, cfg.Query.Timeout)
 		}
@@ -161,7 +170,7 @@ func run(ctx context.Context, cfg config.Config, ready chan<- string) error {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		runMaintenance(runCtx, st, sweepInterval, pruneInterval, time.Now)
+		runMaintenance(runCtx, st, resultCache, sweepInterval, pruneInterval, time.Now)
 	}()
 
 	mux := http.NewServeMux()
@@ -290,7 +299,7 @@ func slackHealth(enabled bool, startedAt, now time.Time, snaps []yunaslack.Snaps
 
 // runMaintenance shares one ticker for expired request sweeps (every sweepEvery)
 // and 24h envelope pruning (every pruneEvery).
-func runMaintenance(ctx context.Context, st *store.Store, sweepEvery, pruneEvery time.Duration, nowFn func() time.Time) {
+func runMaintenance(ctx context.Context, st *store.Store, rc *resultcache.Cache, sweepEvery, pruneEvery time.Duration, nowFn func() time.Time) {
 	ticker := time.NewTicker(sweepEvery)
 	defer ticker.Stop()
 
@@ -305,6 +314,11 @@ func runMaintenance(ctx context.Context, st *store.Store, sweepEvery, pruneEvery
 				log.Printf("store sweep expired: %v", err)
 			} else if n > 0 {
 				log.Printf("store expired requests=%d", n)
+			}
+			if rc != nil {
+				if n := rc.Sweep(now); n > 0 {
+					log.Printf("resultcache swept expired=%d", n)
+				}
 			}
 			if now.Sub(lastPrune) >= pruneEvery {
 				if n, err := st.PruneEnvelopes(ctx, now.Add(-envelopeRetention)); err != nil && ctx.Err() == nil {

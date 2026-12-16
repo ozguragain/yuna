@@ -209,7 +209,7 @@ func TestRunMaintenanceSweepsAndPrunes(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		runMaintenance(ctx, st, 10*time.Millisecond, time.Hour, nowFn)
+		runMaintenance(ctx, st, nil, 10*time.Millisecond, time.Hour, nowFn)
 	}()
 
 	deadline := time.Now().Add(2 * time.Second)

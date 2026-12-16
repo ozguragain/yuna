@@ -150,7 +150,7 @@ func TestResultCardBlocksAnswerFirstTableAndLimits(t *testing.T) {
 			}
 		}
 		raw, _ := json.Marshal(blocks)
-		if !strings.Contains(string(raw), "0 satır döndürdü") {
+		if !strings.Contains(string(raw), "kayıt bulunamadı") {
 			t.Fatalf("missing zero-row notice: %s", string(raw))
 		}
 	})
@@ -182,8 +182,8 @@ func TestResultCardBlocksAnswerFirstTableAndLimits(t *testing.T) {
 		if tbl == nil {
 			t.Fatal("expected *slack.TableBlock")
 		}
-		if tableIdx >= sqlIdx || tableIdx < 0 || sqlIdx < 0 {
-			t.Fatalf("expected answer-first order (table before SQL), got tableIdx=%d sqlIdx=%d", tableIdx, sqlIdx)
+		if tableIdx != 1 || sqlIdx != -1 {
+			t.Fatalf("expected clean 3-layer card (insight -> table -> context, no raw SQL), got tableIdx=%d sqlIdx=%d", tableIdx, sqlIdx)
 		}
 		if tbl.BlockID != BlockResultTable+"_req_0123456789ab" {
 			t.Errorf("table block_id = %q, want unique per request", tbl.BlockID)

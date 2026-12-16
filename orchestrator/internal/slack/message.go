@@ -28,13 +28,16 @@ const (
 	maxDBDetailRunes = 300
 	reactionTimeout  = 2 * time.Second
 
-	emptyQuestionMessage   = "Soru yaz: `/query 2025'te en çok satan 5 ürün?`"
-	emptyMentionMessage    = "Merhaba! Şirket verilerini sorgulamak için soruyu `@Yuna` etiketinin yanına yazabilir ya da doğrudan `/query` komutunu kullanabilirsin."
-	outOfScopeMessage      = "Bu mesaj bir veritabanı sorgusu gibi görünmüyor. Şema hakkında soru sormak veya benimle sohbet etmek için `@Yuna` etiketini, veri sorgulamak için `/query` komutunu kullanabilirsin."
-	questionTooLongMessage = "Soru en fazla 500 karakter olabilir."
-	piiBlockedMessage      = "Soruda kişisel veri (PII) tespit edildi; güvenlik politikası gereği işlenmedi. Kişisel bilgileri çıkarıp tekrar dene."
-	queryTimeoutMessage    = "Sorgu zaman aşımına uğradı (15 sn sınırı). Tarih aralığını veya kapsamı daraltıp tekrar dene."
-	exampleQuestionHint    = `Örnek: "2025 Haziran'da en çok satan 5 ürün?"`
+	emptyQuestionMessage     = "Soru yaz: `/query 2025'te en çok satan 5 ürün?`"
+	emptyMentionMessage      = "Merhaba! Şirket verilerini sorgulamak için soruyu `@Yuna` etiketinin yanına yazabilir ya da doğrudan `/query` komutunu kullanabilirsin."
+	outOfScopeMessage        = "Bu mesaj bir veritabanı sorgusu gibi görünmüyor. Şema hakkında soru sormak veya benimle sohbet etmek için `@Yuna` etiketini, veri sorgulamak için `/query` komutunu kullanabilirsin."
+	questionTooLongMessage   = "Soru en fazla 500 karakter olabilir."
+	piiBlockedMessage        = "Soruda kişisel veri (PII) tespit edildi; güvenlik politikası gereği işlenmedi. Kişisel bilgileri çıkarıp tekrar dene."
+	queryTimeoutMessage      = "Sorgu zaman aşımına uğradı (15 sn sınırı). Tarih aralığını veya kapsamı daraltıp tekrar dene."
+	cacheMissMessage         = "Bu raporun sonuç verisi bellek süresi dolduğu veya servis yeniden başlatıldığı için temizlendi. Tekrar yorumlamam için raporu yeniden çalıştırabilirsin."
+	localInsightPrivacyNote  = "🔒 Yerel özet (harici LLM kapalı)"
+	localInsightFallbackNote = "Yerel deterministik özet"
+	exampleQuestionHint      = `Örnek: "2025 Haziran'da en çok satan 5 ürün?"`
 )
 
 // Poster sends and updates messages in a Slack channel, thread, and via response_url.

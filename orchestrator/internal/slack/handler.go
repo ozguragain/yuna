@@ -18,20 +18,23 @@ import (
 	"github.com/ozguragain/yuna/orchestrator/internal/ai"
 	"github.com/ozguragain/yuna/orchestrator/internal/dbexec"
 	"github.com/ozguragain/yuna/orchestrator/internal/redact"
+	"github.com/ozguragain/yuna/orchestrator/internal/resultcache"
+	"github.com/ozguragain/yuna/orchestrator/internal/stats"
 	"github.com/ozguragain/yuna/orchestrator/internal/store"
 )
 
 var mentionTagRe = regexp.MustCompile(`<@[A-Z0-9]+(?:\|[^>]+)?>`)
 
 const (
-	defaultAITimeout    = 120 * time.Second
-	defaultQueryTimeout = 20 * time.Second
-	workTimeoutSlack    = 5 * time.Second
-	maxWorkTimeout      = 245 * time.Second
-	cleanupTimeout      = 5 * time.Second
-	feedbackTimeout     = 5 * time.Second
-	approvalTTL         = 15 * time.Minute
-	maxQuestionRunes    = 500
+	defaultAITimeout     = 120 * time.Second
+	defaultQueryTimeout  = 20 * time.Second
+	defaultInlineTimeout = 8 * time.Second
+	workTimeoutSlack     = 5 * time.Second
+	maxWorkTimeout       = 245 * time.Second
+	cleanupTimeout       = 5 * time.Second
+	feedbackTimeout      = 5 * time.Second
+	approvalTTL          = 15 * time.Minute
+	maxQuestionRunes     = 500
 )
 
 // Generator is the subset of ai.Client used by Handler.
@@ -42,6 +45,11 @@ type Generator interface {
 // Mentioner is the optional subset of ai.Client used to route @Yuna mentions.
 type Mentioner interface {
 	Mention(ctx context.Context, req ai.MentionRequest) (ai.MentionResponse, error)
+}
+
+// Analyzer is the optional subset of ai.Client used to narrate cached query results.
+type Analyzer interface {
+	Analyze(ctx context.Context, req ai.AnalyzeRequest) (ai.AnalyzeResponse, error)
 }
 
 // FeedbackSender is the optional subset of ai.Client used to report approved
@@ -58,21 +66,27 @@ type Acker interface {
 // Handler processes Socket Mode slash commands, app_mention events, and
 // interactive Block Kit approval actions.
 type Handler struct {
-	store           *store.Store
-	ai              Generator
-	mentioner       Mentioner
-	feedback        FeedbackSender
-	exec            dbexec.Executor
-	poster          Poster
-	reactor         Reactor
-	aiTimeout       time.Duration
-	queryTimeout    time.Duration
-	feedbackTimeout time.Duration
-	maxTableRows    int
-	piiMode         string
-	workBudget      time.Duration // optional test override for workTimeout
-	now             func() time.Time
-	wg              sync.WaitGroup
+	store                 *store.Store
+	ai                    Generator
+	mentioner             Mentioner
+	analyzer              Analyzer
+	feedback              FeedbackSender
+	exec                  dbexec.Executor
+	poster                Poster
+	reactor               Reactor
+	resultCache           *resultcache.Cache
+	aiTimeout             time.Duration
+	queryTimeout          time.Duration
+	feedbackTimeout       time.Duration
+	inlineAnalyzeTimeout  time.Duration
+	maxTableRows          int
+	cacheMaxRows          int
+	piiMode               string
+	llmMode               string
+	allowExternalAnalysis bool
+	workBudget            time.Duration // optional test override for workTimeout
+	now                   func() time.Time
+	wg                    sync.WaitGroup
 }
 
 // NewHandler wires the store, engine client and channel poster.
@@ -81,18 +95,24 @@ func NewHandler(st *store.Store, gen Generator, poster Poster, aiTimeout time.Du
 		aiTimeout = defaultAITimeout
 	}
 	h := &Handler{
-		store:           st,
-		ai:              gen,
-		poster:          poster,
-		aiTimeout:       aiTimeout,
-		queryTimeout:    defaultQueryTimeout,
-		feedbackTimeout: feedbackTimeout,
-		maxTableRows:    defaultMaxTableRows,
-		piiMode:         "redact",
-		now:             time.Now,
+		store:                st,
+		ai:                   gen,
+		poster:               poster,
+		aiTimeout:            aiTimeout,
+		queryTimeout:         defaultQueryTimeout,
+		feedbackTimeout:      feedbackTimeout,
+		inlineAnalyzeTimeout: defaultInlineTimeout,
+		maxTableRows:         defaultMaxTableRows,
+		cacheMaxRows:         resultcache.DefaultMaxRows,
+		piiMode:              "redact",
+		llmMode:              "self_hosted",
+		now:                  time.Now,
 	}
 	if m, ok := gen.(Mentioner); ok {
 		h.mentioner = m
+	}
+	if a, ok := gen.(Analyzer); ok {
+		h.analyzer = a
 	}
 	if fb, ok := gen.(FeedbackSender); ok {
 		h.feedback = fb
@@ -106,6 +126,41 @@ func NewHandler(st *store.Store, gen Generator, poster Poster, aiTimeout time.Du
 // SetMentioner attaches an explicit @Yuna mention client (overrides auto-discovery).
 func (h *Handler) SetMentioner(m Mentioner) {
 	h.mentioner = m
+}
+
+// SetAnalyzer attaches an explicit result analyzer client (overrides auto-discovery).
+func (h *Handler) SetAnalyzer(a Analyzer) {
+	h.analyzer = a
+}
+
+// SetResultCache attaches the short-TTL in-memory result cache and thread_turns store.
+func (h *Handler) SetResultCache(c *resultcache.Cache) {
+	h.resultCache = c
+}
+
+// SetAnalysisPolicy configures the zero-egress gate, inline timeout, and cache row cap.
+func (h *Handler) SetAnalysisPolicy(llmMode string, allowExternal bool, inlineTimeout time.Duration, cacheMaxRows int) {
+	if strings.TrimSpace(llmMode) != "" {
+		h.llmMode = strings.ToLower(strings.TrimSpace(llmMode))
+	}
+	h.allowExternalAnalysis = allowExternal
+	if inlineTimeout > 0 {
+		h.inlineAnalyzeTimeout = inlineTimeout
+	}
+	if cacheMaxRows > 0 {
+		h.cacheMaxRows = cacheMaxRows
+	}
+}
+
+func (h *Handler) llmEgressAllowed() bool {
+	return h.llmMode != "external_api" || h.allowExternalAnalysis
+}
+
+func (h *Handler) effectiveCacheMaxRows() int {
+	if h.cacheMaxRows > 0 {
+		return h.cacheMaxRows
+	}
+	return resultcache.DefaultMaxRows
 }
 
 // SetFeedback attaches an explicit feedback sender (overrides any FeedbackSender
@@ -479,15 +534,40 @@ func (h *Handler) handleMention(ctx context.Context, ev *slackevents.AppMentionE
 		return
 	}
 
-	// Thread-vs-main-channel context rule: only look up published_reports when
-	// mentioned inside a thread; main-channel mentions always start fresh.
-	var priorReport *ai.PriorReport
+	// Thread-vs-main-channel context rule: only look up published_reports,
+	// resultcache, and thread_turns when mentioned inside a thread; main-channel
+	// mentions always start fresh.
+	var (
+		priorReport *ai.PriorReport
+		cachedEntry resultcache.Entry
+		hasCached   bool
+		turns       []ai.ThreadTurn
+		threadKey   resultcache.Key
+	)
 	if ev.ThreadTimeStamp != "" {
+		threadKey = resultcache.Key{ChannelID: ev.Channel, ThreadTS: ev.ThreadTimeStamp}
 		rep, ok, lerr := h.store.LatestPublishedReportForThread(workCtx, ev.Channel, ev.ThreadTimeStamp)
 		if lerr != nil {
 			log.Printf("slack load prior report failed channel=%s err=%v", ev.Channel, lerr)
 		} else if ok {
 			priorReport = priorReportFromStore(rep)
+		}
+		if h.resultCache != nil {
+			now := h.now()
+			cachedEntry, hasCached = h.resultCache.Get(threadKey, now)
+			turns = aiThreadTurns(h.resultCache.Turns(threadKey, now))
+		}
+		if priorReport != nil && hasCached && isFastPathAnalysis(message) {
+			if h.resultCache != nil {
+				h.resultCache.AddTurn(threadKey, resultcache.ThreadTurn{
+					Speaker: "user",
+					Actor:   ev.User,
+					Intent:  "analyze_result",
+					Text:    message,
+				}, h.now())
+			}
+			h.handleAnalyzeResult(workCtx, ev, replyThreadTS, threadKey, cachedEntry, message, "fastpath")
+			return
 		}
 	}
 
@@ -497,6 +577,7 @@ func (h *Handler) handleMention(ctx context.Context, ev *slackevents.AppMentionE
 		Message:     message,
 		UserContext: &ai.UserContext{Locale: "tr", Role: store.DefaultActorRole},
 		PriorReport: priorReport,
+		ThreadTurns: turns,
 	})
 	if err != nil {
 		log.Printf("slack mention failed req_id=%s channel=%s err=%v", mentionReqID, ev.Channel, err)
@@ -506,12 +587,39 @@ func (h *Handler) handleMention(ctx context.Context, ev *slackevents.AppMentionE
 		return
 	}
 
+	if ev.ThreadTimeStamp != "" && h.resultCache != nil {
+		h.resultCache.AddTurn(threadKey, resultcache.ThreadTurn{
+			Speaker: "user",
+			Actor:   ev.User,
+			Intent:  mres.Intent,
+			Text:    message,
+		}, h.now())
+	}
+
+	if mres.Intent == "analyze_result" {
+		if !hasCached {
+			log.Printf("slack analysis req_id=%s analysis_mode=deep llm_egress=false numeric_guard_ok=true fallback_reason=cache_miss same_sql_retry=false row_count=0 latency_ms=%d",
+				mentionReqID, h.now().Sub(started).Milliseconds())
+			h.postThreadText(workCtx, ev.Channel, replyThreadTS, mentionReqID, cacheMissMessage)
+			return
+		}
+		h.handleAnalyzeResult(workCtx, ev, replyThreadTS, threadKey, cachedEntry, message, "mention")
+		return
+	}
+
 	if mres.Intent == "meta_chat" {
 		replyText := strings.TrimSpace(mres.Reply)
 		if replyText == "" {
 			replyText = emptyMentionMessage
 		}
 		h.postThreadText(workCtx, ev.Channel, replyThreadTS, mentionReqID, truncateMessage(replyText, maxMessageRunes))
+		if ev.ThreadTimeStamp != "" && h.resultCache != nil {
+			h.resultCache.AddTurn(threadKey, resultcache.ThreadTurn{
+				Speaker: "yuna",
+				Intent:  "meta_chat",
+				Text:    replyText,
+			}, h.now())
+		}
 		log.Printf("slack mention meta_chat req_id=%s channel=%s has_prior=%v model=%s ai_latency_ms=%d total_ms=%d",
 			mentionReqID, ev.Channel, priorReport != nil, mres.Model.Name, mres.LatencyMS, h.now().Sub(started).Milliseconds())
 		return
@@ -809,14 +917,20 @@ func (h *Handler) handleApprove(
 		log.Printf("slack complete failed req_id=%s id=%s err=%v", engineReqID, claimed.ID, cerr)
 	}
 
+	cacheRowLimit := min(len(res.Rows), h.effectiveCacheMaxRows())
+	visibleForStats := res.Rows[:cacheRowLimit]
+	summary := stats.Compute(res.Columns, visibleForStats, res.RowCount, res.Truncated || len(res.Rows) > cacheRowLimit)
+	insight, localInsightNote := h.buildInlineInsight(actionCtx, claimed, engineReqID, res, visibleForStats, summary)
+
 	fallback := fmt.Sprintf("Sorgu tamamlandı: %d satır · %d ms · %s", res.RowCount, res.Duration.Milliseconds(), engineReqID)
 	target := "private"
 
 	if publishToChannel {
 		target = "channel"
-		postedTS, postErr := h.postResultToChannel(cleanupCtx, channelID, claimed, engineReqID, actorUserID, res, fallback)
+		postedTS, postErr := h.postResultToChannel(cleanupCtx, channelID, claimed, engineReqID, actorUserID, res, fallback, insight, localInsightNote)
 		if postErr == nil {
 			if postedTS != "" {
+				now := h.now()
 				if _, serr := h.store.SavePublishedReport(cleanupCtx, store.NewPublishedReport{
 					RequestID:    claimed.ID,
 					ChannelID:    channelID,
@@ -831,8 +945,32 @@ func (h *Handler) handleApprove(
 					Tables:       claimed.Artifact.Tables,
 					RowCount:     res.RowCount,
 					Truncated:    res.Truncated,
-				}, h.now()); serr != nil {
+				}, now); serr != nil {
 					log.Printf("slack save published report failed req_id=%s id=%s err=%v", engineReqID, claimed.ID, serr)
+				}
+				if h.resultCache != nil {
+					rootThreadTS := strings.TrimSpace(claimed.ThreadTS)
+					if rootThreadTS == "" {
+						rootThreadTS = postedTS
+					}
+					threadKey := resultcache.Key{ChannelID: channelID, ThreadTS: rootThreadTS}
+					h.resultCache.Put(threadKey, resultcache.Entry{
+						RequestID:   engineReqID,
+						MessageTS:   postedTS,
+						Question:    claimed.Question,
+						SQL:         claimed.Artifact.SQL,
+						Explanation: claimed.Artifact.Explanation,
+						Columns:     res.Columns,
+						Rows:        visibleForStats,
+						RowCount:    res.RowCount,
+						Truncated:   summary.Truncated,
+						Stats:       summary,
+					}, now)
+					h.resultCache.AddTurn(threadKey, resultcache.ThreadTurn{
+						Speaker: "yuna",
+						Intent:  "report_published",
+						Text:    insight,
+					}, now)
 				}
 			}
 			// Delete the ephemeral "Executing..." card ONLY AFTER chat.postMessage
@@ -845,10 +983,11 @@ func (h *Handler) handleApprove(
 		} else {
 			log.Printf("slack publish channel result failed req_id=%s id=%s channel=%s err=%v",
 				engineReqID, claimed.ID, channelID, postErr)
-			h.deliverPrivateResult(cleanupCtx, cb, channelID, messageTS, claimed, engineReqID, actorUserID, res, fallback, channelPublishFallbackNote(postErr))
+			h.deliverPrivateResult(cleanupCtx, cb, channelID, messageTS, claimed, engineReqID, actorUserID, res, fallback, channelPublishFallbackNote(postErr), insight, localInsightNote)
 		}
 	} else {
-		h.deliverPrivateResult(cleanupCtx, cb, channelID, messageTS, claimed, engineReqID, actorUserID, res, fallback, "")
+		// Private ("Sadece Bana Göster") never writes to published_reports, resultCache, or thread_turns.
+		h.deliverPrivateResult(cleanupCtx, cb, channelID, messageTS, claimed, engineReqID, actorUserID, res, fallback, "", insight, localInsightNote)
 	}
 
 	h.sendFeedback(rootCtx, ai.FeedbackRequest{
@@ -1045,14 +1184,19 @@ func (h *Handler) postResultToChannel(
 	claimed store.Request,
 	engineReqID, actorUserID string,
 	res dbexec.Result,
-	fallback string,
+	fallback, insight, localInsightNote string,
 ) (string, error) {
-	blocks := resultCardBlocks(claimed, engineReqID, actorUserID, res, h.effectiveMaxTableRows(), resultCardOptions{})
+	opts := resultCardOptions{
+		InsightSummary:   insight,
+		LocalInsightNote: localInsightNote,
+	}
+	blocks := resultCardBlocks(claimed, engineReqID, actorUserID, res, h.effectiveMaxTableRows(), opts)
 	ts, err := h.poster.PostBlocksInThread(ctx, channelID, claimed.ThreadTS, fallback, blocks...)
 	if isInvalidBlocks(err) {
 		log.Printf("slack table invalid_blocks fallback target=channel req_id=%s id=%s cols=%d rows=%d",
 			engineReqID, claimed.ID, len(res.Columns), res.RowCount)
-		codeBlocks := resultCardBlocks(claimed, engineReqID, actorUserID, res, h.effectiveMaxTableRows(), resultCardOptions{ForceCodeTable: true})
+		opts.ForceCodeTable = true
+		codeBlocks := resultCardBlocks(claimed, engineReqID, actorUserID, res, h.effectiveMaxTableRows(), opts)
 		ts, err = h.poster.PostBlocksInThread(ctx, channelID, claimed.ThreadTS, fallback, codeBlocks...)
 	}
 	return ts, err
@@ -1065,11 +1209,17 @@ func (h *Handler) deliverPrivateResult(
 	claimed store.Request,
 	engineReqID, actorUserID string,
 	res dbexec.Result,
-	fallback, channelNote string,
+	fallback, channelNote, insight, localInsightNote string,
 ) {
 	// Always render ephemeral private results with a monospace code table:
 	// Slack's native TableBlock can render as [object Object] inside ephemeral messages.
-	opts := resultCardOptions{ForceCodeTable: true, Private: true, ChannelNote: channelNote}
+	opts := resultCardOptions{
+		ForceCodeTable:   true,
+		Private:          true,
+		ChannelNote:      channelNote,
+		InsightSummary:   insight,
+		LocalInsightNote: localInsightNote,
+	}
 	blocks := resultCardBlocks(claimed, engineReqID, actorUserID, res, h.effectiveMaxTableRows(), opts)
 
 	// Inside a thread, response_url replace_original leaks a duplicate ephemeral
