@@ -252,6 +252,45 @@ func (c *Cache) TurnBucketsLen() int {
 	return len(c.turns)
 }
 
+// StatsSnapshot reports read-only cache counts and bounds for operational
+// visibility. It never exposes cached rows, SQL, or thread turn text.
+type StatsSnapshot struct {
+	ActiveEntries int `json:"active_entries"`
+	ActiveThreads int `json:"active_threads"`
+	TTLSeconds    int `json:"ttl_seconds"`
+	MaxRows       int `json:"max_rows"`
+	MaxEntries    int `json:"max_entries"`
+}
+
+// Stats returns live counts of non-expired entries and thread buckets at now.
+func (c *Cache) Stats(now time.Time) StatsSnapshot {
+	if c == nil {
+		return StatsSnapshot{}
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	activeEntries := 0
+	for _, e := range c.entries {
+		if now.Before(e.ExpiresAt) {
+			activeEntries++
+		}
+	}
+	activeThreads := 0
+	for _, b := range c.turns {
+		if now.Before(b.expiresAt) {
+			activeThreads++
+		}
+	}
+	return StatsSnapshot{
+		ActiveEntries: activeEntries,
+		ActiveThreads: activeThreads,
+		TTLSeconds:    int(c.ttl / time.Second),
+		MaxRows:       c.maxRows,
+		MaxEntries:    c.maxEntries,
+	}
+}
+
 func evictOldest[V any](m map[Key]V, maxEntries int, now time.Time, expires, stamp func(V) time.Time) {
 	for k, v := range m {
 		if !now.Before(expires(v)) {

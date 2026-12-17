@@ -305,3 +305,58 @@ func TestAnalysisConfigAndEgressGate(t *testing.T) {
 		}
 	}
 }
+
+func TestAdminConfigFailClosedAndValidation(t *testing.T) {
+	// Default: fail-closed (disabled when ADMIN_TOKEN is unset).
+	cfg := mustLoad(t, validEnv())
+	if cfg.Admin.Enabled() {
+		t.Error("Admin.Enabled() = true, want false without ADMIN_TOKEN")
+	}
+	if cfg.Admin.Addr != "" {
+		t.Errorf("Admin.Addr = %q, want empty when disabled", cfg.Admin.Addr)
+	}
+
+	// ADMIN_ADDR without ADMIN_TOKEN must fail fast.
+	addrOnly := validEnv()
+	addrOnly["ADMIN_ADDR"] = "127.0.0.1:8082"
+	if msg := mustFail(t, addrOnly); !strings.Contains(msg, "requires ADMIN_TOKEN") {
+		t.Errorf("ADMIN_ADDR without token: error %q does not mention requires ADMIN_TOKEN", msg)
+	}
+
+	// Short ADMIN_TOKEN must fail fast.
+	shortTok := validEnv()
+	shortTok["ADMIN_TOKEN"] = "too-short"
+	if msg := mustFail(t, shortTok); !strings.Contains(msg, "minimum 16") {
+		t.Errorf("short ADMIN_TOKEN: error %q does not mention minimum 16", msg)
+	}
+
+	// Valid ADMIN_TOKEN defaults ADMIN_ADDR to loopback 127.0.0.1:8082.
+	tokOnly := validEnv()
+	tokOnly["ADMIN_TOKEN"] = strings.Repeat("a", 32)
+	cfgTok := mustLoad(t, tokOnly)
+	if !cfgTok.Admin.Enabled() {
+		t.Error("Admin.Enabled() = false with valid ADMIN_TOKEN")
+	}
+	if got, want := cfgTok.Admin.Addr, defaultAdminAddr; got != want {
+		t.Errorf("Admin.Addr = %q, want %q", got, want)
+	}
+	if printed := fmt.Sprintf("%+v %#v %s", cfgTok, cfgTok, cfgTok.Admin.Token); strings.Contains(printed, strings.Repeat("a", 32)) {
+		t.Errorf("formatted config leaks ADMIN_TOKEN: %s", printed)
+	}
+
+	// Explicit valid ADMIN_ADDR + ADMIN_TOKEN.
+	explicit := validEnv()
+	explicit["ADMIN_TOKEN"] = strings.Repeat("b", 32)
+	explicit["ADMIN_ADDR"] = "0.0.0.0:8082"
+	if got, want := mustLoad(t, explicit).Admin.Addr, "0.0.0.0:8082"; got != want {
+		t.Errorf("Admin.Addr = %q, want %q", got, want)
+	}
+
+	// Invalid ADMIN_ADDR with valid token must fail.
+	badAddr := validEnv()
+	badAddr["ADMIN_TOKEN"] = strings.Repeat("c", 32)
+	badAddr["ADMIN_ADDR"] = "not-a-host-port"
+	if msg := mustFail(t, badAddr); !strings.Contains(msg, "host:port") {
+		t.Errorf("invalid ADMIN_ADDR: error %q does not mention host:port", msg)
+	}
+}
