@@ -23,6 +23,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/ozguragain/yuna/orchestrator/internal/ai"
+	"github.com/ozguragain/yuna/orchestrator/internal/redact"
 	"github.com/ozguragain/yuna/orchestrator/internal/store"
 )
 
@@ -914,5 +915,28 @@ func TestHandlerPassesThroughPIIInOffMode(t *testing.T) {
 
 	if got := gen.lastRequest().Question; got != rawQ {
 		t.Errorf("question = %q, want %q in off mode", got, rawQ)
+	}
+}
+
+func TestStripMentionTagsNormalizesSlackMailtoAndTel(t *testing.T) {
+	// Slack auto-links emails in channel mentions as <mailto:addr|label>.
+	raw := "<@U0BOT123> <mailto:mehmet@gmail.com|mehmet@gmail.com> müşterisinin sipariş miktarını çıkart"
+	cleaned := stripMentionTags(raw)
+	if want := "mehmet@gmail.com müşterisinin sipariş miktarını çıkart"; cleaned != want {
+		t.Fatalf("stripMentionTags = %q, want %q", cleaned, want)
+	}
+
+	red := redact.Text(cleaned)
+	if red.Count != 1 {
+		t.Fatalf("red.Count = %d, want 1 (must not double-count Slack mailto link)", red.Count)
+	}
+	if want := "[REDACTED_EMAIL] müşterisinin sipariş miktarını çıkart"; red.Text != want {
+		t.Fatalf("red.Text = %q, want %q", red.Text, want)
+	}
+
+	telCleaned := normalizeSlackLinks("Telefon <tel:+905321234567|+90 532 123 45 67> kaydı")
+	redTel := redact.Text(telCleaned)
+	if redTel.Count != 1 || !strings.Contains(redTel.Text, "[REDACTED_PHONE]") || strings.Contains(redTel.Text, "5321234567") {
+		t.Fatalf("tel redaction = count:%d text:%q", redTel.Count, redTel.Text)
 	}
 }

@@ -15,6 +15,7 @@ What it does enforce on the parse tree before SQL crosses back to Go:
 
 from __future__ import annotations
 
+import re
 from typing import Final
 
 import sqlglot
@@ -26,6 +27,11 @@ from app.api.errors import ApiError
 from app.rag.schema import Dump
 
 DIALECT: Final = "postgres"
+
+# Matches redacted PII placeholders produced by Go internal/redact
+# (e.g. [REDACTED_EMAIL], [REDACTED_TCKN]). Filtering a DB column against a
+# redacted placeholder would silently return 0 rows instead of rejecting.
+_REDACTED_LITERAL_RE: Final = re.compile(r"\[REDACTED_[A-Z0-9_]+\]")
 
 SYSTEM_SCHEMAS: Final[frozenset[str]] = frozenset({"pg_catalog", "information_schema"})
 SYSTEM_TABLES: Final[frozenset[str]] = frozenset(
@@ -199,6 +205,12 @@ def _check_security(
     if not allow_volatile_time_funcs:
         for _ in tree.find_all(VOLATILE_TIME_NODES):
             raise GuardError("volatile time functions are not allowed", retryable=False)
+
+    for lit in tree.find_all(exp.Literal):
+        if lit.is_string and _REDACTED_LITERAL_RE.search(lit.this or ""):
+            raise GuardError(
+                "SQL cannot filter on a redacted PII placeholder", retryable=False
+            )
 
 
 def _func_name(func: exp.Func) -> str:

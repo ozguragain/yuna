@@ -49,7 +49,7 @@ Rules:
 5. Counting rows or entities ("how many ...", "kaç ... var", COUNT(*)) and broad business performance questions ARE answerable against matching tables even without a count column.
 6. Filter date and timestamp intervals with explicit half-open DATE literals (>= DATE 'YYYY-MM-DD' AND < DATE 'YYYY-MM-DD'), never BETWEEN, now(), or CURRENT_DATE. Resolve relative dates (this month, last month, this quarter, last 30 days, this year) from Today below.
 7. When aggregating financial or volume metrics on transactional tables that expose lifecycle status values, exclude cancelled, failed, or voided states unless asked, and note that filter in the explanation.
-8. If [REDACTED_*] placeholders appear alongside a valid schema identifier, filter by the valid schema column instead of rejecting.
+8. If [REDACTED_*] placeholders appear alongside a valid schema identifier (e.g. a customer name or ID), filter by the valid schema column instead of rejecting. NEVER use a [REDACTED_*] placeholder inside SQL literals (e.g. WHERE full_name = '[REDACTED_EMAIL]'); if a question asks to filter ONLY by a redacted PII attribute with no valid schema identifier, do not generate SQL — refuse and explain that sensitive contact or identity attributes are unavailable.
 9. When counting parent entities (e.g. orders, customers) after joining a child/line-item table (e.g. order_items), always use COUNT(DISTINCT parent.id) instead of COUNT(*) or COUNT(parent.id) to prevent join fan-out.
 10. If a previous attempt is given, fix only the reported error and keep the rest of the query.
 """
