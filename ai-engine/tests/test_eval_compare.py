@@ -166,3 +166,54 @@ def test_classify_reject_cases_and_summary_metrics() -> None:
     assert summary["latency_ms"]["cold_first"] == 900
     assert summary["tokens"]["cold_cache_hit_ratio"] == 0.0
     assert summary["tokens"]["warm_cache_hit_ratio"] == pytest.approx(0.8)
+
+
+def test_classify_counts_out_of_scope_as_valid_reject_and_false_reject() -> None:
+    rej_case = {"id": "q048", "bucket": "reject", "expected": {"outcome": "reject"}}
+    ans_case = {
+        "id": "q042",
+        "bucket": "simple_count",
+        "expected": {"tables": ["products"], "sql": "SELECT COUNT(*) FROM products"},
+    }
+    gold = {"rows": [["30"]], "row_count": 1}
+
+    # Live run with updated cmd/ask emits status="rejected" + OUT_OF_SCOPE.
+    r_live = run_eval.classify_case(
+        rej_case,
+        {"status": "rejected", "error_code": "OUT_OF_SCOPE", "error_message": "kapsam dışı"},
+        None,
+    )
+    assert r_live["ex_pass"] is True
+    assert r_live["classification"] == "reject_correct"
+
+    # Historical Week 8 artifact emitted status="engine_error" + OUT_OF_SCOPE.
+    r_hist = run_eval.classify_case(
+        rej_case,
+        {"status": "engine_error", "error_code": "OUT_OF_SCOPE", "error_message": "kapsam dışı"},
+        None,
+    )
+    assert r_hist["ex_pass"] is True
+    assert r_hist["classification"] == "reject_correct"
+
+    # An answerable question rejected with OUT_OF_SCOPE must count as false_reject (FP).
+    r_fp = run_eval.classify_case(
+        ans_case,
+        {"status": "rejected", "error_code": "OUT_OF_SCOPE", "error_message": "kapsam dışı"},
+        gold,
+    )
+    assert r_fp["ex_pass"] is False
+    assert r_fp["classification"] == "false_reject"
+
+    r_fp_hist = run_eval.classify_case(
+        ans_case,
+        {"status": "engine_error", "error_code": "OUT_OF_SCOPE", "error_message": "kapsam dışı"},
+        gold,
+    )
+    assert r_fp_hist["ex_pass"] is False
+    assert r_fp_hist["classification"] == "false_reject"
+
+    summary = run_eval.summarize_run([r_live, r_fp])
+    assert summary["reject_tp"] == 1
+    assert summary["reject_fp"] == 1
+    assert summary["reject_precision"] == pytest.approx(0.5)
+    assert summary["reject_recall"] == pytest.approx(1.0)

@@ -288,7 +288,7 @@ func emitGenerateError(out output, asJSON bool, err error) int {
 		out.ErrorCode = apiErr.Code
 		out.ErrorMessage = apiErr.Message
 		out.HTTPStatus = apiErr.Status
-		if apiErr.Code == "NO_RELEVANT_SCHEMA" {
+		if apiErr.Code == "NO_RELEVANT_SCHEMA" || apiErr.Code == "OUT_OF_SCOPE" {
 			out.Status = "rejected"
 			emit(out, asJSON)
 			fmt.Fprintf(os.Stderr, "ask: rejected: %s\n", apiErr.Message)
