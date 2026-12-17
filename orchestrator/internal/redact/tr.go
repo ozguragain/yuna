@@ -1,6 +1,11 @@
 package redact
 
-import "regexp"
+import (
+	"regexp"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
 
 // TRProfile returns Turkish structural PII detectors (TCKN, TR IBAN, TR phone).
 func TRProfile() []Detector {
@@ -144,24 +149,32 @@ func validTRIBAN(raw string) bool {
 	return rem == 1
 }
 
-var trPhoneRe = regexp.MustCompile(
-	`(?:\+90|0090)[\s\-]?\(?[2-5]\d{2}\)?[\s\-]?\d{3}[\s\-]?\d{2}[\s\-]?\d{2}` +
-		`|0[\s\-]?\(?5\d{2}\)?[\s\-]?\d{3}[\s\-]?\d{2}[\s\-]?\d{2}` +
-		`|0[\s\-]?\(?[2-4]\d{2}\)?[\s\-]+\d{3}[\s\-]?\d{2}[\s\-]?\d{2}`,
+// Valid Turkish BTK GSM operator prefixes (3 digits starting with 5).
+const trGSMPrefix = `5(?:0[1-7]|1[06]|2[24]|3\d|4\d|5[1-9]|61)`
+
+var (
+	trPhoneRe = regexp.MustCompile(
+		`(?:\+90|0090)[\s\-]?\(?[2-5]\d{2}\)?[\s\-]?\d{3}[\s\-]?\d{2}[\s\-]?\d{2}` +
+			`|0[\s\-]?\(?5\d{2}\)?[\s\-]?\d{3}[\s\-]?\d{2}[\s\-]?\d{2}` +
+			`|0[\s\-]?\(?[2-4]\d{2}\)?[\s\-]+\d{3}[\s\-]?\d{2}[\s\-]?\d{2}` +
+			// Formatted bare 10-digit TR GSM (requires parentheses or explicit separator so 10-digit IDs never match).
+			`|\(` + trGSMPrefix + `\)[\s\-]?\d{3}[\s\-]?\d{2}[\s\-]?\d{2}` +
+			`|` + trGSMPrefix + `[\s\-]\d{3}[\s\-]?\d{2}[\s\-]?\d{2}`,
+	)
+	trBareCompactGSMRe = regexp.MustCompile(trGSMPrefix + `\d{7}`)
 )
 
-// TRPhoneDetector matches Turkish mobile (+90/05xx) and formatted landline numbers.
+const phoneCueWindowRunes = 40
+
+// TRPhoneDetector matches Turkish mobile (+90/05xx, formatted bare 10-digit GSM,
+// and context-cued compact 10-digit BTK GSM) and formatted landline numbers.
 type TRPhoneDetector struct{}
 
 func (TRPhoneDetector) Name() string { return "tr.phone" }
 
 func (TRPhoneDetector) Detect(text string) []Finding {
-	locs := trPhoneRe.FindAllStringIndex(text, -1)
-	if len(locs) == 0 {
-		return nil
-	}
-	findings := make([]Finding, 0, len(locs))
-	for _, loc := range locs {
+	var findings []Finding
+	for _, loc := range trPhoneRe.FindAllStringIndex(text, -1) {
 		start, end := loc[0], loc[1]
 		if start > 0 && (isASCIIAlphaNum(text[start-1]) || text[start-1] == '+') {
 			continue
@@ -176,5 +189,94 @@ func (TRPhoneDetector) Detect(text string) []Finding {
 			Placeholder: placeholderPhone,
 		})
 	}
+	for _, loc := range trBareCompactGSMRe.FindAllStringIndex(text, -1) {
+		start, end := loc[0], loc[1]
+		if start > 0 && (isASCIIAlphaNum(text[start-1]) || text[start-1] == '+') {
+			continue
+		}
+		if end < len(text) && isASCIIAlphaNum(text[end]) {
+			continue
+		}
+		if !hasPhoneContextCue(text, start, end) {
+			continue
+		}
+		findings = append(findings, Finding{
+			Kind:        KindPhone,
+			Start:       start,
+			End:         end,
+			Placeholder: placeholderPhone,
+		})
+	}
 	return findings
+}
+
+// hasPhoneContextCue reports whether a phone-specific cue word (never bare "numara")
+// appears within ±phoneCueWindowRunes of [start:end].
+func hasPhoneContextCue(text string, start, end int) bool {
+	winStart := stepBackRunes(text, start, phoneCueWindowRunes)
+	winEnd := stepForwardRunes(text, end, phoneCueWindowRunes)
+	return containsPhoneCueWord(text[winStart:start]) || containsPhoneCueWord(text[end:winEnd])
+}
+
+func stepBackRunes(s string, byteIdx, maxRunes int) int {
+	for count := 0; byteIdx > 0 && count < maxRunes; count++ {
+		_, size := utf8.DecodeLastRuneInString(s[:byteIdx])
+		if size <= 0 {
+			break
+		}
+		byteIdx -= size
+	}
+	return byteIdx
+}
+
+func stepForwardRunes(s string, byteIdx, maxRunes int) int {
+	for count := 0; byteIdx < len(s) && count < maxRunes; count++ {
+		_, size := utf8.DecodeRuneInString(s[byteIdx:])
+		if size <= 0 {
+			break
+		}
+		byteIdx += size
+	}
+	return byteIdx
+}
+
+func containsPhoneCueWord(snippet string) bool {
+	if snippet == "" {
+		return false
+	}
+	folded := foldPhoneCueText(snippet)
+	words := strings.FieldsFunc(folded, func(r rune) bool {
+		return !unicode.IsLetter(r)
+	})
+	for _, w := range words {
+		switch {
+		case w == "tel", w == "cep", w == "gsm":
+			return true
+		case strings.HasPrefix(w, "telefon"),
+			strings.HasPrefix(w, "phone"),
+			strings.HasPrefix(w, "mobile"),
+			strings.HasPrefix(w, "whatsapp"),
+			strings.HasPrefix(w, "gsm"),
+			strings.HasPrefix(w, "cebi"),
+			strings.HasPrefix(w, "cepten"):
+			return true
+		}
+	}
+	return false
+}
+
+// foldPhoneCueText lowercases with Turkish dotless/dotted I folding so both
+// Turkish ("TELEFON", "MOBİLE") and English ("MOBILE", "PHONE") cues match.
+func foldPhoneCueText(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch r {
+		case 'İ', 'I', 'ı':
+			b.WriteByte('i')
+		default:
+			b.WriteRune(unicode.ToLower(r))
+		}
+	}
+	return b.String()
 }

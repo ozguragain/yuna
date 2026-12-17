@@ -209,7 +209,14 @@ def _check_security(
     for lit in tree.find_all(exp.Literal):
         if lit.is_string and _REDACTED_LITERAL_RE.search(lit.this or ""):
             raise GuardError(
-                "SQL cannot filter on a redacted PII placeholder", retryable=False
+                "REDACTED_PLACEHOLDER_IN_SQL: SQL cannot filter on a redacted PII placeholder",
+                retryable=False,
+            )
+    for ident in tree.find_all(exp.Identifier):
+        if _REDACTED_LITERAL_RE.search(ident.name or ""):
+            raise GuardError(
+                "REDACTED_PLACEHOLDER_IN_SQL: SQL cannot reference a redacted PII placeholder",
+                retryable=False,
             )
 
 
