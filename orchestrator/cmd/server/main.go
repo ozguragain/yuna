@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	slackapi "github.com/slack-go/slack"
 
+	"github.com/ozguragain/yuna/orchestrator/internal/admin"
 	"github.com/ozguragain/yuna/orchestrator/internal/ai"
 	"github.com/ozguragain/yuna/orchestrator/internal/config"
 	"github.com/ozguragain/yuna/orchestrator/internal/dbexec"
@@ -33,6 +34,8 @@ const (
 	envelopeRetention    = 24 * time.Hour
 	shutdownTimeout      = 5 * time.Second
 	healthPingTimeout    = time.Second
+	adminWriteTimeout    = 15 * time.Second
+	adminMaxHeaderBytes  = 16 << 10
 )
 
 type healthResponse struct {
@@ -56,10 +59,14 @@ func main() {
 	}
 }
 
-// run starts the store, maintenance loop, optional Slack transport and /healthz
-// HTTP server, then shuts everything down cleanly when ctx ends. ready, when
-// non-nil, receives the bound listener address once HTTP is accepting traffic.
+// run starts the store, maintenance loop, optional Slack transport, /healthz
+// HTTP server, and optional fail-closed Admin Control Plane server, then shuts
+// everything down cleanly when ctx ends.
 func run(ctx context.Context, cfg config.Config, ready chan<- string) error {
+	return runWithReady(ctx, cfg, ready, nil)
+}
+
+func runWithReady(ctx context.Context, cfg config.Config, ready, adminReady chan<- string) error {
 	startedAt := time.Now()
 
 	st, err := store.Open(ctx, cfg.Store.Path)
@@ -89,6 +96,15 @@ func run(ctx context.Context, cfg config.Config, ready chan<- string) error {
 	ln, err := net.Listen("tcp", cfg.Health.Addr)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", cfg.Health.Addr, err)
+	}
+
+	var adminLn net.Listener
+	if cfg.Admin.Enabled() {
+		adminLn, err = net.Listen("tcp", cfg.Admin.Addr)
+		if err != nil {
+			_ = ln.Close()
+			return fmt.Errorf("listen admin %s: %w", cfg.Admin.Addr, err)
+		}
 	}
 
 	aiClient := ai.New(cfg.AI)
@@ -173,8 +189,7 @@ func run(ctx context.Context, cfg config.Config, ready chan<- string) error {
 		runMaintenance(runCtx, st, resultCache, sweepInterval, pruneInterval, time.Now)
 	}()
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+	probeHealth := func(reqCtx context.Context) admin.OrchestratorHealth {
 		snaps := make([]yunaslack.Snapshot, len(conns))
 		for i, c := range conns {
 			snaps[i] = c.Snapshot()
@@ -182,7 +197,7 @@ func run(ctx context.Context, cfg config.Config, ready chan<- string) error {
 		state, active := slackHealth(cfg.Slack.Enabled(), startedAt, time.Now(), snaps)
 		pgState := "disabled"
 		if pgPool != nil {
-			pingCtx, pingCancel := context.WithTimeout(r.Context(), healthPingTimeout)
+			pingCtx, pingCancel := context.WithTimeout(reqCtx, healthPingTimeout)
 			if err := pgPool.Ping(pingCtx); err == nil {
 				pgState = "up"
 			} else {
@@ -190,13 +205,24 @@ func run(ctx context.Context, cfg config.Config, ready chan<- string) error {
 			}
 			pingCancel()
 		}
+		return admin.OrchestratorHealth{
+			SlackState:       state,
+			SlackConnections: active,
+			SlackSnapshots:   snaps,
+			PostgresState:    pgState,
+		}
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		snap := probeHealth(r.Context())
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(healthResponse{
 			Status:           "ok",
-			Slack:            state,
-			SlackConnections: active,
-			Postgres:         pgState,
+			Slack:            snap.SlackState,
+			SlackConnections: snap.SlackConnections,
+			Postgres:         snap.PostgresState,
 		})
 	})
 
@@ -205,7 +231,7 @@ func run(ctx context.Context, cfg config.Config, ready chan<- string) error {
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
-	serveErr := make(chan error, 1)
+	serveErr := make(chan error, 2)
 	go func() {
 		log.Printf("orchestrator healthz: http://%s/healthz", ln.Addr().String())
 		if ready != nil {
@@ -214,8 +240,26 @@ func run(ctx context.Context, cfg config.Config, ready chan<- string) error {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serveErr <- err
 		}
-		close(serveErr)
 	}()
+
+	var adminSrv *http.Server
+	if adminLn != nil {
+		adminSrv = &http.Server{
+			Handler:           buildAdminHandler(cfg, st, aiClient, resultCache, startedAt, probeHealth),
+			ReadHeaderTimeout: 5 * time.Second,
+			WriteTimeout:      adminWriteTimeout,
+			MaxHeaderBytes:    adminMaxHeaderBytes,
+		}
+		go func() {
+			log.Printf("orchestrator admin: http://%s/admin", adminLn.Addr().String())
+			if adminReady != nil {
+				adminReady <- adminLn.Addr().String()
+			}
+			if err := adminSrv.Serve(adminLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				serveErr <- err
+			}
+		}()
+	}
 
 	var runErr error
 	select {
@@ -230,6 +274,11 @@ func run(ctx context.Context, cfg config.Config, ready chan<- string) error {
 
 	if err := srv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Printf("http shutdown: %v", err)
+	}
+	if adminSrv != nil {
+		if err := adminSrv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("admin http shutdown: %v", err)
+		}
 	}
 
 	done := make(chan struct{})
@@ -248,6 +297,32 @@ func run(ctx context.Context, cfg config.Config, ready chan<- string) error {
 	}
 
 	return runErr
+}
+
+func buildAdminHandler(
+	cfg config.Config,
+	st admin.Store,
+	aiClient admin.AIClient,
+	rc *resultcache.Cache,
+	startedAt time.Time,
+	probe func(context.Context) admin.OrchestratorHealth,
+) http.Handler {
+	return admin.NewHandler(admin.Dependencies{
+		Token: cfg.Admin.Token,
+		Store: st,
+		AI:    aiClient,
+		Probe: probe,
+		CacheStats: func(now time.Time) resultcache.StatsSnapshot {
+			return rc.Stats(now)
+		},
+		Policy: admin.PolicyInfo{
+			PIIMaskMode:                 cfg.PII.Mode,
+			LLMMode:                     cfg.Analysis.LLMMode,
+			AllowExternalResultAnalysis: cfg.Analysis.AllowExternalResultAnalysis,
+			LLMEgressAllowed:            cfg.Analysis.LLMEgressAllowed(),
+		},
+		StartedAt: startedAt,
+	})
 }
 
 func startSlackConn(ctx context.Context, wg *sync.WaitGroup, c *yunaslack.Conn, h *yunaslack.Handler, delay time.Duration) {

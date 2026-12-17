@@ -105,6 +105,8 @@ services:
   orchestrator:
     build:
       context: ./orchestrator
+    ports:
+      - "127.0.0.1:${ADMIN_HOST_PORT:-8082}:8082"
     environment:
       AI_ENGINE_URL: http://ai-engine:8000
       AI_INTERNAL_TOKEN: ${AI_INTERNAL_TOKEN:?gerekli}
@@ -126,6 +128,11 @@ services:
       RESULT_CACHE_MAX_ROWS: ${RESULT_CACHE_MAX_ROWS:-50}
       RESULT_CACHE_MAX_ENTRIES: ${RESULT_CACHE_MAX_ENTRIES:-256}
       INLINE_ANALYZE_TIMEOUT: ${INLINE_ANALYZE_TIMEOUT:-8s}
+      # Admin Control Plane v0.1 (fail-closed: disabled when ADMIN_TOKEN is unset;
+      # binds 0.0.0.0:8082 inside container only when ADMIN_TOKEN is set, while host
+      # publishing remains locked to 127.0.0.1:${ADMIN_HOST_PORT:-8082}:8082).
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+      ADMIN_ADDR: ${ADMIN_TOKEN:+0.0.0.0:8082}
       TZ: Europe/Istanbul
     volumes:
       - orchestrator-state:/var/lib/orchestrator
