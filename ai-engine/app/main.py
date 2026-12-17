@@ -14,6 +14,7 @@ from app.api.feedback import router as feedback_router
 from app.api.generate import router as generate_router
 from app.api.health import router as health_router
 from app.api.mention import router as mention_router
+from app.api.schema import router as schema_router
 from app.config import get_settings
 from app.llm.base import LLMError, build_client
 from app.rag.embed import warmup as warmup_embedder
@@ -74,3 +75,4 @@ app.include_router(generate_router)
 app.include_router(mention_router)
 app.include_router(analyze_router)
 app.include_router(feedback_router)
+app.include_router(schema_router)

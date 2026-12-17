@@ -322,3 +322,41 @@ class HealthResponse(Wire):
     llm: Literal["up", "down"]
     llm_mode: LLMMode
     result_analysis_enabled: bool = True
+
+
+class SchemaForeignKey(Wire):
+    table: str
+    column: str
+
+
+class SchemaColumnInfo(Wire):
+    name: str
+    type: str
+    nullable: bool
+    pk: bool = False
+    fk: SchemaForeignKey | None = None
+    comment: str = ""
+
+
+class SchemaTableInfo(Wire):
+    name: str
+    comment: str = ""
+    columns: list[SchemaColumnInfo] = Field(default_factory=list)
+
+
+class SchemaSourceInfo(Wire):
+    database: str
+    schema_name: str = ""
+    tool: str = ""
+
+
+class SchemaResponse(Wire):
+    version: int = Field(ge=1)
+    generated_at: str
+    source: SchemaSourceInfo
+    fingerprint: str
+    retrieval_mode: Literal["flat", "canonical_full", "ddl", "ddl+glossary", "full"]
+    table_count: int = Field(ge=0)
+    column_count: int = Field(ge=0)
+    glossary_terms_count: int = Field(ge=0)
+    tables: list[SchemaTableInfo] = Field(default_factory=list)

@@ -34,6 +34,7 @@ const (
 	defaultInlineTimeout      = 8 * time.Second
 	minInlineTimeout          = 1 * time.Second
 	maxInlineTimeout          = 30 * time.Second
+	defaultAdminAddr          = "127.0.0.1:8082"
 )
 
 var (
@@ -52,7 +53,18 @@ type Config struct {
 	Dump     Dump
 	PII      PII
 	Analysis Analysis
+	Admin    Admin
 }
+
+// Admin configures the optional, fail-closed loopback Admin Control Plane.
+// When Token is empty the admin HTTP listener does not start.
+type Admin struct {
+	Addr  string
+	Token Secret
+}
+
+// Enabled reports whether the Admin Control Plane is configured to start.
+func (a Admin) Enabled() bool { return a.Token != "" }
 
 // Analysis configures in-memory result caching, thread_turns TTL, inline insight
 // timeout, and the zero-egress external LLM result analysis gate.
@@ -141,6 +153,12 @@ func Load() (Config, error) { return load(os.LookupEnv) }
 func load(get func(string) (string, bool)) (Config, error) {
 	e := &env{get: get}
 
+	adminToken := Secret(strings.TrimSpace(e.str("ADMIN_TOKEN", "")))
+	adminAddr := strings.TrimSpace(e.str("ADMIN_ADDR", ""))
+	if adminToken != "" && adminAddr == "" {
+		adminAddr = defaultAdminAddr
+	}
+
 	cfg := Config{
 		Health: Health{
 			// Loopback only: the compose healthcheck dials it from inside the container.
@@ -185,6 +203,10 @@ func load(get func(string) (string, bool)) (Config, error) {
 			CacheMaxEntries:             e.int("RESULT_CACHE_MAX_ENTRIES", defaultResultCacheEntries),
 			InlineTimeout:               e.dur("INLINE_ANALYZE_TIMEOUT", defaultInlineTimeout),
 		},
+		Admin: Admin{
+			Addr:  adminAddr,
+			Token: adminToken,
+		},
 	}
 
 	if err := errors.Join(e.errs...); err != nil {
@@ -203,7 +225,25 @@ func (c Config) Validate() error {
 	errs = append(errs, c.Dump.validate()...)
 	errs = append(errs, c.PII.validate()...)
 	errs = append(errs, c.Analysis.validate()...)
+	errs = append(errs, c.Admin.validate()...)
 	return errors.Join(errs...)
+}
+
+func (a Admin) validate() []error {
+	if a.Token == "" {
+		if a.Addr != "" {
+			return []error{fmt.Errorf("ADMIN_ADDR: %q requires ADMIN_TOKEN (minimum %d chars)", a.Addr, minTokenLength)}
+		}
+		return nil
+	}
+	var errs []error
+	if l := len(a.Token); l < minTokenLength {
+		errs = append(errs, fmt.Errorf("ADMIN_TOKEN: %d chars: minimum %d (e.g. openssl rand -hex 32)", l, minTokenLength))
+	}
+	if _, _, err := net.SplitHostPort(a.Addr); err != nil {
+		errs = append(errs, fmt.Errorf("ADMIN_ADDR: %q: want host:port", a.Addr))
+	}
+	return errs
 }
 
 func (a Analysis) validate() []error {

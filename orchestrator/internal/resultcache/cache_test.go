@@ -200,6 +200,7 @@ func TestConcurrentAccessRace(t *testing.T) {
 				c.Get(key, ts)
 				c.AddTurn(key, ThreadTurn{Speaker: "user", Intent: "meta_chat", Text: "ping"}, ts)
 				c.Turns(key, ts)
+				c.Stats(ts)
 				if i%10 == 0 {
 					c.Sweep(ts)
 				}
@@ -207,4 +208,42 @@ func TestConcurrentAccessRace(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+func TestStatsCountsActiveAndNeverLeaksRows(t *testing.T) {
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	c := New(10*time.Minute, 50, 32)
+	k1 := Key{ChannelID: "C1", ThreadTS: "1.0"}
+	k2 := Key{ChannelID: "C1", ThreadTS: "2.0"}
+
+	c.Put(k1, Entry{RequestID: "req_1", Rows: [][]string{{"SECRET_ROW"}}}, now)
+	c.AddTurn(k1, ThreadTurn{Speaker: "user", Text: "hello"}, now)
+	c.Put(k2, Entry{RequestID: "req_2", Rows: [][]string{{"SECRET_ROW_2"}}}, now.Add(6*time.Minute))
+
+	snap := c.Stats(now.Add(7 * time.Minute))
+	if snap.ActiveEntries != 2 || snap.ActiveThreads != 1 {
+		t.Fatalf("Stats at +7m = %+v, want 2 entries / 1 thread", snap)
+	}
+	if snap.TTLSeconds != 600 || snap.MaxRows != 50 || snap.MaxEntries != 32 {
+		t.Fatalf("Stats bounds = %+v", snap)
+	}
+
+	// After k1 expires at +10m, only k2 remains active.
+	snapLater := c.Stats(now.Add(11 * time.Minute))
+	if snapLater.ActiveEntries != 1 || snapLater.ActiveThreads != 0 {
+		t.Fatalf("Stats at +11m = %+v, want 1 entry / 0 threads", snapLater)
+	}
+
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("marshal stats: %v", err)
+	}
+	if strings.Contains(string(raw), "SECRET_ROW") {
+		t.Fatalf("Stats JSON leaked row data: %s", raw)
+	}
+
+	var nilCache *Cache
+	if got := nilCache.Stats(now); got != (StatsSnapshot{}) {
+		t.Fatalf("nil Cache.Stats = %+v, want zero", got)
+	}
 }

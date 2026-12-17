@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/ozguragain/yuna/orchestrator/internal/config"
 	"github.com/ozguragain/yuna/orchestrator/internal/stats"
@@ -182,6 +183,109 @@ type FeedbackRequest struct {
 type FeedbackResponse struct {
 	Stored    bool   `json:"stored"`
 	ExampleID string `json:"example_id,omitempty"`
+}
+
+// HealthStatus mirrors HealthResponse in ai-engine/app/schemas.py.
+type HealthStatus struct {
+	Status                string `json:"status"`
+	Chroma                string `json:"chroma"`
+	RetrievalMode         string `json:"retrieval_mode"`
+	EmbedModel            string `json:"embed_model"`
+	DumpFingerprint       string `json:"dump_fingerprint"`
+	DumpTables            int    `json:"dump_tables"`
+	LLM                   string `json:"llm"`
+	LLMMode               string `json:"llm_mode"`
+	ResultAnalysisEnabled bool   `json:"result_analysis_enabled"`
+}
+
+// FeedbackItem mirrors FeedbackItem in ai-engine/app/schemas.py.
+type FeedbackItem struct {
+	ExampleID         string   `json:"example_id"`
+	Origin            string   `json:"origin"`
+	Lang              string   `json:"lang"`
+	Question          string   `json:"question"`
+	SQL               string   `json:"sql"`
+	Tables            []string `json:"tables"`
+	SchemaFingerprint string   `json:"schema_fingerprint"`
+	RequestID         string   `json:"request_id"`
+	CreatedAt         string   `json:"created_at"`
+}
+
+// FeedbackListResponse mirrors FeedbackListResponse in ai-engine/app/schemas.py.
+type FeedbackListResponse struct {
+	Items []FeedbackItem `json:"items"`
+	Total int            `json:"total"`
+}
+
+// FeedbackDeleteResponse mirrors FeedbackDeleteResponse in ai-engine/app/schemas.py.
+type FeedbackDeleteResponse struct {
+	Deleted   bool   `json:"deleted"`
+	ExampleID string `json:"example_id"`
+}
+
+// SchemaForeignKey mirrors SchemaForeignKey in ai-engine/app/schemas.py.
+type SchemaForeignKey struct {
+	Table  string `json:"table"`
+	Column string `json:"column"`
+}
+
+// SchemaColumn mirrors SchemaColumnInfo in ai-engine/app/schemas.py.
+type SchemaColumn struct {
+	Name     string            `json:"name"`
+	Type     string            `json:"type"`
+	Nullable bool              `json:"nullable"`
+	PK       bool              `json:"pk"`
+	FK       *SchemaForeignKey `json:"fk,omitempty"`
+	Comment  string            `json:"comment,omitempty"`
+}
+
+// SchemaTable mirrors SchemaTableInfo in ai-engine/app/schemas.py.
+type SchemaTable struct {
+	Name    string         `json:"name"`
+	Comment string         `json:"comment,omitempty"`
+	Columns []SchemaColumn `json:"columns"`
+}
+
+// SchemaSource mirrors SchemaSourceInfo in ai-engine/app/schemas.py.
+type SchemaSource struct {
+	Database   string `json:"database"`
+	SchemaName string `json:"schema_name"`
+	Tool       string `json:"tool"`
+}
+
+// SchemaResponse mirrors SchemaResponse in ai-engine/app/schemas.py.
+type SchemaResponse struct {
+	Version            int           `json:"version"`
+	GeneratedAt        string        `json:"generated_at"`
+	Source             SchemaSource  `json:"source"`
+	Fingerprint        string        `json:"fingerprint"`
+	RetrievalMode      string        `json:"retrieval_mode"`
+	TableCount         int           `json:"table_count"`
+	ColumnCount        int           `json:"column_count"`
+	GlossaryTermsCount int           `json:"glossary_terms_count"`
+	Tables             []SchemaTable `json:"tables"`
+}
+
+// ErrInvalidExampleID is returned when an example_id fails path-safety validation.
+var ErrInvalidExampleID = errors.New("ai: invalid example id")
+
+// ValidExampleID enforces a strict, path-safe identifier shape (1..64 chars,
+// ASCII letters/digits/._-, no ".." traversal).
+func ValidExampleID(id string) bool {
+	if len(id) < 1 || len(id) > 64 || strings.Contains(id, "..") {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		ch := id[i]
+		ok := (ch >= 'a' && ch <= 'z') ||
+			(ch >= 'A' && ch <= 'Z') ||
+			(ch >= '0' && ch <= '9') ||
+			ch == '_' || ch == '-' || ch == '.'
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // APIError is the engine's envelope: the code is stable, the message is for humans.
@@ -355,6 +459,92 @@ func (c *Client) Analyze(ctx context.Context, req AnalyzeRequest) (AnalyzeRespon
 	var out AnalyzeResponse
 	if err := json.NewDecoder(reply.Body).Decode(&out); err != nil {
 		return AnalyzeResponse{}, fmt.Errorf("decode: %w", err)
+	}
+	return out, nil
+}
+
+func (c *Client) doJSON(ctx context.Context, method string, endpoint *url.URL, sendToken bool, label string, out any) error {
+	httpReq, err := http.NewRequestWithContext(ctx, method, endpoint.String(), nil)
+	if err != nil {
+		return fmt.Errorf("request: %w", err)
+	}
+	if sendToken {
+		httpReq.Header.Set("X-Internal-Token", c.token.Reveal())
+	}
+
+	reply, err := c.http.Do(httpReq)
+	if err != nil {
+		return fmt.Errorf("%s: %w", label, err)
+	}
+	defer reply.Body.Close()
+
+	if reply.StatusCode != http.StatusOK {
+		return decodeError(reply)
+	}
+	if err := json.NewDecoder(reply.Body).Decode(out); err != nil {
+		return fmt.Errorf("decode: %w", err)
+	}
+	return nil
+}
+
+// Health fetches GET /healthz from ai-engine.
+func (c *Client) Health(ctx context.Context) (HealthStatus, error) {
+	var out HealthStatus
+	if err := c.doJSON(ctx, http.MethodGet, c.base.JoinPath("/healthz"), false, "health", &out); err != nil {
+		return HealthStatus{}, err
+	}
+	return out, nil
+}
+
+// ListFeedback fetches GET /v1/feedback?origin=... from ai-engine.
+func (c *Client) ListFeedback(ctx context.Context, origin string) (FeedbackListResponse, error) {
+	origin = strings.TrimSpace(origin)
+	if origin == "" {
+		origin = "all"
+	}
+	switch origin {
+	case "all", "seed", "feedback":
+	default:
+		return FeedbackListResponse{}, fmt.Errorf("invalid origin %q", origin)
+	}
+
+	endpoint := c.base.JoinPath("/v1/feedback")
+	q := endpoint.Query()
+	q.Set("origin", origin)
+	endpoint.RawQuery = q.Encode()
+
+	var out FeedbackListResponse
+	if err := c.doJSON(ctx, http.MethodGet, endpoint, true, "list feedback", &out); err != nil {
+		return FeedbackListResponse{}, err
+	}
+	if out.Items == nil {
+		out.Items = []FeedbackItem{}
+	}
+	return out, nil
+}
+
+// DeleteFeedback sends DELETE /v1/feedback/{example_id} to ai-engine.
+func (c *Client) DeleteFeedback(ctx context.Context, exampleID string) (FeedbackDeleteResponse, error) {
+	if !ValidExampleID(exampleID) {
+		return FeedbackDeleteResponse{}, fmt.Errorf("%w: %q", ErrInvalidExampleID, exampleID)
+	}
+
+	endpoint := c.base.JoinPath("/v1/feedback", url.PathEscape(exampleID))
+	var out FeedbackDeleteResponse
+	if err := c.doJSON(ctx, http.MethodDelete, endpoint, true, "delete feedback", &out); err != nil {
+		return FeedbackDeleteResponse{}, err
+	}
+	return out, nil
+}
+
+// Schema fetches the read-only catalog and fingerprint from GET /v1/schema.
+func (c *Client) Schema(ctx context.Context) (SchemaResponse, error) {
+	var out SchemaResponse
+	if err := c.doJSON(ctx, http.MethodGet, c.base.JoinPath("/v1/schema"), true, "schema", &out); err != nil {
+		return SchemaResponse{}, err
+	}
+	if out.Tables == nil {
+		out.Tables = []SchemaTable{}
 	}
 	return out, nil
 }
