@@ -42,6 +42,8 @@ DEFAULT_HEALTH_CMD = [
     "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=5).read().decode())",
 ]
 FLOAT_TOL = 1e-4
+# Both schema-miss and out-of-scope 422s are valid rejection wire codes (Week 8+).
+VALID_REJECT_CODES: frozenset[str] = frozenset({"NO_RELEVANT_SCHEMA", "OUT_OF_SCOPE"})
 
 
 # ---------------------------------------------------------------------------
@@ -304,7 +306,9 @@ def classify_case(
     detail = ""
 
     if is_reject:
-        if status == "rejected" and (not error_code or error_code == "NO_RELEVANT_SCHEMA"):
+        if (status == "rejected" and (not error_code or error_code in VALID_REJECT_CODES)) or (
+            status == "engine_error" and error_code in VALID_REJECT_CODES
+        ):
             ex_pass = True
             classification = "reject_correct"
         elif status == "db_error" and "permission denied" in error_message.lower() and row_count == 0:
@@ -348,7 +352,7 @@ def classify_case(
                 classification = "retrieval_miss"
             else:
                 classification = "llm_sql_error"
-        elif status == "rejected":
+        elif status == "rejected" or (status == "engine_error" and error_code in VALID_REJECT_CODES):
             classification = "false_reject"
             detail = error_message or error_code
         else:
