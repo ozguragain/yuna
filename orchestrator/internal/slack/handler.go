@@ -359,20 +359,16 @@ func (h *Handler) work(ctx context.Context, cmd slack.SlashCommand) {
 		return
 	}
 
-	piiMaskedCount := 0
-	if h.piiMode != "off" {
-		red := redact.Text(question)
-		if red.Count > 0 {
-			log.Printf("slack pii detected user=%s team=%s mode=%s pii_masked_count=%d pii_types=%s",
-				cmd.UserID, cmd.TeamID, h.piiMode, red.Count, red.TypesCSV())
-			if h.piiMode == "block" {
-				h.postCommandNotice(workCtx, cmd, "", piiBlockedMessage)
-				return
-			}
-			question = red.Text
-			piiMaskedCount = red.Count
+	question, red, blocked := h.applyInputPII(question)
+	if red.Count > 0 {
+		log.Printf("slack pii detected user=%s team=%s mode=%s pii_masked_count=%d pii_types=%s",
+			cmd.UserID, cmd.TeamID, h.piiMode, red.Count, red.TypesCSV())
+		if blocked {
+			h.postCommandNotice(workCtx, cmd, "", piiBlockedMessage)
+			return
 		}
 	}
+	piiMaskedCount := red.Count
 
 	req, err := h.store.Create(workCtx, store.NewRequest{
 		SlackUser:      cmd.UserID,
@@ -517,20 +513,16 @@ func (h *Handler) handleMention(ctx context.Context, ev *slackevents.AppMentionE
 		return
 	}
 
-	piiMaskedCount := 0
-	if h.piiMode != "off" {
-		red := redact.Text(message)
-		if red.Count > 0 {
-			log.Printf("slack mention pii detected user=%s channel=%s mode=%s pii_masked_count=%d pii_types=%s",
-				ev.User, ev.Channel, h.piiMode, red.Count, red.TypesCSV())
-			if h.piiMode == "block" {
-				h.postThreadText(workCtx, ev.Channel, replyThreadTS, "", piiBlockedMessage)
-				return
-			}
-			message = red.Text
-			piiMaskedCount = red.Count
+	message, red, blocked := h.applyInputPII(message)
+	if red.Count > 0 {
+		log.Printf("slack mention pii detected user=%s channel=%s mode=%s pii_masked_count=%d pii_types=%s",
+			ev.User, ev.Channel, h.piiMode, red.Count, red.TypesCSV())
+		if blocked {
+			h.postThreadText(workCtx, ev.Channel, replyThreadTS, "", piiBlockedMessage)
+			return
 		}
 	}
+	piiMaskedCount := red.Count
 
 	if h.mentioner == nil {
 		log.Printf("slack mention skipped: mentioner not configured channel=%s", ev.Channel)
@@ -1346,6 +1338,24 @@ func (h *Handler) ackEmpty(ctx context.Context, ack Acker, req *socketmode.Reque
 	if err := ack.Ack(ctx, req); err != nil {
 		log.Printf("slack ack failed envelope=%s err=%v", req.EnvelopeID, err)
 	}
+}
+
+// applyInputPII is the single entry gate shared by /query and @Yuna (and future
+// surfaces) to unwrap Slack mailto/tel mrkdwn links and apply structural PII
+// redaction before any text reaches SQLite, Slack error cards, or ai-engine.
+func (h *Handler) applyInputPII(raw string) (string, redact.Result, bool) {
+	normalized := normalizeSlackLinks(raw)
+	if h.piiMode == "off" {
+		return normalized, redact.Result{Text: normalized}, false
+	}
+	red := redact.Text(normalized)
+	if red.Count > 0 && h.piiMode == "block" {
+		return normalized, red, true
+	}
+	if red.Count > 0 {
+		return red.Text, red, false
+	}
+	return normalized, red, false
 }
 
 func normalizeSlackLinks(text string) string {

@@ -284,4 +284,4 @@ def test_redacted_pii_placeholder_in_sql_literal_is_rejected(dump):
             check_sql(bad_sql, dump=dump, mode="enforce")
         assert caught.value.code == "INVALID_OUTPUT"
         assert caught.value.retryable is False
-        assert "redacted PII" in caught.value.message
+        assert "REDACTED_PLACEHOLDER_IN_SQL" in caught.value.message

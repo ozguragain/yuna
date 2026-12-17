@@ -940,3 +940,32 @@ func TestStripMentionTagsNormalizesSlackMailtoAndTel(t *testing.T) {
 		t.Fatalf("tel redaction = count:%d text:%q", redTel.Count, redTel.Text)
 	}
 }
+
+func TestQueryAndMentionShareApplyInputPIIAndErrorCardRedacts(t *testing.T) {
+	h := NewHandler(nil, nil, nil, 0)
+	h.SetPIIMode("redact")
+
+	// Bare 10-digit TR phone with "telefon" cue in /query -> error card must never echo raw digits.
+	q, red, blocked := h.applyInputPII("telefon numarası 5051234545 olan müşterinin siparişlerini listele")
+	if blocked || red.Count != 1 {
+		t.Fatalf("applyInputPII phone = blocked:%v count:%d text:%q", blocked, red.Count, q)
+	}
+	errCard := errorMessage(q, "req_449959693ccc", &ai.APIError{
+		Code:    "NO_RELEVANT_SCHEMA",
+		Status:  422,
+		Message: "Müşteri tablosunda telefon numarası sütunu bulunmuyor.",
+	})
+	if strings.Contains(errCard, "5051234545") {
+		t.Fatalf("error card leaked raw phone number: %s", errCard)
+	}
+	if !strings.Contains(errCard, "[REDACTED_PHONE]") {
+		t.Fatalf("error card missing [REDACTED_PHONE]: %s", errCard)
+	}
+
+	// Mention mailto link and slash plain email must yield identical redacted input and count=1.
+	slashEmail, slashRed, _ := h.applyInputPII("mehmet@gmail.com müşterisinin sipariş miktarını çıkart")
+	mentionEmail, mentionRed, _ := h.applyInputPII(stripMentionTags("<@U0BOT> <mailto:mehmet@gmail.com|mehmet@gmail.com> müşterisinin sipariş miktarını çıkart"))
+	if slashEmail != mentionEmail || slashRed.Count != 1 || mentionRed.Count != 1 {
+		t.Fatalf("surface mismatch: slash=(%q, %d) mention=(%q, %d)", slashEmail, slashRed.Count, mentionEmail, mentionRed.Count)
+	}
+}
