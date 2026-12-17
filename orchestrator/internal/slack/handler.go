@@ -23,7 +23,10 @@ import (
 	"github.com/ozguragain/yuna/orchestrator/internal/store"
 )
 
-var mentionTagRe = regexp.MustCompile(`<@[A-Z0-9]+(?:\|[^>]+)?>`)
+var (
+	mentionTagRe   = regexp.MustCompile(`<@[A-Z0-9]+(?:\|[^>]+)?>`)
+	slackMailTelRe = regexp.MustCompile(`(?i)<(?:mailto|tel):([^|>]+)(?:\|[^>]+)?>`)
+)
 
 const (
 	defaultAITimeout     = 120 * time.Second
@@ -346,7 +349,7 @@ func (h *Handler) work(ctx context.Context, cmd slack.SlashCommand) {
 	workCtx, cancel := context.WithTimeout(ctx, h.workTimeout())
 	defer cancel()
 
-	question := strings.TrimSpace(cmd.Text)
+	question := normalizeSlackLinks(strings.TrimSpace(cmd.Text))
 	if question == "" {
 		h.postCommandNotice(workCtx, cmd, "", emptyQuestionMessage)
 		return
@@ -1345,8 +1348,13 @@ func (h *Handler) ackEmpty(ctx context.Context, ack Acker, req *socketmode.Reque
 	}
 }
 
+func normalizeSlackLinks(text string) string {
+	return slackMailTelRe.ReplaceAllString(text, "$1")
+}
+
 func stripMentionTags(text string) string {
 	cleaned := mentionTagRe.ReplaceAllString(text, " ")
+	cleaned = normalizeSlackLinks(cleaned)
 	return strings.Join(strings.Fields(cleaned), " ")
 }
 

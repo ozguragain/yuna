@@ -272,3 +272,16 @@ def test_zero_false_positives_on_all_golden_expected_sql():
             assert res.unknown == [], f"{item['id']} flagged unknown: {res.unknown}"
             checked_count += 1
     assert checked_count >= 35
+
+
+def test_redacted_pii_placeholder_in_sql_literal_is_rejected(dump):
+    for bad_sql in (
+        "SELECT COUNT(*) FROM orders o JOIN customers c ON c.id = o.customer_id WHERE c.full_name = '[REDACTED_EMAIL]'",
+        "SELECT id FROM customers WHERE full_name ILIKE '%[REDACTED_TCKN]%'",
+        "SELECT '[REDACTED_PHONE]' AS p",
+    ):
+        with pytest.raises(GuardError) as caught:
+            check_sql(bad_sql, dump=dump, mode="enforce")
+        assert caught.value.code == "INVALID_OUTPUT"
+        assert caught.value.retryable is False
+        assert "redacted PII" in caught.value.message
