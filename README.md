@@ -343,24 +343,33 @@ stale-fingerprint index fails fast at boot.
 - When enabled (`LLM_MODE=self_hosted` or explicit fixture opt-in `ALLOW_EXTERNAL_RESULT_ANALYSIS=true`), `POST /v1/analyze` runs with a DDL-free `<UNTRUSTED_TABLE_DATA>` prompt (`mode="inline"` `max_tokens=256` within `INLINE_ANALYZE_TIMEOUT=8s`; `mode="deep"` `max_tokens=600`), Slack broadcast mention escaping, and `numeric_guard` (`app/fidelity.py`) verifying numbers against Go stats + visible rows.
 - Published channel/thread results (never ephemeral `"Sadece Bana Göster"` results) are cached in RAM only (`orchestrator/internal/resultcache`, `RESULT_CACHE_TTL=30m`, max `RESULT_CACHE_MAX_ROWS=50`) alongside lightweight `@Yuna`-only `thread_turns` keyed by `(channel_id, thread_ts)`. Unambiguous follow-up summaries take Go's negative-guarded Fast-Path (0 extra `/v1/mention` roundtrips); diagnostic `"why"` mentions use AST `is_same_sql` 1× retry (with an explicit refresh exemption for `"tekrar çalıştır"`/`"yenile"`).
 
-### Evaluation
+### Admin Control Plane v0.1 (`/admin` & `/admin/v1/*`)
+
+- **Fail-closed & loopback-only:** Disabled by default when `ADMIN_TOKEN` is unset. When configured (`ADMIN_TOKEN`, min 16 chars), `orchestrator` starts a dedicated admin listener (default `127.0.0.1:8082` locally; `0.0.0.0:8082` inside Docker behind host loopback `127.0.0.1:${ADMIN_HOST_PORT:-8082}:8082`) alongside the existing unauthenticated `/healthz` probe.
+- **Security hardening:** Every `/admin/v1/*` route requires `Authorization: Bearer <ADMIN_TOKEN>` (`crypto/subtle.ConstantTimeCompare`; URL query tokens rejected with `401`), rejects non-loopback `Origin` headers with `403 FORBIDDEN_ORIGIN`, and returns `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`. `GET /admin` serves a zero-build, air-gapped `go:embed` console with a fresh per-request CSP nonce (`default-src 'none'; script-src 'nonce-...'; style-src 'nonce-...'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`), `sessionStorage` token gate, `"Token Temizle"` button, and `textContent`-only DOM rendering.
+- **Endpoints & 4-tab console (`Health`, `Audit`, `Published Reports`, `Feedback & Schema`):**
+  - `GET /admin/v1/health`: live Orchestrator (Slack 2× WSS, Postgres, RAM cache counters, active Zero-Egress/PII policy), SQLite KPIs, and degraded-safe `ai-engine` health proxy.
+  - `GET /admin/v1/audit` & `GET /admin/v1/published`: read-only SQLite governance views with hard pagination bounds (default `50`, max `100`) and zero row values.
+  - `GET /admin/v1/feedback` & `DELETE /admin/v1/feedback/{example_id}`: lists `seed`/`feedback` examples with `stale_fingerprint` flags, protects `origin="seed"` (`422`), and logs every delete mutation as tokenless structured JSON to stdout.
+  - `GET /admin/v1/schema` (backed by `ai-engine` `GET /v1/schema`): read-only `ai` view catalog and fingerprint (`make ingest` hot-reload is intentionally out of scope).
+
+### Evaluation & Documentation
 
 `make eval` runs [eval/run_eval.py](eval/run_eval.py) over the 50-question
 [eval/golden_set.yaml](eval/golden_set.yaml) via Go `orchestrator /app/ask`
 (`ai_readonly`, Python never connects to Postgres), reporting Execution Accuracy
-(EX), Retrieval Recall@k, Reject P/R, Retrieval Miss vs LLM SQL Error, and
-cold #1 vs warm 2..N latency and prompt-cache metrics. Use `make holding-up` /
-`make holding-down` to toggle the additive 42-table holding DWH overlay (56
-tables total). Week 5 before/after, prompt-cache, thinking, and 14-vs-56-table
-crossover findings live in [eval/matrix_week5.md](eval/matrix_week5.md); Week 7
-sibling-paraphrase learning loop, live `/v1/feedback` gate, and retry thinking
-escalation measurements (`cmd/ask -retry`) live in
-[eval/matrix_week7.md](eval/matrix_week7.md); Week 8 prompt refactor regression,
-`OUT_OF_SCOPE` calibration, `@Yuna` intent/follow-up matrix, and live feedback
-CRUD verification live in [eval/matrix_week8.md](eval/matrix_week8.md); Week 9
-routing boundary, diagnostic same-SQL guard, numerical fidelity (`inline`/`deep`),
-and prompt-injection red-team measurements live in
-[eval/matrix_week9.md](eval/matrix_week9.md).
+(EX), Retrieval Recall@k, Reject P/R (counting both `NO_RELEVANT_SCHEMA` and
+`OUT_OF_SCOPE`), Retrieval Miss vs LLM SQL Error, and cold #1 vs warm 2..N
+latency and prompt-cache metrics. Use `make holding-up` / `make holding-down` to
+toggle the additive 42-table holding DWH overlay (56 tables total). Weekly
+evaluation reports live in [eval/matrix_week5.md](eval/matrix_week5.md),
+[eval/matrix_week7.md](eval/matrix_week7.md),
+[eval/matrix_week8.md](eval/matrix_week8.md),
+[eval/matrix_week9.md](eval/matrix_week9.md), and the consolidated 10-week final
+evaluation and 8-layer Zero-Trust verification matrix in
+[eval/matrix_week10_final.md](eval/matrix_week10_final.md). The live demo script
+is in [docs/demo_script.md](docs/demo_script.md) and the final technical/thesis
+report in [docs/thesis_report.md](docs/thesis_report.md).
 
 `make check-dump` fails when `data/schema_dump.json` drifts from the views in
 `infra/postgres/03_ai_views.sql` (pass `--overlay infra/postgres/05_holding_overlay.sql`
@@ -369,8 +378,9 @@ when the holding overlay is active), and needs no database.
 ## Layout
 
 ```
-ai-engine/            FastAPI service: health, SQL generation, prompt and guard
-eval/golden_set.yaml  NL-to-SQL acceptance questions
+ai-engine/            FastAPI service: health, schema, SQL generation, mention, analyze, feedback
+docs/                 Live demo script (demo_script.md) and final technical/thesis report (thesis_report.md)
+eval/golden_set.yaml  NL-to-SQL acceptance questions and weekly/final evaluation matrices
 infra/postgres/       01 schema, 02 seed, 03 ai views, 04 ai role and grants, verifier
-orchestrator/         Go module: config, dbexec contract, SQLite store and migrations
+orchestrator/         Go module: config, dbexec, SQLite store, stats, resultcache, Slack & Admin Control Plane
 ```
