@@ -2,9 +2,7 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -134,50 +132,80 @@ func (s *Store) SavePublishedReport(ctx context.Context, in NewPublishedReport, 
 // LatestPublishedReportForThread returns the most recently published report in
 // the given channel and thread (matching either root_thread_ts or message_ts).
 func (s *Store) LatestPublishedReportForThread(ctx context.Context, channelID, rootThreadTS string) (PublishedReport, bool, error) {
+	reports, err := s.RecentPublishedReportsForThread(ctx, channelID, rootThreadTS, 1)
+	if err != nil {
+		return PublishedReport{}, false, err
+	}
+	if len(reports) == 0 {
+		return PublishedReport{}, false, nil
+	}
+	return reports[len(reports)-1], true, nil
+}
+
+// RecentPublishedReportsForThread returns up to limit most recently published
+// reports in the given channel and thread (strictly isolated by channel_id and
+// root_thread_ts/message_ts), ordered chronologically from oldest to newest.
+func (s *Store) RecentPublishedReportsForThread(ctx context.Context, channelID, rootThreadTS string, limit int) ([]PublishedReport, error) {
 	if strings.TrimSpace(channelID) == "" || strings.TrimSpace(rootThreadTS) == "" {
-		return PublishedReport{}, false, fmt.Errorf("%w: channel_id and root_thread_ts are required", ErrInvalidArgument)
+		return nil, fmt.Errorf("%w: channel_id and root_thread_ts are required", ErrInvalidArgument)
+	}
+	if limit <= 0 {
+		limit = 3
+	}
+	if limit > 10 {
+		limit = 10
 	}
 
-	row := s.db.QueryRowContext(ctx, `
+	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, request_id, channel_id, root_thread_ts, message_ts, slack_user,
 		       actor_role, question, sql, explanation, columns_json, tables_json,
 		       row_count, truncated, created_at
 		  FROM published_reports
 		 WHERE channel_id = ? AND (root_thread_ts = ? OR message_ts = ?)
 		 ORDER BY id DESC
-		 LIMIT 1`,
-		channelID, rootThreadTS, rootThreadTS)
-
-	var (
-		rep        PublishedReport
-		colsJSON   string
-		tablesJSON string
-		truncated  int
-		createdAt  string
-	)
-	if err := row.Scan(
-		&rep.ID, &rep.RequestID, &rep.ChannelID, &rep.RootThreadTS, &rep.MessageTS,
-		&rep.SlackUser, &rep.ActorRole, &rep.Question, &rep.SQL, &rep.Explanation,
-		&colsJSON, &tablesJSON, &rep.RowCount, &truncated, &createdAt,
-	); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return PublishedReport{}, false, nil
-		}
-		return PublishedReport{}, false, fmt.Errorf("store: latest published report: %w", err)
-	}
-
-	if err := json.Unmarshal([]byte(colsJSON), &rep.Columns); err != nil {
-		return PublishedReport{}, false, fmt.Errorf("store: decode published columns: %w", err)
-	}
-	if err := json.Unmarshal([]byte(tablesJSON), &rep.Tables); err != nil {
-		return PublishedReport{}, false, fmt.Errorf("store: decode published tables: %w", err)
-	}
-	rep.Truncated = truncated == 1
-
-	var err error
-	rep.CreatedAt, err = parseTime(createdAt)
+		 LIMIT ?`,
+		channelID, rootThreadTS, rootThreadTS, limit)
 	if err != nil {
-		return PublishedReport{}, false, fmt.Errorf("store: parse published created_at: %w", err)
+		return nil, fmt.Errorf("store: recent published reports: %w", err)
 	}
-	return rep, true, nil
+	defer rows.Close()
+
+	var desc []PublishedReport
+	for rows.Next() {
+		var (
+			rep        PublishedReport
+			colsJSON   string
+			tablesJSON string
+			truncated  int
+			createdAt  string
+		)
+		if err := rows.Scan(
+			&rep.ID, &rep.RequestID, &rep.ChannelID, &rep.RootThreadTS, &rep.MessageTS,
+			&rep.SlackUser, &rep.ActorRole, &rep.Question, &rep.SQL, &rep.Explanation,
+			&colsJSON, &tablesJSON, &rep.RowCount, &truncated, &createdAt,
+		); err != nil {
+			return nil, fmt.Errorf("store: scan published report: %w", err)
+		}
+		if err := json.Unmarshal([]byte(colsJSON), &rep.Columns); err != nil {
+			return nil, fmt.Errorf("store: decode published columns: %w", err)
+		}
+		if err := json.Unmarshal([]byte(tablesJSON), &rep.Tables); err != nil {
+			return nil, fmt.Errorf("store: decode published tables: %w", err)
+		}
+		rep.Truncated = truncated == 1
+		rep.CreatedAt, err = parseTime(createdAt)
+		if err != nil {
+			return nil, fmt.Errorf("store: parse published created_at: %w", err)
+		}
+		desc = append(desc, rep)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: recent published reports rows: %w", err)
+	}
+
+	// Reverse into chronological order (oldest -> newest) for conversational history.
+	for i, j := 0, len(desc)-1; i < j; i, j = i+1, j-1 {
+		desc[i], desc[j] = desc[j], desc[i]
+	}
+	return desc, nil
 }

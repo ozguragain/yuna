@@ -1190,3 +1190,102 @@ func TestMigration0003PreservesWeek7Data(t *testing.T) {
 		t.Fatalf("post-upgrade SavePublishedReport: %v", err)
 	}
 }
+
+func TestRecentPublishedReportsForThreadChronologicalAndIsolated(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	saveTurn := func(ch, rootTS, msgTS, q, sql string, tables []string) {
+		req, err := s.Create(ctx, NewRequest{
+			SlackUser:     "U1",
+			Question:      q,
+			ChannelID:     ch,
+			ThreadTS:      rootTS,
+			SourceSurface: SourceSurfaceMention,
+		}, testNow)
+		if err != nil {
+			t.Fatalf("Create(%s): %v", q, err)
+		}
+		if _, err := s.SavePublishedReport(ctx, NewPublishedReport{
+			RequestID:    req.ID,
+			ChannelID:    ch,
+			RootThreadTS: rootTS,
+			MessageTS:    msgTS,
+			SlackUser:    "U1",
+			Question:     q,
+			SQL:          sql,
+			Columns:      []string{"val"},
+			Tables:       tables,
+			RowCount:     3,
+		}, testNow); err != nil {
+			t.Fatalf("SavePublishedReport(%s): %v", q, err)
+		}
+	}
+
+	// 4 turns in thread T1, plus 1 turn in another thread T2 and another channel C2.
+	saveTurn("C1", "1700000001.000001", "1700000001.000001", "Tur 1", "SELECT 1 FROM orders", []string{"orders"})
+	saveTurn("C1", "1700000001.000001", "1700000002.000001", "Tur 2", "SELECT 2 FROM orders", []string{"orders", "products"})
+	saveTurn("C1", "1700000099.000001", "1700000099.000001", "Diğer Thread", "SELECT 9 FROM customers", []string{"customers"})
+	saveTurn("C2", "1700000001.000001", "1700000003.000001", "Diğer Kanal", "SELECT 8 FROM customers", []string{"customers"})
+	saveTurn("C1", "1700000001.000001", "1700000004.000001", "Tur 3", "SELECT 3 FROM orders", []string{"order_items", "orders", "products"})
+	saveTurn("C1", "1700000001.000001", "1700000005.000001", "Tur 4", "SELECT 4 FROM orders", []string{"customers", "order_items", "orders", "products"})
+
+	got, err := s.RecentPublishedReportsForThread(ctx, "C1", "1700000001.000001", 3)
+	if err != nil {
+		t.Fatalf("RecentPublishedReportsForThread: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("len = %d, want 3", len(got))
+	}
+	// Must be chronological (oldest -> newest): Tur 2, Tur 3, Tur 4 (no leakage from T2 or C2).
+	wantQuestions := []string{"Tur 2", "Tur 3", "Tur 4"}
+	for i, want := range wantQuestions {
+		if got[i].Question != want {
+			t.Errorf("got[%d].Question = %q, want %q", i, got[i].Question, want)
+		}
+	}
+	if len(got[2].Tables) != 4 || got[2].Tables[0] != "customers" {
+		t.Errorf("got[2].Tables = %v, want 4 tables starting with customers", got[2].Tables)
+	}
+}
+
+func TestArtifactRewriteContextPersistsWithoutChangingHash(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	base := Artifact{Kind: "query", Tool: "postgres.query", SQL: "SELECT id FROM orders"}
+	withRW := Artifact{
+		Kind:   "query",
+		Tool:   "postgres.query",
+		SQL:    "SELECT id FROM orders",
+		Tables: []string{"orders"},
+		RewriteContext: &RewriteContext{
+			IsFollowup:      true,
+			StandaloneQuery: "2025 Ocak en çok satan 5 ürünün şehre göre kırılımı",
+			Keywords:        []string{"şehir", "müşteri"},
+		},
+	}
+	if base.Hash() != withRW.Hash() {
+		t.Fatalf("RewriteContext changed Artifact.Hash(): %s vs %s", base.Hash(), withRW.Hash())
+	}
+
+	req, err := s.Create(ctx, NewRequest{SlackUser: "U1", Question: "bunu şehre göre böl"}, testNow)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := s.SetPending(ctx, req.ID, withRW, testNow.Add(time.Hour), testNow); err != nil {
+		t.Fatalf("SetPending: %v", err)
+	}
+	got, err := s.Get(ctx, req.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.Artifact == nil || got.Artifact.RewriteContext == nil {
+		t.Fatalf("RewriteContext lost on SQLite roundtrip: %+v", got.Artifact)
+	}
+	if !got.Artifact.RewriteContext.IsFollowup ||
+		got.Artifact.RewriteContext.StandaloneQuery != withRW.RewriteContext.StandaloneQuery ||
+		len(got.Artifact.RewriteContext.Keywords) != 2 {
+		t.Fatalf("unexpected RewriteContext after Get: %+v", got.Artifact.RewriteContext)
+	}
+}

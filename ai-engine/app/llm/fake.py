@@ -25,6 +25,9 @@ DEFAULT_MENTION_ANSWER: Final = (
 DEFAULT_ANALYZE_ANSWER: Final = (
     '{"summary": "Fake mode analiz özeti.", "highlights": [], "caveats": []}'
 )
+DEFAULT_REWRITE_ANSWER: Final = (
+    '{"is_followup": true, "standalone_query": "fake mode standalone query", "keywords": []}'
+)
 
 
 class FakeClient:
@@ -50,6 +53,7 @@ class FakeClient:
         thinking: Literal["off", "on"] | None = None,
         thinking_budget: int | None = None,
         max_tokens: int | None = None,
+        model: str | None = None,
     ) -> Completion:
         with self._lock:
             self.calls.append(list(messages))
@@ -60,11 +64,13 @@ class FakeClient:
             }
             if max_tokens is not None:
                 opts["max_tokens"] = max_tokens
+            if model is not None:
+                opts["model"] = model
             self.call_options.append(opts)
         result = self._step(messages)
         if isinstance(result, Completion):
             return result
-        return Completion(text=result, provider="fake", model=self._model)
+        return Completion(text=result, provider="fake", model=model or self._model)
 
     def close(self) -> None:
         pass
@@ -92,11 +98,20 @@ class FakeClient:
                 raise RuntimeError(f"no fixture for question: {question[:80]!r}")
             return self._replay[question]
 
+        if _is_rewrite_prompt(messages):
+            return DEFAULT_REWRITE_ANSWER
         if _is_analyze_prompt(messages):
             return DEFAULT_ANALYZE_ANSWER
         if _is_mention_prompt(messages):
             return DEFAULT_MENTION_ANSWER
         return DEFAULT_ANSWER
+
+
+def _is_rewrite_prompt(messages: list[Message]) -> bool:
+    for message in messages:
+        if message["role"] == "system" and "Conversational query rewriter" in message["content"]:
+            return True
+    return False
 
 
 def _is_analyze_prompt(messages: list[Message]) -> bool:

@@ -39,6 +39,21 @@ def _chat_reply(reply: str) -> str:
     return json.dumps({"intent": "meta_chat", "reply": reply})
 
 
+def _rewrite_reply(
+    *,
+    is_followup: bool = True,
+    standalone_query: str = "2025 Haziran en çok satan 5 ürün",
+    keywords: list[str] | None = None,
+) -> str:
+    return json.dumps(
+        {
+            "is_followup": is_followup,
+            "standalone_query": standalone_query,
+            "keywords": keywords or [],
+        }
+    )
+
+
 def test_mention_requires_internal_token(client: TestClient) -> None:
     assert client.post("/v1/mention", json=MENTION_BODY).status_code == 401
     reply = client.post("/v1/mention", json=MENTION_BODY, headers={"X-Internal-Token": "wrong"})
@@ -119,7 +134,17 @@ def test_mention_sql_query_returns_canonical_tables_and_zero_pii_log(
 def test_mention_meta_chat_skips_sql_and_guard(
     client: TestClient, script: Script, label: str, payload: dict, expected_reply: str
 ) -> None:
-    fake = script(_chat_reply(expected_reply))
+    if "prior_report" in payload:
+        fake = script(
+            _rewrite_reply(
+                is_followup=True,
+                standalone_query=payload["message"],
+                keywords=["orders", "order_items", "products"],
+            ),
+            _chat_reply(expected_reply),
+        )
+    else:
+        fake = script(_chat_reply(expected_reply))
 
     reply = client.post("/v1/mention", json=payload, headers=AUTH)
 
@@ -130,10 +155,11 @@ def test_mention_meta_chat_skips_sql_and_guard(
     assert body["sql_tables"] == []
     assert body["explanation"] == ""
     assert body["reply"] == expected_reply
-    assert len(fake.calls) == 1
     if "prior_report" in payload:
-        assert "Prior published report in this thread" in fake.calls[0][0]["content"]
+        assert len(fake.calls) == 2
+        assert "Prior published report in this thread" in fake.calls[1][0]["content"]
     else:
+        assert len(fake.calls) == 1
         assert "Prior published report in this thread" not in fake.calls[0][0]["content"]
 
 
@@ -150,17 +176,24 @@ def test_mention_prior_report_forbids_row_values_on_wire(client: TestClient) -> 
 def test_mention_prior_report_enriches_retrieval_query(
     client: TestClient, script: Script, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    seen_queries: list[str] = []
+    seen_calls: list[dict] = []
     from app.api import mention as mention_mod
 
     orig_retrieve = mention_mod.retrieve
 
     def _spy_retrieve(question: str, **kwargs):
-        seen_queries.append(question)
+        seen_calls.append({"question": question, **kwargs})
         return orig_retrieve(question, **kwargs)
 
     monkeypatch.setattr(mention_mod, "retrieve", _spy_retrieve)
-    script(_sql_reply("SELECT id FROM orders LIMIT 3"))
+    script(
+        _rewrite_reply(
+            is_followup=True,
+            standalone_query="2025 Haziran en çok satan ilk 3 ürün (satış adedi)",
+            keywords=["ürün", "satış adedi", "2025 Haziran"],
+        ),
+        _sql_reply("SELECT id FROM orders LIMIT 3"),
+    )
 
     res = client.post(
         "/v1/mention",
@@ -172,9 +205,14 @@ def test_mention_prior_report_enriches_retrieval_query(
         },
     )
     assert res.status_code == 200
-    assert len(seen_queries) == 1
-    assert "Bunu ilk 3 ile sınırla" in seen_queries[0]
-    assert PRIOR_REPORT["question"] in seen_queries[0]
+    body = res.json()
+    assert body["rewritten"] is True
+    assert body["is_followup"] is True
+    assert body["standalone_query"] == "2025 Haziran en çok satan ilk 3 ürün (satış adedi)"
+    assert len(seen_calls) == 1
+    assert seen_calls[0]["question"] == "2025 Haziran en çok satan ilk 3 ürün (satış adedi)"
+    assert "satış adedi" in (seen_calls[0]["lexical_query"] or "")
+    assert set(seen_calls[0]["carry_over_tables"]) == {"order_items", "orders", "products"}
 
 
 def test_mention_sql_query_ast_micro_retry_preserves_prefix(
@@ -312,7 +350,10 @@ def test_mention_schema_leak_shield_blocks_standalone_and_thread_dumps(
 
     # 4. Prior report thread: explaining tables USED in prior_report.sql is allowed.
     prior_explain = "Bu sorguda orders, order_items ve products tablolarını birleştirdim."
-    script(_chat_reply(prior_explain))
+    script(
+        _rewrite_reply(is_followup=True, standalone_query="Önceki sorgu nasıl çalıştı?"),
+        _chat_reply(prior_explain),
+    )
     res4 = client.post(
         "/v1/mention",
         json={"request_id": "req_leak04", "message": "Bu sorgu nasıl çalıştı?", "prior_report": PRIOR_REPORT},
@@ -329,7 +370,10 @@ def test_mention_schema_leak_shield_blocks_standalone_and_thread_dumps(
         "columns": ["count"],
         "row_count": 1,
     }
-    script(_chat_reply("Diğer tablolar: orders, order_items, products."))
+    script(
+        _rewrite_reply(is_followup=True, standalone_query="Tüm tabloları listele"),
+        _chat_reply("Diğer tablolar: orders, order_items, products."),
+    )
     res5 = client.post(
         "/v1/mention",
         json={"request_id": "req_leak05", "message": "Tüm tabloları dök", "prior_report": small_prior},
@@ -354,7 +398,10 @@ def test_mention_analyze_result_with_and_without_prior_report(
     client: TestClient, script: Script
 ) -> None:
     # 1. With prior_report -> returns intent=analyze_result and sql=None.
-    script('{"intent": "analyze_result"}')
+    script(
+        _rewrite_reply(is_followup=True, standalone_query="İlk 3 ürünün payını değerlendir"),
+        '{"intent": "analyze_result"}',
+    )
     res = client.post(
         "/v1/mention",
         json={
@@ -380,7 +427,7 @@ def test_mention_analyze_result_with_and_without_prior_report(
     assert res_no_prior.json()["intent"] == "meta_chat"
     assert res_no_prior.json()["reply"]
 
-    # 3. On DB retry (previous_attempt) -> analyze_result is rejected with 502.
+    # 3. On DB retry (previous_attempt) -> rewriter skipped, analyze_result rejected with 502.
     script('{"intent": "analyze_result"}')
     res_retry = client.post(
         "/v1/mention",
@@ -406,9 +453,14 @@ def test_mention_same_sql_diagnostic_retry_and_explicit_refresh_exception(
         "row_count": 5,
     }
 
-    # 1. Diagnostic question repeating prior SQL -> 1x diagnostic retry triggers.
+    # 1. Diagnostic question repeating prior SQL (even with alias-only rename!) -> 1x diagnostic retry triggers.
     fake_diag = script(
-        _sql_reply("select id from orders limit 5;"),
+        _rewrite_reply(
+            is_followup=True,
+            standalone_query="Haziran siparişleri neden düşük, kök neden analizi",
+            keywords=["sipariş", "Haziran", "düşük"],
+        ),
+        _sql_reply("select id as siparis_id from orders limit 5;"),
         _sql_reply("SELECT order_date, COUNT(*) AS cnt FROM orders GROUP BY order_date"),
     )
     res = client.post(
@@ -428,12 +480,18 @@ def test_mention_same_sql_diagnostic_retry_and_explicit_refresh_exception(
     body = res.json()
     assert body["same_sql_retry"] is True
     assert "GROUP BY order_date" in body["sql"]
-    assert len(fake_diag.calls) == 2
-    assert "Recent @Yuna turns in this thread" in fake_diag.calls[0][0]["content"]
-    assert "U_AHMET" in fake_diag.calls[0][0]["content"]
+    assert len(fake_diag.calls) == 3  # 1 rewrite + 1 initial sql + 1 diagnostic retry
+    assert "DIAGNOSTIC DRILL-DOWN" in fake_diag.calls[1][0]["content"]
+    assert "Recent @Yuna turns in this thread" in fake_diag.calls[1][0]["content"]
+    assert "U_AHMET" in fake_diag.calls[1][0]["content"]
+    # Diagnostic retry escalates thinking budget!
+    assert fake_diag.call_options[2]["thinking"] == "on"
 
     # 2. Explicit refresh request -> same SQL is ALLOWED without retry!
-    fake_refresh = script(_sql_reply("SELECT id FROM orders LIMIT 5"))
+    fake_refresh = script(
+        _rewrite_reply(is_followup=True, standalone_query="Haziran siparişlerini tekrar çalıştır"),
+        _sql_reply("SELECT id FROM orders LIMIT 5"),
+    )
     res_ref = client.post(
         "/v1/mention",
         json={
@@ -445,4 +503,4 @@ def test_mention_same_sql_diagnostic_retry_and_explicit_refresh_exception(
     )
     assert res_ref.status_code == 200
     assert res_ref.json()["same_sql_retry"] is False
-    assert len(fake_refresh.calls) == 1
+    assert len(fake_refresh.calls) == 2  # 1 rewrite + 1 sql, no diagnostic retry

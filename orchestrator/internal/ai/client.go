@@ -83,7 +83,23 @@ type PriorReport struct {
 	SQL         string   `json:"sql"`
 	Explanation string   `json:"explanation,omitempty"`
 	Columns     []string `json:"columns,omitempty"`
+	Tables      []string `json:"tables,omitempty"`
 	RowCount    int      `json:"row_count"`
+}
+
+// ThreadSQLTurn mirrors ThreadSQLTurn in ai-engine/app/schemas.py (compressed SQL history).
+type ThreadSQLTurn struct {
+	Question string   `json:"question"`
+	SQL      string   `json:"sql"`
+	Tables   []string `json:"tables,omitempty"`
+}
+
+// RewriteContext mirrors RewriteContext in ai-engine/app/schemas.py so retries
+// preserve pre-retrieval rewriting without an extra rewriter LLM call.
+type RewriteContext struct {
+	IsFollowup      bool     `json:"is_followup"`
+	StandaloneQuery string   `json:"standalone_query"`
+	Keywords        []string `json:"keywords,omitempty"`
 }
 
 // ThreadTurn mirrors ThreadTurn in ai-engine/app/schemas.py (metadata only, no rows).
@@ -101,8 +117,10 @@ type MentionRequest struct {
 	UserContext     *UserContext     `json:"user_context,omitempty"`
 	Options         Options          `json:"options,omitempty"`
 	PriorReport     *PriorReport     `json:"prior_report,omitempty"`
+	ThreadHistory   []ThreadSQLTurn  `json:"thread_history,omitempty"`
 	ThreadTurns     []ThreadTurn     `json:"thread_turns,omitempty"`
 	PreviousAttempt *PreviousAttempt `json:"previous_attempt,omitempty"`
+	RewriteContext  *RewriteContext  `json:"rewrite_context,omitempty"`
 }
 
 // MentionResponse mirrors MentionResponse in ai-engine/app/schemas.py.
@@ -126,6 +144,11 @@ type MentionResponse struct {
 	SameSQLRetry      bool        `json:"same_sql_retry,omitempty"`
 	RetryThinking     bool        `json:"retry_thinking,omitempty"`
 	GuardUnknown      int         `json:"guard_unknown,omitempty"`
+	Rewritten         bool        `json:"rewritten,omitempty"`
+	IsFollowup        *bool       `json:"is_followup,omitempty"`
+	RewriteFallback   bool        `json:"rewrite_fallback,omitempty"`
+	StandaloneQuery   string      `json:"standalone_query,omitempty"`
+	RewriteKeywords   []string    `json:"rewrite_keywords,omitempty"`
 	Model             Model       `json:"model"`
 	LatencyMS         int         `json:"latency_ms"`
 }

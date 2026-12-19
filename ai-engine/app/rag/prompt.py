@@ -25,7 +25,7 @@ from app.llm.base import Message
 from app.rag.glossary import Glossary
 from app.rag.retriever import Retrieved
 from app.rag.schema import Column, Dump, Table, render_table
-from app.schemas import AnalyzeMode, PreviousAttempt, PriorReport, ResultStats, ThreadTurn
+from app.schemas import AnalyzeMode, PreviousAttempt, PriorReport, ResultStats, ThreadSQLTurn, ThreadTurn
 
 log = logging.getLogger(__name__)
 
@@ -166,6 +166,10 @@ def build_mention_messages(
     locale: str,
     prior_report: PriorReport | None = None,
     thread_turns: list[ThreadTurn] | None = None,
+    thread_history: list[ThreadSQLTurn] | None = None,
+    standalone_query: str | None = None,
+    is_followup: bool | None = None,
+    is_diagnostic: bool = False,
     previous_attempt: PreviousAttempt | None = None,
     reference_date: date | None = None,
     glossary_sql_hints: bool = False,
@@ -187,9 +191,22 @@ def build_mention_messages(
             _MENTION_ANSWER_SHAPE,
         ]
     )
-    if prior_report is not None:
+    include_prior = prior_report is not None and is_followup is not False
+    if include_prior and prior_report is not None:
+        if thread_history and len(thread_history) > 1:
+            parts.append(_format_earlier_history(thread_history[:-1]))
         parts.append(_format_prior_report(prior_report))
-    if thread_turns:
+        resolved = (standalone_query or "").strip()
+        if resolved and resolved.lower() != message.strip().lower():
+            parts.append(
+                "Resolved follow-up query (for disambiguation only; honor the user's original wording):\n"
+                f"{resolved}\n"
+            )
+        if is_diagnostic:
+            parts.append(_DIAGNOSTIC_FOLLOWUP_DIRECTIVE)
+        elif is_followup is True:
+            parts.append(_REFINEMENT_FOLLOWUP_DIRECTIVE)
+    if thread_turns and is_followup is not False:
         parts.append(_format_thread_turns(thread_turns))
     _append_dynamic_tail(parts, retrieved, previous_attempt)
     parts.append(_MENTION_GUARDRAILS)
@@ -247,6 +264,38 @@ def _shared_static_prefix(
     return parts
 
 
+_REFINEMENT_FOLLOWUP_DIRECTIVE: Final = (
+    "Follow-up directive (refinement & metric continuity):\n"
+    "- Modify the prior verified SQL instead of guessing joins from scratch.\n"
+    "- Preserve the prior SQL's metric expression and unit (for example, keep SUM(oi.quantity) "
+    "for unit quantity/sales volume; NEVER silently swap it to SUM(o.total_amount) revenue or "
+    "drop order_items) unless the user explicitly asks to switch metrics.\n"
+    "- Keep the prior base tables and status filters, changing only the requested period, "
+    "breakdown, filter, or limit.\n"
+)
+
+_DIAGNOSTIC_FOLLOWUP_DIRECTIVE: Final = (
+    "Follow-up directive (DIAGNOSTIC DRILL-DOWN):\n"
+    "- NEVER copy or repeat the prior report's SQL or merely rename its aliases.\n"
+    "- Focus directly on the specific segment, category, product, or period the user asked about "
+    "(filter or compare that segment against peers or the prior period).\n"
+    "- Add concrete root-cause metrics from the schema (order count, item quantity, average "
+    "basket/unit price, unique customers, cancellation/return rate, or SKU/stock count) rather "
+    "than repeating the prior headline summary.\n"
+)
+
+
+def _format_earlier_history(turns: list[ThreadSQLTurn]) -> str:
+    lines = ["Earlier thread SQL turns (metadata only, oldest to newest):"]
+    for idx, turn in enumerate(turns, 1):
+        tables = ", ".join(turn.tables) if turn.tables else "(unknown)"
+        sql_compact = " ".join(turn.sql.split())
+        lines.append(
+            f"- Turn {idx}: Q={turn.question.strip()} | Tables=[{tables}] | SQL={sql_compact}"
+        )
+    return "\n".join(lines) + "\n"
+
+
 def _format_prior_report(prior_report: PriorReport) -> str:
     cols = ", ".join(prior_report.columns) if prior_report.columns else "(none)"
     lines = [
@@ -254,6 +303,8 @@ def _format_prior_report(prior_report: PriorReport) -> str:
         f"Question: {prior_report.question.strip()}",
         f"SQL: {prior_report.sql.strip()}",
     ]
+    if prior_report.tables:
+        lines.append(f"Tables: {', '.join(prior_report.tables)}")
     if prior_report.explanation.strip():
         lines.append(f"Explanation: {prior_report.explanation.strip()}")
     lines.append(f"Columns: {cols}")

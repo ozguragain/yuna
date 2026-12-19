@@ -38,6 +38,7 @@ const (
 	feedbackTimeout      = 5 * time.Second
 	approvalTTL          = 15 * time.Minute
 	maxQuestionRunes     = 500
+	maxThreadHistoryLen  = 3
 )
 
 // Generator is the subset of ai.Client used by Handler.
@@ -533,19 +534,21 @@ func (h *Handler) handleMention(ctx context.Context, ev *slackevents.AppMentionE
 	// resultcache, and thread_turns when mentioned inside a thread; main-channel
 	// mentions always start fresh.
 	var (
-		priorReport *ai.PriorReport
-		cachedEntry resultcache.Entry
-		hasCached   bool
-		turns       []ai.ThreadTurn
-		threadKey   resultcache.Key
+		priorReport   *ai.PriorReport
+		threadHistory []ai.ThreadSQLTurn
+		cachedEntry   resultcache.Entry
+		hasCached     bool
+		turns         []ai.ThreadTurn
+		threadKey     resultcache.Key
 	)
 	if ev.ThreadTimeStamp != "" {
 		threadKey = resultcache.Key{ChannelID: ev.Channel, ThreadTS: ev.ThreadTimeStamp}
-		rep, ok, lerr := h.store.LatestPublishedReportForThread(workCtx, ev.Channel, ev.ThreadTimeStamp)
+		recent, lerr := h.store.RecentPublishedReportsForThread(workCtx, ev.Channel, ev.ThreadTimeStamp, maxThreadHistoryLen)
 		if lerr != nil {
-			log.Printf("slack load prior report failed channel=%s err=%v", ev.Channel, lerr)
-		} else if ok {
-			priorReport = priorReportFromStore(rep)
+			log.Printf("slack load prior reports failed channel=%s err=%v", ev.Channel, lerr)
+		} else if len(recent) > 0 {
+			priorReport = priorReportFromStore(recent[len(recent)-1])
+			threadHistory = threadHistoryFromStore(recent)
 		}
 		if h.resultCache != nil {
 			now := h.now()
@@ -568,11 +571,12 @@ func (h *Handler) handleMention(ctx context.Context, ev *slackevents.AppMentionE
 
 	mentionReqID := ai.NewRequestID()
 	mres, err := h.mentioner.Mention(workCtx, ai.MentionRequest{
-		RequestID:   mentionReqID,
-		Message:     message,
-		UserContext: &ai.UserContext{Locale: "tr", Role: store.DefaultActorRole},
-		PriorReport: priorReport,
-		ThreadTurns: turns,
+		RequestID:     mentionReqID,
+		Message:       message,
+		UserContext:   &ai.UserContext{Locale: "tr", Role: store.DefaultActorRole},
+		PriorReport:   priorReport,
+		ThreadHistory: threadHistory,
+		ThreadTurns:   turns,
 	})
 	if err != nil {
 		log.Printf("slack mention failed req_id=%s channel=%s err=%v", mentionReqID, ev.Channel, err)
@@ -643,6 +647,7 @@ func (h *Handler) handleMention(ctx context.Context, ev *slackevents.AppMentionE
 
 	engineReqID := engineRequestID(req.ID)
 	res := mentionToGenerateResponse(mres, engineReqID)
+	rewriteCtx := rewriteContextFromMention(mres)
 
 	var (
 		preview   *dbexec.Preview
@@ -653,10 +658,12 @@ func (h *Handler) handleMention(ctx context.Context, ev *slackevents.AppMentionE
 		if perr != nil && isRetryableDBError(perr) {
 			log.Printf("slack mention preview retry req_id=%s id=%s channel=%s err=%v", engineReqID, req.ID, ev.Channel, perr)
 			retryMres, rerr := h.mentioner.Mention(workCtx, ai.MentionRequest{
-				RequestID:   engineReqID,
-				Message:     message,
-				UserContext: &ai.UserContext{Locale: "tr", Role: req.ActorRole},
-				PriorReport: priorReport,
+				RequestID:      engineReqID,
+				Message:        message,
+				UserContext:    &ai.UserContext{Locale: "tr", Role: req.ActorRole},
+				PriorReport:    priorReport,
+				ThreadHistory:  threadHistory,
+				RewriteContext: rewriteCtx,
 				PreviousAttempt: &ai.PreviousAttempt{
 					SQL:   res.SQL,
 					Error: formatDBErrorForRetry(perr),
@@ -680,6 +687,9 @@ func (h *Handler) handleMention(ctx context.Context, ev *slackevents.AppMentionE
 				return
 			}
 			res = retryRes
+			if nextRewrite := rewriteContextFromMention(retryMres); nextRewrite != nil {
+				rewriteCtx = nextRewrite
+			}
 			p = p2
 			perr = nil
 			autoFixed = true
@@ -693,11 +703,12 @@ func (h *Handler) handleMention(ctx context.Context, ev *slackevents.AppMentionE
 	}
 
 	artifact := store.Artifact{
-		Kind:        "query",
-		Tool:        "postgres.query",
-		SQL:         res.SQL,
-		Tables:      res.SQLTables,
-		Explanation: res.Explanation,
+		Kind:           "query",
+		Tool:           "postgres.query",
+		SQL:            res.SQL,
+		Tables:         res.SQLTables,
+		Explanation:    res.Explanation,
+		RewriteContext: storeRewriteContext(rewriteCtx),
 	}
 	setNow := h.now()
 	if err := h.store.SetPending(workCtx, req.ID, artifact, setNow.Add(approvalTTL), setNow); err != nil {
@@ -1052,10 +1063,14 @@ func (h *Handler) retryAfterExecFailure(
 		Error: formatDBErrorForRetry(execErr),
 	}
 	if claimed.SourceSurface == store.SourceSurfaceMention && h.mentioner != nil {
-		var priorReport *ai.PriorReport
+		var (
+			priorReport   *ai.PriorReport
+			threadHistory []ai.ThreadSQLTurn
+		)
 		if claimed.ThreadTS != "" && claimed.ChannelID != "" {
-			if rep, ok, lerr := h.store.LatestPublishedReportForThread(retryCtx, claimed.ChannelID, claimed.ThreadTS); lerr == nil && ok {
-				priorReport = priorReportFromStore(rep)
+			if recent, lerr := h.store.RecentPublishedReportsForThread(retryCtx, claimed.ChannelID, claimed.ThreadTS, maxThreadHistoryLen); lerr == nil && len(recent) > 0 {
+				priorReport = priorReportFromStore(recent[len(recent)-1])
+				threadHistory = threadHistoryFromStore(recent)
 			}
 		}
 		mres, merr := h.mentioner.Mention(retryCtx, ai.MentionRequest{
@@ -1063,6 +1078,8 @@ func (h *Handler) retryAfterExecFailure(
 			Message:         claimed.Question,
 			UserContext:     &ai.UserContext{Locale: "tr", Role: claimed.ActorRole},
 			PriorReport:     priorReport,
+			ThreadHistory:   threadHistory,
+			RewriteContext:  aiRewriteContext(claimed.Artifact.RewriteContext),
 			PreviousAttempt: prevAttempt,
 		})
 		if merr != nil {
@@ -1094,11 +1111,12 @@ func (h *Handler) retryAfterExecFailure(
 	}
 
 	newArtifact := store.Artifact{
-		Kind:        "query",
-		Tool:        "postgres.query",
-		SQL:         retryRes.SQL,
-		Tables:      retryRes.SQLTables,
-		Explanation: retryRes.Explanation,
+		Kind:           "query",
+		Tool:           "postgres.query",
+		SQL:            retryRes.SQL,
+		Tables:         retryRes.SQLTables,
+		Explanation:    retryRes.Explanation,
+		RewriteContext: claimed.Artifact.RewriteContext,
 	}
 	saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(rootCtx), cleanupTimeout)
 	defer saveCancel()
@@ -1374,7 +1392,56 @@ func priorReportFromStore(rep store.PublishedReport) *ai.PriorReport {
 		SQL:         rep.SQL,
 		Explanation: rep.Explanation,
 		Columns:     append([]string(nil), rep.Columns...),
+		Tables:      append([]string(nil), rep.Tables...),
 		RowCount:    rep.RowCount,
+	}
+}
+
+func threadHistoryFromStore(reps []store.PublishedReport) []ai.ThreadSQLTurn {
+	if len(reps) == 0 {
+		return nil
+	}
+	out := make([]ai.ThreadSQLTurn, len(reps))
+	for i, rep := range reps {
+		out[i] = ai.ThreadSQLTurn{
+			Question: rep.Question,
+			SQL:      rep.SQL,
+			Tables:   append([]string(nil), rep.Tables...),
+		}
+	}
+	return out
+}
+
+func rewriteContextFromMention(m ai.MentionResponse) *ai.RewriteContext {
+	if m.IsFollowup == nil || strings.TrimSpace(m.StandaloneQuery) == "" {
+		return nil
+	}
+	return &ai.RewriteContext{
+		IsFollowup:      *m.IsFollowup,
+		StandaloneQuery: strings.TrimSpace(m.StandaloneQuery),
+		Keywords:        append([]string(nil), m.RewriteKeywords...),
+	}
+}
+
+func storeRewriteContext(rc *ai.RewriteContext) *store.RewriteContext {
+	if rc == nil || strings.TrimSpace(rc.StandaloneQuery) == "" {
+		return nil
+	}
+	return &store.RewriteContext{
+		IsFollowup:      rc.IsFollowup,
+		StandaloneQuery: rc.StandaloneQuery,
+		Keywords:        append([]string(nil), rc.Keywords...),
+	}
+}
+
+func aiRewriteContext(rc *store.RewriteContext) *ai.RewriteContext {
+	if rc == nil || strings.TrimSpace(rc.StandaloneQuery) == "" {
+		return nil
+	}
+	return &ai.RewriteContext{
+		IsFollowup:      rc.IsFollowup,
+		StandaloneQuery: rc.StandaloneQuery,
+		Keywords:        append([]string(nil), rc.Keywords...),
 	}
 }
 
