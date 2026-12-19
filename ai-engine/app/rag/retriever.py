@@ -234,7 +234,10 @@ def _check_index(stores: dict[str, Any], *, dump: Dump | None = None) -> None:
 
 
 def _base_locale(locale: str) -> str:
-    return (locale or "tr").lower().split("-")[0]
+    cleaned = (locale or "tr").strip().lower()
+    if cleaned == "auto":
+        return "auto"
+    return cleaned.split("-")[0]
 
 
 def _query_collection(store: Any, *, where: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
@@ -257,6 +260,31 @@ def _fetch(
     dump_fingerprint: str,
 ) -> dict[str, Any]:
     lang = _base_locale(locale)
+    filter_by_lang = lang != "auto"
+
+    def _glossary_where(use_lang: bool) -> dict[str, Any]:
+        if use_lang:
+            return {"$and": [{"source": "postgres"}, {"lang": lang}]}
+        return {"source": "postgres"}
+
+    def _examples_where(use_lang: bool) -> dict[str, Any]:
+        clauses: list[dict[str, Any]] = [{"source": "postgres"}]
+        if use_lang:
+            clauses.append({"lang": lang})
+        clauses.append(
+            {
+                "$or": [
+                    {"origin": "seed"},
+                    {
+                        "$and": [
+                            {"origin": "feedback"},
+                            {"schema_fingerprint": dump_fingerprint},
+                        ]
+                    },
+                ]
+            }
+        )
+        return {"$and": clauses}
 
     def run() -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -269,39 +297,43 @@ def _fetch(
             )
         }
         if with_glossary:
-            out["glossary"] = _query_collection(
+            res_glossary = _query_collection(
                 stores["glossary"],
                 query_embeddings=[vector],
                 n_results=GLOSSARY_TOP_K,
                 include=["metadatas", "documents", "distances"],
-                where={"$and": [{"source": "postgres"}, {"lang": lang}]},
+                where=_glossary_where(filter_by_lang),
             )
+            # Multilingual fallback: if explicit locale (e.g. "en") has no indexed
+            # glossary terms yet, query across all languages via multilingual embeddings.
+            if filter_by_lang and not _first(res_glossary.get("ids")):
+                res_glossary = _query_collection(
+                    stores["glossary"],
+                    query_embeddings=[vector],
+                    n_results=GLOSSARY_TOP_K,
+                    include=["metadatas", "documents", "distances"],
+                    where=_glossary_where(False),
+                )
+            out["glossary"] = res_glossary
         if examples_k:
             examples_store = stores["examples"]
             if examples_store.count() > 0:
-                out["examples"] = _query_collection(
+                res_examples = _query_collection(
                     examples_store,
                     query_embeddings=[vector],
                     n_results=examples_k,
                     include=["documents", "distances", "metadatas"],
-                    where={
-                        "$and": [
-                            {"source": "postgres"},
-                            {"lang": lang},
-                            {
-                                "$or": [
-                                    {"origin": "seed"},
-                                    {
-                                        "$and": [
-                                            {"origin": "feedback"},
-                                            {"schema_fingerprint": dump_fingerprint},
-                                        ]
-                                    },
-                                ]
-                            },
-                        ]
-                    },
+                    where=_examples_where(filter_by_lang),
                 )
+                if filter_by_lang and not _first(res_examples.get("ids")):
+                    res_examples = _query_collection(
+                        examples_store,
+                        query_embeddings=[vector],
+                        n_results=examples_k,
+                        include=["documents", "distances", "metadatas"],
+                        where=_examples_where(False),
+                    )
+                out["examples"] = res_examples
             else:
                 out["examples"] = {
                     "ids": [[]],

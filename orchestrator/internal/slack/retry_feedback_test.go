@@ -128,7 +128,7 @@ func TestFeedbackSentOnApproveChannelPrivateAndReject(t *testing.T) {
 				t.Fatalf("feedback calls = %d, want 1", len(calls))
 			}
 			got := calls[0]
-			if got.Verdict != tc.wantVerdict || got.Question != tc.wantQ || got.SQL != sqlText || got.Locale != "tr" {
+			if got.Verdict != tc.wantVerdict || got.Question != tc.wantQ || got.SQL != sqlText || got.Locale != "auto" {
 				t.Fatalf("feedback payload = %+v", got)
 			}
 			if tc.wantExec {

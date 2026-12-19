@@ -46,6 +46,9 @@ func TestIsFastPathAnalysisNegativeZeroFalsePositives(t *testing.T) {
 		"Bu raporu tekrar çalıştır",
 		"Raporu yenile",
 		"Summarize this only for Electronics",
+		"Summarize this for last month",
+		"Analyze this by city",
+		"Summarize January sales",
 		// Meta / SQL questions.
 		"Bu SQL nasıl hesaplandı?",
 		"Hangi tabloları kullandın?",

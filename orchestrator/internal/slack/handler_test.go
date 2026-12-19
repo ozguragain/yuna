@@ -164,8 +164,8 @@ func TestHandlerHappyPathAndExpiry(t *testing.T) {
 	if got := gen.lastRequest().RequestID; got != wantReqID {
 		t.Errorf("engine request_id = %q, want %q", got, wantReqID)
 	}
-	if got := gen.lastRequest().UserContext; got == nil || got.Locale != "tr" {
-		t.Errorf("user_context = %+v, want locale=tr", got)
+	if got := gen.lastRequest().UserContext; got == nil || got.Locale != "auto" {
+		t.Errorf("user_context = %+v, want locale=auto", got)
 	}
 
 	if resp.ResponseType != "ephemeral" {

@@ -79,8 +79,43 @@ def test_locale_sets_explanation_language(dump, glossary, locale, language):
 
 
 def test_unknown_locale_falls_back_with_a_warning(dump, glossary, caplog):
-    assert f"in {LOCALE_NAMES[DEFAULT_LOCALE]}." in system(dump, glossary, locale="de")
-    assert "unknown locale 'de'" in caplog.text
+    assert f"in {LOCALE_NAMES[DEFAULT_LOCALE]}." in system(dump, glossary, locale="zz")
+    assert "unknown locale 'zz'" in caplog.text
+
+
+def test_auto_locale_and_bcp47_tags_set_clean_language_instructions(dump, glossary):
+    auto_sys = system(dump, glossary, locale="auto", question="Hello yuna how are you")
+    assert "strictly in the same language as the user's latest message." in auto_sys
+    assert "Write natural-language text in Turkish." not in auto_sys
+    assert "The user's message is in English. Write reply/explanation ONLY in English." in auto_sys
+    assert "NEVER reply in Turkish" in auto_sys
+
+    auto_de = build_mention_messages(
+        dump=dump,
+        retrieved=_retrieved(),
+        glossary=glossary,
+        message="Hallo Yuna, wie geht es dir?",
+        locale="auto",
+        reference_date=date(2025, 9, 30),
+    )[0]["content"]
+    assert "The user's message is in German. Write reply/explanation ONLY in German." in auto_de
+    # Language lock sits at the very end of the system prompt for maximum recency.
+    assert auto_de.index("Strict mention guardrails:") < auto_de.index("Language lock (MANDATORY):")
+
+    auto_tr = build_mention_messages(
+        dump=dump,
+        retrieved=_retrieved(),
+        glossary=glossary,
+        message="Merhaba Yuna nasılsın?",
+        locale="auto",
+        reference_date=date(2025, 9, 30),
+    )[0]["content"]
+    assert "The user's message is in Turkish." in auto_tr
+
+    en_us = system(dump, glossary, locale="en-US")
+    assert "Write natural-language text in English." in en_us
+    de_de = system(dump, glossary, locale="de-DE")
+    assert "Write natural-language text in German." in de_de
 
 
 def test_locale_does_not_touch_the_rules(dump, glossary):
@@ -114,7 +149,7 @@ def test_kv_cache_block_order_static_prefix_before_dynamic_suffix(dump, glossary
     positions = [
         text.index("Rules:"),
         text.index("Write natural-language text in Turkish."),
-        text.index("Turkish business terms:"),
+        text.index("Business glossary terms:"),
         text.index("Schema: 3 of 4 tables."),
         text.index("customers —"),
         text.index("order_items —"),
@@ -363,7 +398,7 @@ def test_examples_are_shown_verbatim_after_the_glossary(dump, glossary):
         retrieved=_retrieved(glossary=["aktif müşteri"], examples=["ex_0001"], example_docs=(doc,)),
     )
     assert doc in text
-    assert text.index("Turkish business terms") < text.index("Examples:")
+    assert text.index("Business glossary terms") < text.index("Examples:")
 
 
 def test_the_flat_prompt_fits_the_development_context_window(dump, glossary):

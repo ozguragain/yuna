@@ -16,6 +16,7 @@ from app.api.deps import require_internal_token
 from app.api.errors import ApiError
 from app.rag.chroma import SPACE, client as chroma_client_factory, collection
 from app.rag.embed import DIM, MODEL_NAME, embed
+from app.rag.lang import detect_language
 from app.rag.retriever import RetrievalUnavailable, _base_locale, _bounded, _first, _query_collection
 from app.schemas import (
     FeedbackDeleteResponse,
@@ -36,6 +37,13 @@ _PII_PLACEHOLDER_RE: Final = re.compile(
 _DEDUP_CANDIDATES: Final = 3
 
 router = APIRouter()
+
+
+def _resolve_feedback_lang(locale: str, question: str) -> str:
+    lang = _base_locale(locale)
+    if lang != "auto":
+        return lang
+    return detect_language(question) or "en"
 
 
 def _has_pii_placeholder(text: str) -> bool:
@@ -69,7 +77,7 @@ def feedback(
 ) -> FeedbackResponse:
     settings = request.app.state.settings
     dump = request.app.state.dump
-    lang = _base_locale(body.locale)
+    lang = _resolve_feedback_lang(body.locale, body.question)
     started = time.perf_counter()
 
     fields: dict[str, Any] = {

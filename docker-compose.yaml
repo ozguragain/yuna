@@ -113,6 +113,7 @@ services:
     environment:
       AI_ENGINE_URL: http://ai-engine:8000
       AI_INTERNAL_TOKEN: ${AI_INTERNAL_TOKEN:?gerekli}
+      DEFAULT_LOCALE: ${DEFAULT_LOCALE:-auto}
       PGHOST: postgres
       PGUSER: ai_readonly
       PGPASSWORD: ${AI_READONLY_PASSWORD:?gerekli}

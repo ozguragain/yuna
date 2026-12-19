@@ -159,6 +159,7 @@ func runWithReady(ctx context.Context, cfg config.Config, ready, adminReady chan
 		)
 		sender := yunaslack.NewSender(api)
 		handler = yunaslack.NewHandler(st, aiClient, sender, cfg.AI.Timeout)
+		handler.SetDefaultLocale(cfg.AI.DefaultLocale)
 		handler.SetPIIMode(cfg.PII.Mode)
 		handler.SetMaxTableRows(cfg.Slack.MaxTableRows)
 		handler.SetResultCache(resultCache)

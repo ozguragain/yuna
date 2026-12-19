@@ -47,7 +47,7 @@ ERROR_STATUS: Final[dict[str, int]] = {
 RequestID = Annotated[str, Field(pattern=r"^req_[A-Za-z0-9]{6,64}$")]
 Question = Annotated[str, Field(min_length=3, max_length=2000)]
 SQLText = Annotated[str, Field(min_length=1, max_length=20_000)]
-Locale = Annotated[str, Field(pattern=r"^[a-z]{2}(-[A-Za-z0-9]{2,8})*$")]
+Locale = Annotated[str, Field(pattern=r"^(?:auto|[a-z]{2}(-[A-Za-z0-9]{2,8})*)$")]
 
 
 class Wire(BaseModel):

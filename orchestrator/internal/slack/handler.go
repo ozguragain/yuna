@@ -85,6 +85,7 @@ type Handler struct {
 	inlineAnalyzeTimeout  time.Duration
 	maxTableRows          int
 	cacheMaxRows          int
+	defaultLocale         string
 	piiMode               string
 	llmMode               string
 	allowExternalAnalysis bool
@@ -108,6 +109,7 @@ func NewHandler(st *store.Store, gen Generator, poster Poster, aiTimeout time.Du
 		inlineAnalyzeTimeout: defaultInlineTimeout,
 		maxTableRows:         defaultMaxTableRows,
 		cacheMaxRows:         resultcache.DefaultMaxRows,
+		defaultLocale:        "auto",
 		piiMode:              "redact",
 		llmMode:              "self_hosted",
 		now:                  time.Now,
@@ -179,6 +181,20 @@ func (h *Handler) SetPIIMode(mode string) {
 		mode = "redact"
 	}
 	h.piiMode = mode
+}
+
+// SetDefaultLocale sets the locale sent to ai-engine ("auto" or a BCP-47 tag such as "tr"/"en").
+func (h *Handler) SetDefaultLocale(locale string) {
+	if trimmed := strings.TrimSpace(locale); trimmed != "" {
+		h.defaultLocale = trimmed
+	}
+}
+
+func (h *Handler) effectiveLocale() string {
+	if strings.TrimSpace(h.defaultLocale) == "" {
+		return "auto"
+	}
+	return h.defaultLocale
 }
 
 // SetExecutor attaches the read-only PostgreSQL executor used for EXPLAIN
@@ -389,7 +405,7 @@ func (h *Handler) work(ctx context.Context, cmd slack.SlashCommand) {
 	res, err := h.ai.Generate(workCtx, ai.Request{
 		RequestID:   engineReqID,
 		Question:    question,
-		UserContext: &ai.UserContext{Locale: "tr", Role: req.ActorRole},
+		UserContext: &ai.UserContext{Locale: h.effectiveLocale(), Role: req.ActorRole},
 	})
 	if err != nil {
 		log.Printf("slack generate failed req_id=%s id=%s team=%s err=%v", engineReqID, req.ID, cmd.TeamID, err)
@@ -414,7 +430,7 @@ func (h *Handler) work(ctx context.Context, cmd slack.SlashCommand) {
 			retryRes, rerr := h.ai.Generate(workCtx, ai.Request{
 				RequestID:   engineReqID,
 				Question:    question,
-				UserContext: &ai.UserContext{Locale: "tr", Role: req.ActorRole},
+				UserContext: &ai.UserContext{Locale: h.effectiveLocale(), Role: req.ActorRole},
 				PreviousAttempt: &ai.PreviousAttempt{
 					SQL:   res.SQL,
 					Error: formatDBErrorForRetry(perr),
@@ -573,7 +589,7 @@ func (h *Handler) handleMention(ctx context.Context, ev *slackevents.AppMentionE
 	mres, err := h.mentioner.Mention(workCtx, ai.MentionRequest{
 		RequestID:     mentionReqID,
 		Message:       message,
-		UserContext:   &ai.UserContext{Locale: "tr", Role: store.DefaultActorRole},
+		UserContext:   &ai.UserContext{Locale: h.effectiveLocale(), Role: store.DefaultActorRole},
 		PriorReport:   priorReport,
 		ThreadHistory: threadHistory,
 		ThreadTurns:   turns,
@@ -660,7 +676,7 @@ func (h *Handler) handleMention(ctx context.Context, ev *slackevents.AppMentionE
 			retryMres, rerr := h.mentioner.Mention(workCtx, ai.MentionRequest{
 				RequestID:      engineReqID,
 				Message:        message,
-				UserContext:    &ai.UserContext{Locale: "tr", Role: req.ActorRole},
+				UserContext:    &ai.UserContext{Locale: h.effectiveLocale(), Role: req.ActorRole},
 				PriorReport:    priorReport,
 				ThreadHistory:  threadHistory,
 				RewriteContext: rewriteCtx,
@@ -1006,7 +1022,7 @@ func (h *Handler) handleApprove(
 		Question:  claimed.Question,
 		SQL:       claimed.Artifact.SQL,
 		Verdict:   "approved",
-		Locale:    "tr",
+		Locale:    h.effectiveLocale(),
 		Execution: &ai.Execution{
 			Success:    true,
 			RowCount:   res.RowCount,
@@ -1076,7 +1092,7 @@ func (h *Handler) retryAfterExecFailure(
 		mres, merr := h.mentioner.Mention(retryCtx, ai.MentionRequest{
 			RequestID:       engineReqID,
 			Message:         claimed.Question,
-			UserContext:     &ai.UserContext{Locale: "tr", Role: claimed.ActorRole},
+			UserContext:     &ai.UserContext{Locale: h.effectiveLocale(), Role: claimed.ActorRole},
 			PriorReport:     priorReport,
 			ThreadHistory:   threadHistory,
 			RewriteContext:  aiRewriteContext(claimed.Artifact.RewriteContext),
@@ -1093,7 +1109,7 @@ func (h *Handler) retryAfterExecFailure(
 		retryRes, genErr = h.ai.Generate(retryCtx, ai.Request{
 			RequestID:       engineReqID,
 			Question:        claimed.Question,
-			UserContext:     &ai.UserContext{Locale: "tr", Role: claimed.ActorRole},
+			UserContext:     &ai.UserContext{Locale: h.effectiveLocale(), Role: claimed.ActorRole},
 			PreviousAttempt: prevAttempt,
 		})
 	}
@@ -1304,7 +1320,7 @@ func (h *Handler) handleReject(
 			Question:  req.Question,
 			SQL:       req.Artifact.SQL,
 			Verdict:   "rejected",
-			Locale:    "tr",
+			Locale:    h.effectiveLocale(),
 		})
 	}
 	log.Printf("slack rejected req_id=%s id=%s status=REJECTED", engineReqID, req.ID)

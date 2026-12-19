@@ -70,7 +70,7 @@ func (h *Handler) buildInlineInsight(
 		RowCount:       res.RowCount,
 		Truncated:      summary.Truncated,
 		Stats:          summary,
-		UserContext:    &ai.UserContext{Locale: "tr", Role: claimed.ActorRole},
+		UserContext:    &ai.UserContext{Locale: h.effectiveLocale(), Role: claimed.ActorRole},
 	})
 	elapsedMS := h.now().Sub(started).Milliseconds()
 	egress := h.llmMode == "external_api"
@@ -149,7 +149,7 @@ func (h *Handler) handleAnalyzeResult(
 		RowCount:       entry.RowCount,
 		Truncated:      entry.Truncated,
 		Stats:          summary,
-		UserContext:    &ai.UserContext{Locale: "tr", Role: store.DefaultActorRole},
+		UserContext:    &ai.UserContext{Locale: h.effectiveLocale(), Role: store.DefaultActorRole},
 	})
 	if err != nil {
 		reason := classifyAnalyzeError(err)

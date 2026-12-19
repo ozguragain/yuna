@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -41,6 +42,7 @@ var (
 	sslModes = []string{"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}
 	piiModes = []string{"redact", "block", "off"}
 	llmModes = []string{"self_hosted", "external_api", "fake"}
+	localeRe = regexp.MustCompile(`^(?:auto|[a-z]{2}(?:-[A-Za-z0-9]{2,8})*)$`)
 )
 
 type Config struct {
@@ -120,9 +122,10 @@ type Store struct{ Path string }
 type Dump struct{ Path string }
 
 type AI struct {
-	BaseURL *url.URL
-	Token   Secret
-	Timeout time.Duration
+	BaseURL       *url.URL
+	Token         Secret
+	Timeout       time.Duration
+	DefaultLocale string
 }
 
 type Slack struct {
@@ -178,9 +181,10 @@ func load(get func(string) (string, bool)) (Config, error) {
 		Store: Store{Path: e.required("SQLITE_PATH")},
 		Dump:  Dump{Path: e.str("SCHEMADUMP_PATH", "/data/schema_dump.json")},
 		AI: AI{
-			BaseURL: e.url("AI_ENGINE_URL"),
-			Token:   e.secretRequired("AI_INTERNAL_TOKEN"),
-			Timeout: e.dur("AI_TIMEOUT", 120*time.Second),
+			BaseURL:       e.url("AI_ENGINE_URL"),
+			Token:         e.secretRequired("AI_INTERNAL_TOKEN"),
+			Timeout:       e.dur("AI_TIMEOUT", 120*time.Second),
+			DefaultLocale: strings.TrimSpace(e.str("DEFAULT_LOCALE", "auto")),
 		},
 		Slack: Slack{
 			BotToken:     e.secret("SLACK_BOT_TOKEN"),
@@ -325,6 +329,9 @@ func (a AI) validate() []error {
 	}
 	if a.Timeout <= 0 {
 		errs = append(errs, fmt.Errorf("AI_TIMEOUT: %s: must be positive", a.Timeout))
+	}
+	if a.DefaultLocale != "" && !localeRe.MatchString(a.DefaultLocale) {
+		errs = append(errs, fmt.Errorf("DEFAULT_LOCALE: %q: want 'auto' or BCP-47 tag like 'tr' or 'en'", a.DefaultLocale))
 	}
 	return errs
 }

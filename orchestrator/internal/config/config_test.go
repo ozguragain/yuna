@@ -360,3 +360,21 @@ func TestAdminConfigFailClosedAndValidation(t *testing.T) {
 		t.Errorf("invalid ADMIN_ADDR: error %q does not mention host:port", msg)
 	}
 }
+
+func TestDefaultLocaleValidation(t *testing.T) {
+	if got := mustLoad(t, validEnv()).AI.DefaultLocale; got != "auto" {
+		t.Fatalf("default DEFAULT_LOCALE = %q, want auto", got)
+	}
+	for _, valid := range []string{"auto", "tr", "en", "en-US", "de"} {
+		e := validEnv()
+		e["DEFAULT_LOCALE"] = valid
+		if got := mustLoad(t, e).AI.DefaultLocale; got != valid {
+			t.Errorf("DEFAULT_LOCALE=%q -> %q", valid, got)
+		}
+	}
+	bad := validEnv()
+	bad["DEFAULT_LOCALE"] = "Turkish"
+	if msg := mustFail(t, bad); !strings.Contains(msg, "DEFAULT_LOCALE") {
+		t.Errorf("invalid DEFAULT_LOCALE error = %q, want mention of DEFAULT_LOCALE", msg)
+	}
+}

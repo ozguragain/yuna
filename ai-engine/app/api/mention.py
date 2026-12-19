@@ -15,6 +15,7 @@ from app.api.deps import require_internal_token
 from app.api.errors import ApiError, llm_failure
 from app.llm.base import Completion, LLMClient, LLMError, Message
 from app.rag.embed import embed
+from app.rag.lang import detect_language
 from app.rag.prompt import (
     DEFAULT_LOCALE,
     build_mention_messages,
@@ -78,6 +79,9 @@ _EXPLICIT_REFRESH_RE: Final = re.compile(
     r"|\brefresh\b"
     r"|\bre-?run\b"
     r"|\brun\s+again\b"
+    r"|\baktualisieren\b"
+    r"|\brafraîchir\b"
+    r"|\bactualizar\b"
     r")"
 )
 
@@ -89,16 +93,34 @@ _DIAGNOSTIC_RE: Final = re.compile(
     r"|\bsebep\w*\b"
     r"|\bsebebi\w*\b"
     r"|\bkaynaklan\w*\b"
-    r"|\bwhy\b"
-    r"|\breason\w*\b"
-    r"|\broot\s+cause\b"
     r"|\bdüşük\b"
     r"|\bdüştü\b"
     r"|\bazaldı\b"
     r"|\barttı\b"
     r"|\byüksek\b"
+    r"|\bwhy\b"
+    r"|\breason\w*\b"
+    r"|\broot\s+cause\b"
+    r"|\blow\b"
+    r"|\bdrop(?:ped|ping)?\b"
+    r"|\bdeclin(?:e|ed|ing)\b"
+    r"|\bdecreas(?:e|ed|ing)\b"
+    r"|\bspik(?:e|ed|ing)\b"
+    r"|\bincreas(?:e|ed|ing)\b"
+    r"|\bwarum\b"
+    r"|\bwieso\b"
+    r"|\bpourquoi\b"
+    r"|\bpor\s+qu[eé]\b"
     r")"
 )
+
+def _infer_fallback_lang(message: str, locale: str) -> str:
+    """Resolve UI fallback language ('tr' or 'en') for explicit locales and locale='auto'."""
+    cleaned = (locale or DEFAULT_LOCALE).strip().lower()
+    if cleaned != "auto":
+        base = cleaned.split("-")[0]
+        return "tr" if base == "tr" else "en"
+    return "tr" if detect_language(message) == "tr" else "en"
 
 
 def is_explicit_refresh(message: str) -> bool:
@@ -128,6 +150,7 @@ def _guard_meta_chat_schema_leak(
     table_names: list[str],
     prior_sql: str | None,
     locale: str,
+    user_message: str = "",
 ) -> tuple[str, bool]:
     """Deterministically block unprompted raw table dumps in meta_chat replies."""
     matched = _matched_table_names(reply_text, table_names)
@@ -144,8 +167,8 @@ def _guard_meta_chat_schema_leak(
     if not leaked:
         return reply_text, False
 
-    lang = (locale or DEFAULT_LOCALE).lower().split("-")[0]
-    return _SAFE_SCHEMA_FALLBACK.get(lang, _SAFE_SCHEMA_FALLBACK["tr"]), True
+    lang = _infer_fallback_lang(user_message or reply_text, locale)
+    return _SAFE_SCHEMA_FALLBACK.get(lang, _SAFE_SCHEMA_FALLBACK["en"]), True
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,6 +227,7 @@ def mention(
 
     rewritten = False
     is_followup: bool | None = None
+    rw_is_diagnostic = False
     rewrite_fallback = False
     rewrite_latency_ms = 0
     standalone_query = ""
@@ -250,6 +274,7 @@ def mention(
             rewrite_fallback = rw.fallback
             rewrite_latency_ms = rw.latency_ms
             is_followup = rw.is_followup
+            rw_is_diagnostic = rw.is_diagnostic
             standalone_query = rw.standalone_query
             rewrite_keywords = list(rw.keywords)
             search_query = rw.standalone_query
@@ -281,7 +306,10 @@ def mention(
             row_count=0,
         )
 
-    diagnostic = bool(effective_prior_report is not None and is_diagnostic_question(body.message))
+    diagnostic = bool(
+        effective_prior_report is not None
+        and (rw_is_diagnostic or is_diagnostic_question(body.message))
+    )
 
     try:
         retrieved = retrieve(
@@ -441,9 +469,9 @@ def mention(
             latency_ms = int((time.perf_counter() - started) * 1000)
             fields["latency_ms"] = latency_ms
             if effective_prior_report is None:
-                lang = (locale or DEFAULT_LOCALE).lower().split("-")[0]
+                lang = _infer_fallback_lang(body.message, locale)
                 fallback_reply = _NO_PRIOR_ANALYZE_FALLBACK.get(
-                    lang, _NO_PRIOR_ANALYZE_FALLBACK["tr"]
+                    lang, _NO_PRIOR_ANALYZE_FALLBACK["en"]
                 )
                 fields["intent"] = "meta_chat"
                 fields["reply_len"] = len(fallback_reply)
@@ -525,6 +553,7 @@ def mention(
                 table_names=[t.name for t in dump.tables],
                 prior_sql=effective_prior_report.sql if effective_prior_report is not None else None,
                 locale=locale,
+                user_message=body.message,
             )
             fields["schema_leak_guarded"] = leaked
             fields["latency_ms"] = latency_ms

@@ -566,3 +566,52 @@ def test_production_glossary_has_no_negative_traps_or_leakage():
         assert entry.sql_hint == ""
         for table in entry.tables:
             assert table in known_tables, f"{entry.term!r} references unknown table {table!r}"
+
+
+def test_auto_locale_queries_glossary_and_examples_without_lang_filter(dump):
+    fake = chroma(
+        dump,
+        ddl_hits=[ddl("orders", 0.2)],
+        glossary_hits=[term("aktif müşteri", "customers", 0.2)],
+        example_hits=[example(1, 0.2)],
+    )
+    result = run(dump, mode="full", top_k_examples=2, client=fake, locale="auto")
+
+    assert result.glossary == ["aktif müşteri"]
+    assert result.examples == ["ex_0001"]
+    assert fake.stores["glossary"].calls[0]["where"] == {"source": "postgres"}
+    ex_where = fake.stores["examples"].calls[0]["where"]
+    assert "$and" in ex_where
+    assert {"lang": "auto"} not in ex_where["$and"]
+
+
+def test_explicit_locale_falls_back_to_multilingual_search_when_lang_empty(dump):
+    class _LangFilteredCollection(FakeCollection):
+        def query(self, *, query_embeddings, n_results, include, where=None):  # noqa: ANN001
+            # Simulate a TR-only collection: filtering for lang="en" returns 0 hits,
+            # while the language-agnostic fallback returns the Turkish-indexed hit.
+            if where and "$and" in where and {"lang": "en"} in where["$and"]:
+                self.calls.append({"n_results": n_results, "include": include, "where": where})
+                return {"ids": [[]], "distances": [[]], "metadatas": [[]], "documents": [[]]}
+            return super().query(
+                query_embeddings=query_embeddings,
+                n_results=n_results,
+                include=include,
+                where=where,
+            )
+
+    fake = FakeChroma(
+        {
+            "ddl": FakeCollection([ddl("orders", 0.2)], fingerprint=dump.fingerprint),
+            "glossary": _LangFilteredCollection([term("aktif müşteri", "customers", 0.22)]),
+            "examples": _LangFilteredCollection([example(1, 0.25)]),
+        }
+    )
+    result = run(dump, mode="full", top_k_examples=2, client=fake, locale="en")
+
+    assert result.glossary == ["aktif müşteri"]
+    assert result.examples == ["ex_0001"]
+    # First tried lang="en", then fell back to multilingual query without lang filter.
+    assert len(fake.stores["glossary"].calls) == 2
+    assert fake.stores["glossary"].calls[1]["where"] == {"source": "postgres"}
+    assert len(fake.stores["examples"].calls) == 2

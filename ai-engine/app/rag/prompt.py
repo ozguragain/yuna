@@ -23,6 +23,7 @@ from zoneinfo import ZoneInfo
 
 from app.llm.base import Message
 from app.rag.glossary import Glossary
+from app.rag.lang import detect_language
 from app.rag.retriever import Retrieved
 from app.rag.schema import Column, Dump, Table, render_table
 from app.schemas import AnalyzeMode, PreviousAttempt, PriorReport, ResultStats, ThreadSQLTurn, ThreadTurn
@@ -30,10 +31,26 @@ from app.schemas import AnalyzeMode, PreviousAttempt, PriorReport, ResultStats, 
 log = logging.getLogger(__name__)
 
 DEFAULT_LOCALE: Final = "tr"
+AUTO_LOCALE: Final = "auto"
 ISTANBUL_TZ: Final = ZoneInfo("Europe/Istanbul")
 
-# Only these get a language name; anything else falls back instead of failing the request.
-LOCALE_NAMES: Final[dict[str, str]] = {"tr": "Turkish", "en": "English"}
+# Supported ISO-639-1 language tags (BCP-47 variants like en-US map via base tag).
+LOCALE_NAMES: Final[dict[str, str]] = {
+    "tr": "Turkish",
+    "en": "English",
+    "de": "German",
+    "fr": "French",
+    "es": "Spanish",
+    "it": "Italian",
+    "pt": "Portuguese",
+    "nl": "Dutch",
+    "pl": "Polish",
+    "ru": "Russian",
+    "ar": "Arabic",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "zh": "Chinese",
+}
 
 _ROLE: Final = "You are Yuna, an analytics assistant for a read-only PostgreSQL schema.\n"
 
@@ -151,6 +168,7 @@ def build_messages(
         ]
     )
     _append_dynamic_tail(parts, retrieved, previous_attempt)
+    parts.append(_language_lock_line(locale, question))
     return [
         {"role": "system", "content": "\n".join(parts)},
         {"role": "user", "content": question},
@@ -209,7 +227,7 @@ def build_mention_messages(
     if thread_turns and is_followup is not False:
         parts.append(_format_thread_turns(thread_turns))
     _append_dynamic_tail(parts, retrieved, previous_attempt)
-    parts.append(_MENTION_GUARDRAILS)
+    parts.append(_MENTION_GUARDRAILS + _language_lock_line(locale, message))
     return [
         {"role": "system", "content": "\n".join(parts)},
         {"role": "user", "content": message},
@@ -238,7 +256,7 @@ def _shared_static_prefix(
     parts: list[str] = [
         _ROLE,
         _SHARED_RULES,
-        f"Write natural-language text in {_language(locale)}.\n",
+        f"{_language_instruction(locale)}\n",
     ]
     if retrieved.glossary:
         lines: list[str] = []
@@ -249,7 +267,7 @@ def _shared_static_prefix(
                 if hint:
                     line += f" (SQL hint: {hint})"
             lines.append(line)
-        parts.append("Turkish business terms:\n" + "\n".join(lines) + "\n")
+        parts.append("Business glossary terms:\n" + "\n".join(lines) + "\n")
 
     parts.extend(
         [
@@ -371,12 +389,57 @@ def _dated_parents(table: Table, selected: list[Table]) -> list[str]:
 
 
 def _language(locale: str) -> str:
-    name = LOCALE_NAMES.get(locale.lower())
+    cleaned = (locale or "").strip().lower()
+    if cleaned == AUTO_LOCALE:
+        return "the same language as the user's message"
+    base = cleaned.split("-")[0]
+    name = LOCALE_NAMES.get(base)
     if name is None:
         # An unknown tag is a caller bug, not a reason to reject the question.
         log.warning("unknown locale %r, falling back to %s", locale, DEFAULT_LOCALE)
         return LOCALE_NAMES[DEFAULT_LOCALE]
     return name
+
+
+def _language_instruction(locale: str) -> str:
+    if (locale or "").strip().lower() == AUTO_LOCALE:
+        return (
+            "Write all natural-language text (explanation, reply) strictly in the "
+            "same language as the user's latest message."
+        )
+    return f"Write natural-language text in {_language(locale)}."
+
+
+def _language_lock_line(locale: str, user_text: str) -> str:
+    """High-recency language lock placed at the end of the dynamic suffix to counter
+    Turkish schema comments/glossary priming when the user writes in another language."""
+    cleaned = (locale or "").strip().lower()
+    if cleaned == AUTO_LOCALE:
+        detected = detect_language(user_text)
+        if detected and detected in LOCALE_NAMES:
+            target = LOCALE_NAMES[detected]
+            if detected == "tr":
+                return (
+                    "- Language lock (MANDATORY): The user's message is in Turkish. "
+                    "Write reply/explanation in Turkish.\n"
+                )
+            return (
+                f"- Language lock (MANDATORY): The user's message is in {target}. "
+                f"Write reply/explanation ONLY in {target}. NEVER reply in Turkish even "
+                "though schema comments, glossary terms, or examples above are in Turkish.\n"
+            )
+        return (
+            "- Language lock (MANDATORY): Write reply/explanation strictly in the exact "
+            "language of the user's message below. NEVER reply in Turkish unless the user "
+            "wrote in Turkish, even though schema comments or glossary terms above are in Turkish.\n"
+        )
+    target = _language(locale)
+    if target == "Turkish":
+        return "- Language lock (MANDATORY): Write reply/explanation in Turkish.\n"
+    return (
+        f"- Language lock (MANDATORY): Write reply/explanation ONLY in {target}. "
+        "NEVER reply in Turkish even though schema comments or glossary terms above are in Turkish.\n"
+    )
 
 
 _ANALYZE_CELL_MAX_CHARS: Final = 200
@@ -441,7 +504,11 @@ def build_analyze_messages(
     locale: str = DEFAULT_LOCALE,
 ) -> list[Message]:
     """Build prompt-injection-isolated messages for POST /v1/analyze."""
-    lang = _language(locale)
+    if (locale or "").strip().lower() == AUTO_LOCALE:
+        detected = detect_language(question) or detect_language(report_question)
+        lang = LOCALE_NAMES.get(detected or "", _language(locale))
+    else:
+        lang = _language(locale)
     shape = (
         _ANALYZE_INLINE_SHAPE.format(lang=lang)
         if mode == "inline"

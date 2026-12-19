@@ -604,3 +604,120 @@ def test_build_rewrite_messages_caps_history_to_last_3_turns() -> None:
     assert "Soru 3" in content
     assert "Soru 4" in content
     assert "Soru 5" in content
+
+
+# ---------------------------------------------------------------------------
+# Scenario 8: Multilingual follow-up (EN / DE / mixed TR->EN) + locale="auto"
+# ---------------------------------------------------------------------------
+
+
+def test_multilingual_auto_locale_english_and_mixed_language_followup(
+    client: TestClient, script: Script
+) -> None:
+    fake = script(
+        json.dumps(
+            {
+                "is_followup": True,
+                "is_diagnostic": False,
+                "standalone_query": "Top 5 best-selling products by units sold in December 2024",
+                "keywords": ["December 2024", "products", "quantity", "order_items"],
+            }
+        ),
+        _sql_reply(
+            TURN1_SQL.replace("2025-01-01", "2024-12-01").replace("2025-02-01", "2025-01-01"),
+            "Top 5 products by unit quantity in December 2024.",
+        ),
+    )
+
+    res = client.post(
+        "/v1/mention",
+        headers=AUTH,
+        json={
+            "request_id": "req_mlen0001",
+            "message": "what about last month?",
+            "user_context": {"locale": "auto", "role": "member"},
+            "prior_report": TURN1_PRIOR,  # Turn 1 was Turkish!
+            "thread_history": TURN1_HISTORY,
+        },
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["rewritten"] is True
+    assert body["is_followup"] is True
+    assert body["standalone_query"] == "Top 5 best-selling products by units sold in December 2024"
+    assert len(fake.calls) == 2
+
+    # Rewriter prompt enforces target-language fidelity even across mixed TR->EN turns.
+    assert "Target language fidelity" in fake.calls[0][0]["content"]
+    # SQL generator prompt uses auto-language rule (NOT hardcoded Turkish!).
+    gen_sys = fake.calls[1][0]["content"]
+    assert "strictly in the same language as the user's latest message." in gen_sys
+    assert "Write natural-language text in Turkish." not in gen_sys
+    assert fake.calls[1][1]["content"] == "what about last month?"
+
+
+def test_multilingual_rewriter_is_diagnostic_triggers_drilldown_in_any_language(
+    client: TestClient, script: Script
+) -> None:
+    # German diagnostic phrasing without English/Turkish regex words, driven by rewriter's is_diagnostic=true!
+    fake = script(
+        json.dumps(
+            {
+                "is_followup": True,
+                "is_diagnostic": True,
+                "standalone_query": "Ursachenanalyse für die Verkaufszahlen im Januar 2025",
+                "keywords": ["Januar 2025", "orders", "quantity", "products"],
+            }
+        ),
+        _sql_reply(
+            "SELECT COUNT(DISTINCT o.id) AS bestellungen, SUM(oi.quantity) AS menge "
+            "FROM orders o JOIN order_items oi ON oi.order_id = o.id",
+            "Aufschlüsselung nach Bestellungen und verkaufter Menge.",
+        ),
+    )
+
+    res = client.post(
+        "/v1/mention",
+        headers=AUTH,
+        json={
+            "request_id": "req_mlde0001",
+            "message": "Was erklärt diese schwachen Zahlen?",
+            "user_context": {"locale": "auto", "role": "member"},
+            "prior_report": TURN1_PRIOR,
+            "thread_history": TURN1_HISTORY,
+        },
+    )
+    assert res.status_code == 200
+    assert "DIAGNOSTIC DRILL-DOWN" in fake.calls[1][0]["content"]
+
+
+def test_auto_locale_fallbacks_respect_message_language(
+    client: TestClient, script: Script
+) -> None:
+    # English message triggering schema-leak shield -> English safe fallback (not Turkish!).
+    script(json.dumps({"intent": "meta_chat", "reply": "Tables are customers, orders, products."}))
+    res_en = client.post(
+        "/v1/mention",
+        headers=AUTH,
+        json={
+            "request_id": "req_mlfb0001",
+            "message": "Which tables do you have?",
+            "user_context": {"locale": "auto", "role": "member"},
+        },
+    )
+    assert res_en.status_code == 200
+    assert "I can analyze customer" in res_en.json()["reply"]
+
+    # English message with analyze_result and no prior report -> English fallback.
+    script('{"intent": "analyze_result"}')
+    res_an = client.post(
+        "/v1/mention",
+        headers=AUTH,
+        json={
+            "request_id": "req_mlfb0002",
+            "message": "Summarize this please",
+            "user_context": {"locale": "auto", "role": "member"},
+        },
+    )
+    assert res_an.status_code == 200
+    assert "no published report" in res_an.json()["reply"].lower()
