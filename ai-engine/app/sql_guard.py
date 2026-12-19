@@ -438,8 +438,58 @@ def _canonical_sql(raw: str) -> str:
     return expr.sql(dialect=DIALECT, normalize=True, comments=False).lower()
 
 
+def extract_tables(raw: str, dump: Dump | None = None) -> tuple[str, ...]:
+    """Best-effort canonical base table extraction for carry-over/retry grounding."""
+    cleaned = _strip_fence(raw)
+    if not cleaned:
+        return ()
+    try:
+        tree = sqlglot.parse_one(cleaned, read=DIALECT)
+    except ParseError:
+        return ()
+    if not isinstance(tree, exp.Query):
+        return ()
+    return _referenced_tables(tree, dump)
+
+
+def _strip_projection_aliases(expr: exp.Expression) -> exp.Expression:
+    """Clone AST and strip top-level/CTE SELECT projection aliases for structural comparison."""
+    cloned = expr.copy()
+    for select in cloned.find_all(exp.Select):
+        new_exprs: list[exp.Expression] = []
+        for item in select.expressions:
+            if isinstance(item, exp.Alias):
+                new_exprs.append(item.this)
+            else:
+                new_exprs.append(item)
+        select.set("expressions", new_exprs)
+    return cloned
+
+
 def is_same_sql(sql_a: str, sql_b: str) -> bool:
     """Return True when two PostgreSQL statements normalize to the same AST."""
     ca = _canonical_sql(sql_a)
     cb = _canonical_sql(sql_b)
     return bool(ca) and ca == cb
+
+
+def is_effectively_same_sql(sql_a: str, sql_b: str) -> bool:
+    """Return True when two queries are AST-identical or differ only by SELECT aliases."""
+    if is_same_sql(sql_a, sql_b):
+        return True
+    cleaned_a = _strip_fence(sql_a)
+    cleaned_b = _strip_fence(sql_b)
+    if not cleaned_a or not cleaned_b:
+        return False
+    try:
+        tree_a = sqlglot.parse_one(cleaned_a, read=DIALECT)
+        tree_b = sqlglot.parse_one(cleaned_b, read=DIALECT)
+    except ParseError:
+        return False
+    norm_a = _strip_projection_aliases(tree_a).sql(
+        dialect=DIALECT, normalize=True, comments=False
+    ).lower()
+    norm_b = _strip_projection_aliases(tree_b).sql(
+        dialect=DIALECT, normalize=True, comments=False
+    ).lower()
+    return bool(norm_a) and norm_a == norm_b

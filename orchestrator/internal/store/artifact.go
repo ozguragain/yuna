@@ -26,12 +26,22 @@ const (
 	DefaultActorRole        = "member"
 )
 
+// RewriteContext stores the pre-retrieval query rewrite metadata produced for a
+// threaded mention so execution retries can preserve retrieval grounding without
+// repeating the rewriter LLM call. It is excluded from Artifact.Hash().
+type RewriteContext struct {
+	IsFollowup      bool     `json:"is_followup"`
+	StandaloneQuery string   `json:"standalone_query"`
+	Keywords        []string `json:"keywords,omitempty"`
+}
+
 type Artifact struct {
-	Kind        string   `json:"kind"`
-	Tool        string   `json:"tool"`
-	SQL         string   `json:"sql,omitempty"`
-	Tables      []string `json:"tables,omitempty"`
-	Explanation string   `json:"explanation,omitempty"`
+	Kind           string          `json:"kind"`
+	Tool           string          `json:"tool"`
+	SQL            string          `json:"sql,omitempty"`
+	Tables         []string        `json:"tables,omitempty"`
+	Explanation    string          `json:"explanation,omitempty"`
+	RewriteContext *RewriteContext `json:"rewrite_context,omitempty"`
 }
 
 func (a Artifact) Hash() string {

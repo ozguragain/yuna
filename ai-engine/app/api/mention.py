@@ -22,8 +22,23 @@ from app.rag.prompt import (
     resolve_reference_date,
 )
 from app.rag.retriever import RetrievalError, Retrieved, retrieve
-from app.schemas import ContextRefs, MentionIntent, MentionRequest, MentionResponse, ModelInfo
-from app.sql_guard import Checked, GuardError, check_sql, is_same_sql
+from app.rag.rewriter import rewrite_followup
+from app.schemas import (
+    ContextRefs,
+    MentionIntent,
+    MentionRequest,
+    MentionResponse,
+    ModelInfo,
+    PriorReport,
+    ThreadSQLTurn,
+)
+from app.sql_guard import (
+    Checked,
+    GuardError,
+    check_sql,
+    extract_tables,
+    is_effectively_same_sql,
+)
 
 log = logging.getLogger(__name__)
 
@@ -67,9 +82,33 @@ _EXPLICIT_REFRESH_RE: Final = re.compile(
 )
 
 
+_DIAGNOSTIC_RE: Final = re.compile(
+    r"(?i)(?:"
+    r"\bneden\b"
+    r"|\bniye\b"
+    r"|\bsebep\w*\b"
+    r"|\bsebebi\w*\b"
+    r"|\bkaynaklan\w*\b"
+    r"|\bwhy\b"
+    r"|\breason\w*\b"
+    r"|\broot\s+cause\b"
+    r"|\bdüşük\b"
+    r"|\bdüştü\b"
+    r"|\bazaldı\b"
+    r"|\barttı\b"
+    r"|\byüksek\b"
+    r")"
+)
+
+
 def is_explicit_refresh(message: str) -> bool:
     """Return True when the user explicitly asks to re-run/refresh the prior query."""
     return bool(_EXPLICIT_REFRESH_RE.search(message or ""))
+
+
+def is_diagnostic_question(message: str) -> bool:
+    """Return True when a follow-up asks for root-cause / diagnostic drill-down."""
+    return bool(_DIAGNOSTIC_RE.search(message or ""))
 
 
 router = APIRouter()
@@ -117,6 +156,30 @@ class _MentionAnswer:
     reply: str
 
 
+def _build_history_turns(body: MentionRequest, dump: Any) -> list[ThreadSQLTurn]:
+    """Return compressed chronological (question, sql, tables) history for the thread."""
+    if body.thread_history:
+        turns: list[ThreadSQLTurn] = []
+        for turn in body.thread_history:
+            tables = list(turn.tables) if turn.tables else list(extract_tables(turn.sql, dump))
+            turns.append(ThreadSQLTurn(question=turn.question, sql=turn.sql, tables=tables))
+        return turns
+    if body.prior_report is not None:
+        tables = (
+            list(body.prior_report.tables)
+            if body.prior_report.tables
+            else list(extract_tables(body.prior_report.sql, dump))
+        )
+        return [
+            ThreadSQLTurn(
+                question=body.prior_report.question,
+                sql=body.prior_report.sql,
+                tables=tables,
+            )
+        ]
+    return []
+
+
 @router.post("/v1/mention", response_model=MentionResponse)
 def mention(
     request: Request,
@@ -129,13 +192,100 @@ def mention(
     glossary = request.app.state.glossary
     locale = body.user_context.locale if body.user_context else DEFAULT_LOCALE
 
-    retrieval_query = body.message
-    if body.prior_report is not None:
-        retrieval_query = f"{body.message}\n{body.prior_report.question}"
+    started = time.perf_counter()
+    ref_date = resolve_reference_date(settings.reference_date)
+    ref_date_str = ref_date.isoformat()
+    is_retry = body.previous_attempt is not None
+
+    history_turns = _build_history_turns(body, dump)
+    prev_used_tables: tuple[str, ...] = (
+        tuple(history_turns[-1].tables) if history_turns else ()
+    )
+
+    rewritten = False
+    is_followup: bool | None = None
+    rewrite_fallback = False
+    rewrite_latency_ms = 0
+    standalone_query = ""
+    rewrite_keywords: list[str] = []
+    search_query = body.message
+    lexical_query: str | None = None
+    carry_over_tables: tuple[str, ...] = ()
+
+    if is_retry and body.previous_attempt is not None:
+        # Never spend an extra rewriter LLM call on retry, and never lose retrieval
+        # grounding: reuse preserved rewrite_context or fall back to prior + attempt tables.
+        attempt_tables = extract_tables(body.previous_attempt.sql, dump)
+        if body.rewrite_context is not None:
+            rewritten = True
+            is_followup = body.rewrite_context.is_followup
+            standalone_query = body.rewrite_context.standalone_query
+            rewrite_keywords = list(body.rewrite_context.keywords)
+            search_query = standalone_query
+            lexical_query = (
+                " ".join([standalone_query, *rewrite_keywords]).strip()
+                if rewrite_keywords
+                else standalone_query
+            )
+            carried = list(prev_used_tables) if is_followup else []
+            carried.extend(attempt_tables)
+            carry_over_tables = tuple(dict.fromkeys(carried))
+        else:
+            if history_turns:
+                is_followup = True
+                search_query = f"{body.message}\n{history_turns[-1].question}"
+            carry_over_tables = tuple(dict.fromkeys([*prev_used_tables, *attempt_tables]))
+    elif history_turns:
+        if settings.rewriter_enabled:
+            rw = rewrite_followup(
+                client=client,
+                message=body.message,
+                history=history_turns,
+                reference_date=ref_date,
+                timeout_s=settings.rewriter_timeout_s,
+                max_tokens=settings.rewriter_max_tokens,
+                model=settings.rewriter_model or None,
+            )
+            rewritten = not rw.fallback
+            rewrite_fallback = rw.fallback
+            rewrite_latency_ms = rw.latency_ms
+            is_followup = rw.is_followup
+            standalone_query = rw.standalone_query
+            rewrite_keywords = list(rw.keywords)
+            search_query = rw.standalone_query
+            lexical_query = (
+                " ".join([rw.standalone_query, *rw.keywords]).strip()
+                if rw.keywords
+                else rw.standalone_query
+            )
+            carry_over_tables = prev_used_tables if rw.is_followup else ()
+        else:
+            is_followup = True
+            search_query = f"{body.message}\n{history_turns[-1].question}"
+            carry_over_tables = prev_used_tables
+
+    effective_prior_report: PriorReport | None = None
+    if body.prior_report is not None and is_followup is not False:
+        if body.prior_report.tables or not prev_used_tables:
+            effective_prior_report = body.prior_report
+        else:
+            effective_prior_report = body.prior_report.model_copy(
+                update={"tables": list(prev_used_tables)}
+            )
+    elif history_turns and is_followup is True and body.prior_report is None:
+        last = history_turns[-1]
+        effective_prior_report = PriorReport(
+            question=last.question,
+            sql=last.sql,
+            tables=list(last.tables),
+            row_count=0,
+        )
+
+    diagnostic = bool(effective_prior_report is not None and is_diagnostic_question(body.message))
 
     try:
         retrieved = retrieve(
-            retrieval_query,
+            search_query,
             mode=settings.retrieval_mode,
             top_k_examples=body.options.top_k_examples,
             dump=dump,
@@ -144,6 +294,8 @@ def mention(
             locale=locale,
             chroma_client=getattr(request.app.state, "chroma_client", None),
             embedder=getattr(request.app.state, "embedder", embed),
+            lexical_query=lexical_query,
+            carry_over_tables=carry_over_tables,
         )
     except ApiError as exc:
         raise ApiError(exc.code, exc.message, body.request_id) from exc
@@ -164,8 +316,6 @@ def mention(
             fallback=True,
         )
 
-    ref_date = resolve_reference_date(settings.reference_date)
-    ref_date_str = ref_date.isoformat()
     p_version = prompt_version(glossary, glossary_sql_hints=settings.glossary_sql_hints)
     min_dist = round(retrieved.min_distance, 4) if retrieved.min_distance is not None else None
 
@@ -175,20 +325,22 @@ def mention(
         glossary=glossary,
         message=body.message,
         locale=locale,
-        prior_report=body.prior_report,
+        prior_report=effective_prior_report,
         thread_turns=body.thread_turns,
+        thread_history=history_turns if is_followup is not False else None,
+        standalone_query=standalone_query if is_followup is True else None,
+        is_followup=is_followup,
+        is_diagnostic=diagnostic,
         previous_attempt=body.previous_attempt,
         reference_date=ref_date,
         glossary_sql_hints=settings.glossary_sql_hints,
     )
 
-    started = time.perf_counter()
     prompt_tokens: int | None = None
     cached_tokens: int | None = None
     cache_hit_ratio: float | None = None
     ast_retried = False
     same_sql_retry = False
-    is_retry = body.previous_attempt is not None
     retry_thinking = bool(
         is_retry and settings.llm_thinking_on_retry and settings.llm_thinking != "on"
     )
@@ -201,10 +353,16 @@ def mention(
         "numeric_guard_ok": True,
         "fallback_reason": "none",
         "same_sql_retry": False,
+        "rewritten": rewritten,
+        "is_followup": is_followup,
+        "rewrite_fallback": rewrite_fallback,
+        "rewrite_latency_ms": rewrite_latency_ms,
+        "carry_over_tables_n": len(carry_over_tables),
+        "is_diagnostic": diagnostic,
         "mode": client.name,
         "model": None,
         "intent": None,
-        "has_prior_report": body.prior_report is not None,
+        "has_prior_report": effective_prior_report is not None,
         "thread_turns_n": len(body.thread_turns),
         "latency_ms": None,
         "sql_len": 0,
@@ -239,8 +397,12 @@ def mention(
         fields["cached_tokens"] = cached_tokens
         fields["cache_hit_ratio"] = cache_hit_ratio
 
-    def _call(prompt_messages: list[Message]) -> tuple[Completion, _MentionAnswer]:
-        if retry_thinking:
+    def _call(
+        prompt_messages: list[Message],
+        *,
+        escalate_thinking: bool = False,
+    ) -> tuple[Completion, _MentionAnswer]:
+        if retry_thinking or escalate_thinking:
             comp = client.complete(
                 prompt_messages,
                 json_mode=True,
@@ -278,7 +440,7 @@ def mention(
                 )
             latency_ms = int((time.perf_counter() - started) * 1000)
             fields["latency_ms"] = latency_ms
-            if body.prior_report is None:
+            if effective_prior_report is None:
                 lang = (locale or DEFAULT_LOCALE).lower().split("-")[0]
                 fallback_reply = _NO_PRIOR_ANALYZE_FALLBACK.get(
                     lang, _NO_PRIOR_ANALYZE_FALLBACK["tr"]
@@ -310,6 +472,11 @@ def mention(
                     same_sql_retry=False,
                     retry_thinking=retry_thinking,
                     guard_unknown=0,
+                    rewritten=rewritten,
+                    is_followup=is_followup,
+                    rewrite_fallback=rewrite_fallback,
+                    standalone_query=standalone_query,
+                    rewrite_keywords=rewrite_keywords,
                     latency_ms=latency_ms,
                 )
             return MentionResponse(
@@ -337,6 +504,11 @@ def mention(
                 same_sql_retry=False,
                 retry_thinking=retry_thinking,
                 guard_unknown=0,
+                rewritten=rewritten,
+                is_followup=is_followup,
+                rewrite_fallback=rewrite_fallback,
+                standalone_query=standalone_query,
+                rewrite_keywords=rewrite_keywords,
                 latency_ms=latency_ms,
             )
 
@@ -351,7 +523,7 @@ def mention(
             reply_text, leaked = _guard_meta_chat_schema_leak(
                 answer.reply[:REPLY_MAX],
                 table_names=[t.name for t in dump.tables],
-                prior_sql=body.prior_report.sql if body.prior_report is not None else None,
+                prior_sql=effective_prior_report.sql if effective_prior_report is not None else None,
                 locale=locale,
             )
             fields["schema_leak_guarded"] = leaked
@@ -381,6 +553,11 @@ def mention(
                 ast_retried=False,
                 retry_thinking=retry_thinking,
                 guard_unknown=0,
+                rewritten=rewritten,
+                is_followup=is_followup,
+                rewrite_fallback=rewrite_fallback,
+                standalone_query=standalone_query,
+                rewrite_keywords=rewrite_keywords,
                 latency_ms=latency_ms,
             )
 
@@ -417,28 +594,29 @@ def mention(
                 raise ApiError(retry_exc.code, retry_exc.message, body.request_id) from retry_exc
 
         if (
-            body.prior_report is not None
+            effective_prior_report is not None
             and not is_retry
             and not is_explicit_refresh(body.message)
-            and is_same_sql(checked.sql, body.prior_report.sql)
+            and is_effectively_same_sql(checked.sql, effective_prior_report.sql)
         ):
             same_sql_retry = True
             fields["same_sql_retry"] = True
+            diag_escalate = bool(
+                settings.llm_thinking_on_retry and settings.llm_thinking != "on"
+            )
+            diag_instruction = (
+                "The SQL you generated repeats the prior published report (same query or alias-only rename). "
+                "Do NOT repeat the prior summary query. Focus on the specific segment, filter, or question "
+                "the user asked about and add concrete diagnostic metrics (e.g. order count, item quantity, "
+                "average basket/unit price, cancellation/return rate, unique customers/products, or "
+                "prior-period comparison) using the same sql_query JSON shape."
+            )
             diag_messages: list[Message] = [
                 *messages,
                 {"role": "assistant", "content": completion.text},
-                {
-                    "role": "user",
-                    "content": (
-                        "The SQL you generated is identical to the prior published report. "
-                        "Do not repeat the same query; add a diagnostic breakdown or "
-                        "comparison metric (e.g. order count, average basket/unit price, "
-                        "cancellation/return rate, unique customers/products, or prior-period "
-                        "comparison) that answers the user's question, using the same sql_query JSON shape."
-                    ),
-                },
+                {"role": "user", "content": diag_instruction},
             ]
-            completion, answer = _call(diag_messages)
+            completion, answer = _call(diag_messages, escalate_thinking=diag_escalate)
             if answer.intent != "sql_query":
                 raise ApiError(
                     "INVALID_OUTPUT",
@@ -481,6 +659,11 @@ def mention(
             same_sql_retry=same_sql_retry,
             retry_thinking=retry_thinking,
             guard_unknown=len(checked.unknown),
+            rewritten=rewritten,
+            is_followup=is_followup,
+            rewrite_fallback=rewrite_fallback,
+            standalone_query=standalone_query,
+            rewrite_keywords=rewrite_keywords,
             latency_ms=latency_ms,
         )
     except ApiError as exc:

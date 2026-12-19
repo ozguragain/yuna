@@ -125,7 +125,23 @@ class PriorReport(Wire):
     sql: SQLText
     explanation: Annotated[str, Field(max_length=2000)] = ""
     columns: list[str] = Field(default_factory=list)
+    tables: list[str] = Field(default_factory=list)
     row_count: int = Field(ge=0)
+
+
+class ThreadSQLTurn(Wire):
+    # Compressed per-thread SQL history for contextual query rewriting (no row values, no prose).
+    question: Annotated[str, Field(min_length=1, max_length=2000)]
+    sql: SQLText
+    tables: list[str] = Field(default_factory=list)
+
+
+class RewriteContext(Wire):
+    # Preserved rewrite output passed back on DB preview/execution retries so retrieval never
+    # regresses to raw pronoun-heavy follow-up text when the rewriter call is skipped.
+    is_followup: bool
+    standalone_query: Annotated[str, Field(min_length=1, max_length=2000)]
+    keywords: list[str] = Field(default_factory=list, max_length=16)
 
 
 class ThreadTurn(Wire):
@@ -143,8 +159,10 @@ class MentionRequest(Wire):
     user_context: UserContext | None = None
     options: GenerateOptions = Field(default_factory=GenerateOptions)
     prior_report: PriorReport | None = None
+    thread_history: list[ThreadSQLTurn] = Field(default_factory=list, max_length=3)
     thread_turns: list[ThreadTurn] = Field(default_factory=list, max_length=6)
     previous_attempt: PreviousAttempt | None = None
+    rewrite_context: RewriteContext | None = None
 
 
 class MentionResponse(Wire):
@@ -167,6 +185,11 @@ class MentionResponse(Wire):
     same_sql_retry: bool = False
     retry_thinking: bool = False
     guard_unknown: int = Field(default=0, ge=0)
+    rewritten: bool = False
+    is_followup: bool | None = None
+    rewrite_fallback: bool = False
+    standalone_query: str = ""
+    rewrite_keywords: list[str] = Field(default_factory=list)
     model: ModelInfo
     latency_ms: int = Field(ge=0)
 

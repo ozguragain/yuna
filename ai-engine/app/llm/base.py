@@ -67,6 +67,7 @@ class LLMClient(Protocol):
         thinking: Literal["off", "on"] | None = None,
         thinking_budget: int | None = None,
         max_tokens: int | None = None,
+        model: str | None = None,
     ) -> Completion:
         """Raises LLMError; never returns a half-parsed or truncated payload silently."""
         ...

@@ -67,9 +67,11 @@ class OpenAICompatClient:
         thinking: Literal["off", "on"] | None = None,
         thinking_budget: int | None = None,
         max_tokens: int | None = None,
+        model: str | None = None,
     ) -> Completion:
+        target_model = model.strip() if isinstance(model, str) and model.strip() else self._model
         payload: dict[str, Any] = {
-            "model": self._model,
+            "model": target_model,
             "messages": messages,
             "stream": False,
             "temperature": 0,

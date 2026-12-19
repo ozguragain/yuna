@@ -59,6 +59,10 @@ class Settings(BaseModel):
     sql_guard_identifiers: IdentifierMode = "enforce"
     allow_volatile_time_funcs: bool = False
     allow_external_result_analysis: bool = False
+    rewriter_enabled: bool = True
+    rewriter_model: str = ""
+    rewriter_timeout_s: float = Field(default=8.0, gt=0)
+    rewriter_max_tokens: int = Field(default=256, gt=0)
     fake_fixtures: Path | None = None
 
     @property
@@ -126,6 +130,10 @@ class Settings(BaseModel):
             ),
             allow_volatile_time_funcs=_flag(source, "ALLOW_VOLATILE_TIME_FUNCS", False),
             allow_external_result_analysis=_flag(source, "ALLOW_EXTERNAL_RESULT_ANALYSIS", False),
+            rewriter_enabled=_flag(source, "REWRITER_ENABLED", True),
+            rewriter_model=_raw(source, "REWRITER_MODEL"),
+            rewriter_timeout_s=_number(source, "REWRITER_TIMEOUT_S", "8", float),
+            rewriter_max_tokens=_number(source, "REWRITER_MAX_TOKENS", "256", int),
             fake_fixtures=_path(source, "FAKE_FIXTURES"),
         )
 
