@@ -172,7 +172,49 @@ func computeNumericColumns(columns []string, rows [][]string, timeColIdx, entity
 		byName[c.name] = c.idx
 		out = append(out, summarizeColumn(c.name, len(rows), c.vals))
 	}
+	slices.SortStableFunc(out, func(a, b NumericCol) int {
+		return metricPriorityRank(a.Name) - metricPriorityRank(b.Name)
+	})
 	return out, isNumeric, byName
+}
+
+// metricPriorityRank orders numeric columns for primary metric selection:
+//  0: additive monetary / total value columns (satir_tutari, tutar, ciro, amount, revenue, ...)
+//  1: additive volume / count columns (adet, miktar, count, qty, quantity, ...)
+//  2: other numeric columns
+//  3: non-summable unit/rate/average columns (birim_fiyat, unit_price, avg, ortalama, rate, oran, pct, yuzde)
+func metricPriorityRank(name string) int {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return 2
+	}
+	nonSummableTokens := []string{
+		"birim_fiyat", "unit_price", "price", "fiyat",
+		"avg", "ortalama", "rate", "oran", "pct", "yuzde", "yüzde", "percent", "ratio", "margin",
+	}
+	for _, tok := range nonSummableTokens {
+		if strings.Contains(lower, tok) {
+			return 3
+		}
+	}
+	monetaryTokens := []string{
+		"satir_tutari", "tutar", "ciro", "gelir", "satis", "satış",
+		"amount", "revenue", "sales", "total", "value", "cost", "maliyet", "profit", "kar", "kâr",
+	}
+	for _, tok := range monetaryTokens {
+		if strings.Contains(lower, tok) {
+			return 0
+		}
+	}
+	volumeTokens := []string{
+		"adet", "miktar", "sayi", "sayı", "count", "qty", "quantity", "units",
+	}
+	for _, tok := range volumeTokens {
+		if strings.Contains(lower, tok) {
+			return 1
+		}
+	}
+	return 2
 }
 
 func summarizeColumn(name string, totalRows int, vals []float64) NumericCol {

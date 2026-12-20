@@ -415,6 +415,9 @@ _ANALYZE_SYSTEM_RULES: Final = (
     "the actual explanatory dimensions in the table (such as category, product, "
     "channel, or city/region) rather than circularly stating that the top records "
     "account for X% of the top-N total.\n"
+    "8. Digits only for numbers and percentages: always write numbers and percentages "
+    "using digits (e.g. %77,79, 5), NEVER spell them out in words (such as "
+    "'yüzde yüz', 'yarısı', 'üçte biri', 'one hundred percent', or 'half').\n"
 )
 
 _ANALYZE_INLINE_SHAPE: Final = (

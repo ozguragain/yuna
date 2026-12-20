@@ -32,19 +32,19 @@ func TestComputeNumericAndIdentifierExclusion(t *testing.T) {
 	if len(s.NumericColumns) != 2 {
 		t.Fatalf("got %d numeric cols (%+v), want 2 (qty, revenue)", len(s.NumericColumns), s.NumericColumns)
 	}
-	qty := s.NumericColumns[0]
-	if qty.Name != "qty" || qty.NonNull != 3 || qty.Sum != 60 || qty.Mean != 20 || qty.Median != 20 || qty.Min != 10 || qty.Max != 30 {
-		t.Fatalf("unexpected qty stats: %+v", qty)
-	}
-	rev := s.NumericColumns[1]
+	rev := s.NumericColumns[0]
 	if rev.Name != "revenue" || rev.NonNull != 4 || rev.Sum != 100000 || rev.Mean != 25000 || rev.Median != 17500 {
 		t.Fatalf("unexpected revenue stats: %+v", rev)
+	}
+	qty := s.NumericColumns[1]
+	if qty.Name != "qty" || qty.NonNull != 3 || qty.Sum != 60 || qty.Mean != 20 || qty.Median != 20 || qty.Min != 10 || qty.Max != 30 {
+		t.Fatalf("unexpected qty stats: %+v", qty)
 	}
 
 	if len(s.TopShares) != 2 {
 		t.Fatalf("got %d share groups, want 2", len(s.TopShares))
 	}
-	revShares := s.TopShares[1]
+	revShares := s.TopShares[0]
 	if revShares.LabelColumn != "product_name" || revShares.MetricColumn != "revenue" || revShares.Basis != "all_rows" {
 		t.Fatalf("unexpected share group header: %+v", revShares)
 	}
@@ -278,5 +278,35 @@ func TestComputeFanOutNonAdditiveAndExplanatoryDimension(t *testing.T) {
 	}
 	if len(s1.TopShares) != 1 || s1.TopShares[0].LabelColumn != "musteri_adi" {
 		t.Fatalf("1:1 table label regression: got %+v", s1.TopShares)
+	}
+}
+
+func TestPrimaryMetricPriorityMonetaryOverVolumeAndUnitPrice(t *testing.T) {
+	cols := []string{"kanal", "birim_fiyat", "adet", "satir_tutari"}
+	rows := [][]string{
+		{"hepsiburada", "20899.05", "4", "83596.20"},
+		{"mobile", "21999.00", "3", "65997.00"},
+		{"hepsiburada", "3149.10", "2", "6298.20"},
+	}
+
+	s := Compute(cols, rows, len(rows), false, false)
+	if len(s.NumericColumns) != 3 {
+		t.Fatalf("got %d numeric cols, want 3: %+v", len(s.NumericColumns), s.NumericColumns)
+	}
+	if s.NumericColumns[0].Name != "satir_tutari" {
+		t.Fatalf("primary metric = %q, want satir_tutari (got order %+v)", s.NumericColumns[0].Name, s.NumericColumns)
+	}
+	if s.NumericColumns[1].Name != "adet" {
+		t.Fatalf("second metric = %q, want adet", s.NumericColumns[1].Name)
+	}
+	if s.NumericColumns[2].Name != "birim_fiyat" {
+		t.Fatalf("last metric = %q, want birim_fiyat", s.NumericColumns[2].Name)
+	}
+	if len(s.TopShares) == 0 || s.TopShares[0].MetricColumn != "satir_tutari" {
+		t.Fatalf("primary TopShares metric = %+v, want satir_tutari", s.TopShares)
+	}
+	summary := FormatInlineSummary(s)
+	if !strings.Contains(summary, "satir_tutari") {
+		t.Fatalf("FormatInlineSummary should lead with satir_tutari, got %q", summary)
 	}
 }

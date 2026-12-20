@@ -185,3 +185,38 @@ def test_negative_delta_magnitude_matches_positive_narrative() -> None:
         col_count=2,
     )
     assert res.ok, f"unexpected ungrounded: {res.ungrounded}"
+
+
+def test_spelled_out_percentages_flagged_as_ungrounded() -> None:
+    stats = ResultStats(row_count=5, visible_rows=5)
+    rows = [["34", "92591.40"], ["29", "69276.71"]]
+
+    tr_bad = check_numerical_fidelity(
+        ["İlk üç satış bu toplamın yüzde yüzünü oluşturur."],
+        stats=stats,
+        rows=rows,
+        row_count=5,
+        col_count=2,
+    )
+    assert not tr_bad.ok
+    assert any("yüzde yüz" in u.lower() for u in tr_bad.ungrounded)
+
+    en_bad = check_numerical_fidelity(
+        ["Top orders account for one hundred percent of sales."],
+        stats=stats,
+        rows=rows,
+        row_count=5,
+        col_count=2,
+    )
+    assert not en_bad.ok
+    assert any("one hundred percent" in u.lower() for u in en_bad.ungrounded)
+
+    # Non-numeric Turkish phrase containing "yüzde" must not false-positive.
+    benign = check_numerical_fidelity(
+        ["Kategori bazında yüzde payı dengelidir."],
+        stats=stats,
+        rows=rows,
+        row_count=5,
+        col_count=2,
+    )
+    assert benign.ok, f"unexpected false positive: {benign.ungrounded}"
