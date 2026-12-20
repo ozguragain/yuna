@@ -123,7 +123,14 @@ class GuardError(ApiError):
 
 
 class Checked:
-    __slots__ = ("sql", "unknown", "tables", "time_series_eligible")
+    __slots__ = (
+        "sql",
+        "unknown",
+        "tables",
+        "time_series_eligible",
+        "primary_metric",
+        "non_additive_columns",
+    )
 
     def __init__(
         self,
@@ -131,11 +138,15 @@ class Checked:
         unknown: list[str],
         tables: tuple[str, ...] = (),
         time_series_eligible: bool = False,
+        primary_metric: str = "",
+        non_additive_columns: tuple[str, ...] = (),
     ) -> None:
         self.sql = sql
         self.unknown = unknown
         self.tables = tables
         self.time_series_eligible = time_series_eligible
+        self.primary_metric = primary_metric
+        self.non_additive_columns = non_additive_columns
 
 
 def check_sql(
@@ -178,11 +189,14 @@ def check_sql(
         )
     tables = _referenced_tables(tree, dump)
     ts_eligible = _is_time_series_eligible(tree, dump)
+    primary_metric, non_additive = _extract_metric_metadata(tree)
     return Checked(
         sql=sql.rstrip().rstrip(";").rstrip(),
         unknown=unknown,
         tables=tables,
         time_series_eligible=ts_eligible,
+        primary_metric=primary_metric,
+        non_additive_columns=non_additive,
     )
 
 
@@ -653,3 +667,116 @@ def _is_time_series_eligible(tree: exp.Expression, dump: Dump | None) -> bool:
             return False
 
     return True
+
+
+def _is_non_additive_expr(expr: exp.Expression) -> bool:
+    """Return True for AVG(...), division (/), or COUNT(DISTINCT ...) expressions."""
+    if expr.find(exp.Avg) is not None or expr.find(exp.Div) is not None:
+        return True
+    for cnt in expr.find_all(exp.Count):
+        if isinstance(cnt.this, exp.Distinct):
+            return True
+    return False
+
+
+def _extract_metric_metadata(tree: exp.Expression) -> tuple[str, tuple[str, ...]]:
+    """Derive language-agnostic primary_metric and non_additive_columns from AST.
+
+    Priority for primary_metric (among additive projections):
+      1. SUM(...) aggregation
+      2. Multiplication expression (e.g. quantity * unit_price), including 1-hop CTE aliases
+      3. First DESC column in top-level ORDER BY matching a projected column
+    """
+    if not isinstance(tree, exp.Select):
+        return "", ()
+
+    cte_exprs: dict[str, dict[str, exp.Expression]] = {}
+    with_clause = tree.args.get("with_")
+    if with_clause is not None:
+        for cte in with_clause.expressions:
+            cte_name = (cte.alias or "").lower()
+            cte_query = cte.this
+            if not cte_name or not isinstance(cte_query, exp.Select):
+                continue
+            col_map: dict[str, exp.Expression] = {}
+            for proj in cte_query.expressions:
+                cname = (proj.alias_or_name or "").lower()
+                if cname and cname != "*":
+                    col_map[cname] = proj.this if isinstance(proj, exp.Alias) else proj
+            cte_exprs[cte_name] = col_map
+
+    alias_to_cte: dict[str, str] = {}
+    for tbl in tree.find_all(exp.Table):
+        tname = (tbl.name or "").lower()
+        if tname in cte_exprs:
+            alias = (tbl.alias or tname).lower()
+            alias_to_cte[alias] = tname
+
+    def _resolve_cte_expr(expr: exp.Expression) -> exp.Expression:
+        if not isinstance(expr, exp.Column) or not cte_exprs:
+            return expr
+        col_key = (expr.name or "").lower()
+        tbl_key = (expr.table or "").lower()
+        if tbl_key and tbl_key in alias_to_cte:
+            return cte_exprs[alias_to_cte[tbl_key]].get(col_key, expr)
+        if not tbl_key:
+            for cmap in cte_exprs.values():
+                if col_key in cmap:
+                    return cmap[col_key]
+        return expr
+
+    non_additive: list[str] = []
+    non_additive_lower: set[str] = set()
+    projected_by_lower: dict[str, str] = {}
+    projected_pos: list[str] = []
+
+    sum_col = ""
+    mul_col = ""
+
+    for proj in tree.expressions:
+        col_name = (proj.alias_or_name or "").strip()
+        if not col_name or col_name == "*":
+            projected_pos.append("")
+            continue
+        col_lower = col_name.lower()
+        projected_by_lower[col_lower] = col_name
+        projected_pos.append(col_name)
+
+        inner = proj.this if isinstance(proj, exp.Alias) else proj
+        resolved = _resolve_cte_expr(inner)
+
+        if _is_non_additive_expr(inner) or _is_non_additive_expr(resolved):
+            if col_lower not in non_additive_lower:
+                non_additive_lower.add(col_lower)
+                non_additive.append(col_name)
+            continue
+
+        if not sum_col and (
+            inner.find(exp.Sum) is not None or resolved.find(exp.Sum) is not None
+        ):
+            sum_col = col_name
+        elif not mul_col and (
+            inner.find(exp.Mul) is not None or resolved.find(exp.Mul) is not None
+        ):
+            mul_col = col_name
+
+    order_col = ""
+    order = tree.args.get("order")
+    if order is not None:
+        for ordered in order.expressions:
+            if not ordered.args.get("desc"):
+                continue
+            target = ordered.this
+            cand = ""
+            if isinstance(target, exp.Literal) and target.is_int:
+                idx = int(target.this) - 1
+                if 0 <= idx < len(projected_pos):
+                    cand = projected_pos[idx]
+            elif isinstance(target, exp.Column):
+                cand = projected_by_lower.get((target.name or "").lower(), "")
+            if cand and cand.lower() not in non_additive_lower:
+                order_col = cand
+                break
+
+    primary = sum_col or mul_col or order_col
+    return primary, tuple(non_additive)

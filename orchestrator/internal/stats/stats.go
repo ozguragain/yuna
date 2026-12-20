@@ -68,11 +68,22 @@ type TimeSeries struct {
 	Direction        string   `json:"direction"` // "up", "down", "flat"
 }
 
+// MetricHints carries language-agnostic AST metadata extracted by sql_guard.py.
+type MetricHints struct {
+	PrimaryMetric      string
+	NonAdditiveColumns []string
+}
+
 // Compute calculates deterministic statistics over visible rows.
 // totalRowCount is the database-reported row count (which may exceed len(rows)
 // when truncated or capped). timeSeriesEligible must be true (from AST
 // validation) before any time-series trend is computed.
 func Compute(columns []string, rows [][]string, totalRowCount int, truncated bool, timeSeriesEligible bool) Summary {
+	return ComputeWithHints(columns, rows, totalRowCount, truncated, timeSeriesEligible, MetricHints{})
+}
+
+// ComputeWithHints calculates deterministic statistics using optional AST metric hints.
+func ComputeWithHints(columns []string, rows [][]string, totalRowCount int, truncated bool, timeSeriesEligible bool, hints MetricHints) Summary {
 	if totalRowCount < len(rows) {
 		totalRowCount = len(rows)
 	}
@@ -90,7 +101,7 @@ func Compute(columns []string, rows [][]string, totalRowCount int, truncated boo
 
 	timeColIdx := detectTimeColumn(columns, rows)
 	entityIDCol := detectRepeatingEntityIDColumn(columns, rows)
-	numCols, numIdx, numByName := computeNumericColumns(columns, rows, timeColIdx, entityIDCol)
+	numCols, numIdx, numByName := computeNumericColumns(columns, rows, timeColIdx, entityIDCol, hints)
 	s.NumericColumns = numCols
 
 	if len(numCols) == 0 {

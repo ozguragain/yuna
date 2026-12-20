@@ -450,6 +450,8 @@ func (h *Handler) work(ctx context.Context, cmd slack.SlashCommand) {
 		SQL:                res.SQL,
 		Tables:             res.SQLTables,
 		TimeSeriesEligible: res.TimeSeriesEligible,
+		PrimaryMetric:      res.PrimaryMetric,
+		NonAdditiveColumns: res.NonAdditiveColumns,
 		Explanation:        res.Explanation,
 	}
 	setNow := h.now()
@@ -713,6 +715,8 @@ func (h *Handler) handleMention(ctx context.Context, ev *slackevents.AppMentionE
 		SQL:                res.SQL,
 		Tables:             res.SQLTables,
 		TimeSeriesEligible: res.TimeSeriesEligible,
+		PrimaryMetric:      res.PrimaryMetric,
+		NonAdditiveColumns: res.NonAdditiveColumns,
 		Explanation:        res.Explanation,
 		RewriteContext:     storedRewriteCtx,
 	}
@@ -931,7 +935,17 @@ func (h *Handler) handleApprove(
 
 	cacheRowLimit := min(len(res.Rows), h.effectiveCacheMaxRows())
 	visibleForStats := res.Rows[:cacheRowLimit]
-	summary := stats.Compute(res.Columns, visibleForStats, res.RowCount, res.Truncated || len(res.Rows) > cacheRowLimit, claimed.Artifact.TimeSeriesEligible)
+	summary := stats.ComputeWithHints(
+		res.Columns,
+		visibleForStats,
+		res.RowCount,
+		res.Truncated || len(res.Rows) > cacheRowLimit,
+		claimed.Artifact.TimeSeriesEligible,
+		stats.MetricHints{
+			PrimaryMetric:      claimed.Artifact.PrimaryMetric,
+			NonAdditiveColumns: claimed.Artifact.NonAdditiveColumns,
+		},
+	)
 	insight, localInsightNote := h.buildInlineInsight(actionCtx, claimed, engineReqID, res, visibleForStats, summary)
 
 	// Start a fresh delivery context AFTER buildInlineInsight so an 8s inline
@@ -1126,6 +1140,8 @@ func (h *Handler) retryAfterExecFailure(
 		SQL:                retryRes.SQL,
 		Tables:             retryRes.SQLTables,
 		TimeSeriesEligible: retryRes.TimeSeriesEligible,
+		PrimaryMetric:      retryRes.PrimaryMetric,
+		NonAdditiveColumns: retryRes.NonAdditiveColumns,
 		Explanation:        retryRes.Explanation,
 		RewriteContext:     claimed.Artifact.RewriteContext,
 	}
@@ -1485,7 +1501,9 @@ func mentionToGenerateResponse(m ai.MentionResponse, engineReqID string) ai.Resp
 		SQL:                m.SQL,
 		SQLTables:          m.SQLTables,
 		TimeSeriesEligible: m.TimeSeriesEligible,
-		Explanation:       m.Explanation,
+		PrimaryMetric:      m.PrimaryMetric,
+		NonAdditiveColumns: m.NonAdditiveColumns,
+		Explanation:        m.Explanation,
 		ContextRefs:       m.ContextRefs,
 		RetrievalFallback: m.RetrievalFallback,
 		PromptChars:       m.PromptChars,

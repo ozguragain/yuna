@@ -50,7 +50,9 @@ type Response struct {
 	SQL                string      `json:"sql"`
 	SQLTables          []string    `json:"sql_tables,omitempty"`
 	TimeSeriesEligible bool        `json:"time_series_eligible,omitempty"`
-	Explanation       string      `json:"explanation"`
+	PrimaryMetric      string      `json:"primary_metric,omitempty"`
+	NonAdditiveColumns []string    `json:"non_additive_columns,omitempty"`
+	Explanation        string      `json:"explanation"`
 	ContextRefs       ContextRefs `json:"context_refs"`
 	RetrievalFallback bool        `json:"retrieval_fallback"`
 	PromptChars       int         `json:"prompt_chars"`
@@ -132,7 +134,9 @@ type MentionResponse struct {
 	SQL                string      `json:"sql,omitempty"`
 	SQLTables          []string    `json:"sql_tables,omitempty"`
 	TimeSeriesEligible bool        `json:"time_series_eligible,omitempty"`
-	Explanation       string      `json:"explanation,omitempty"`
+	PrimaryMetric      string      `json:"primary_metric,omitempty"`
+	NonAdditiveColumns []string    `json:"non_additive_columns,omitempty"`
+	Explanation        string      `json:"explanation,omitempty"`
 	Reply             string      `json:"reply,omitempty"`
 	ContextRefs       ContextRefs `json:"context_refs"`
 	RetrievalFallback bool        `json:"retrieval_fallback"`

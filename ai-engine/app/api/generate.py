@@ -231,6 +231,8 @@ def generate(
             sql=sql,
             sql_tables=list(checked.tables),
             time_series_eligible=checked.time_series_eligible,
+            primary_metric=checked.primary_metric,
+            non_additive_columns=list(checked.non_additive_columns),
             explanation=answer.explanation[:EXPLANATION_MAX],
             model=ModelInfo(provider=client.name, name=completion.model or "unknown"),
             context_refs=ContextRefs(

@@ -102,6 +102,8 @@ class GenerateResponse(Wire):
     sql: SQLText
     sql_tables: list[str] = Field(default_factory=list)
     time_series_eligible: bool = False
+    primary_metric: str = ""
+    non_additive_columns: list[str] = Field(default_factory=list)
     explanation: str = ""
     context_refs: ContextRefs = Field(default_factory=ContextRefs)
     # Diagnostics the eval reads back; a caller that does not care can ignore them.
@@ -173,6 +175,8 @@ class MentionResponse(Wire):
     sql: SQLText | None = None
     sql_tables: list[str] = Field(default_factory=list)
     time_series_eligible: bool = False
+    primary_metric: str = ""
+    non_additive_columns: list[str] = Field(default_factory=list)
     explanation: str = ""
     reply: Annotated[str, Field(max_length=2000)] = ""
     context_refs: ContextRefs = Field(default_factory=ContextRefs)

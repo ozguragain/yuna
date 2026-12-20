@@ -32,19 +32,19 @@ func TestComputeNumericAndIdentifierExclusion(t *testing.T) {
 	if len(s.NumericColumns) != 2 {
 		t.Fatalf("got %d numeric cols (%+v), want 2 (qty, revenue)", len(s.NumericColumns), s.NumericColumns)
 	}
-	rev := s.NumericColumns[0]
-	if rev.Name != "revenue" || rev.NonNull != 4 || rev.Sum != 100000 || rev.Mean != 25000 || rev.Median != 17500 {
-		t.Fatalf("unexpected revenue stats: %+v", rev)
-	}
-	qty := s.NumericColumns[1]
+	qty := s.NumericColumns[0]
 	if qty.Name != "qty" || qty.NonNull != 3 || qty.Sum != 60 || qty.Mean != 20 || qty.Median != 20 || qty.Min != 10 || qty.Max != 30 {
 		t.Fatalf("unexpected qty stats: %+v", qty)
+	}
+	rev := s.NumericColumns[1]
+	if rev.Name != "revenue" || rev.NonNull != 4 || rev.Sum != 100000 || rev.Mean != 25000 || rev.Median != 17500 {
+		t.Fatalf("unexpected revenue stats: %+v", rev)
 	}
 
 	if len(s.TopShares) != 2 {
 		t.Fatalf("got %d share groups, want 2", len(s.TopShares))
 	}
-	revShares := s.TopShares[0]
+	revShares := s.TopShares[1]
 	if revShares.LabelColumn != "product_name" || revShares.MetricColumn != "revenue" || revShares.Basis != "all_rows" {
 		t.Fatalf("unexpected share group header: %+v", revShares)
 	}
@@ -281,32 +281,50 @@ func TestComputeFanOutNonAdditiveAndExplanatoryDimension(t *testing.T) {
 	}
 }
 
-func TestPrimaryMetricPriorityMonetaryOverVolumeAndUnitPrice(t *testing.T) {
-	cols := []string{"kanal", "birim_fiyat", "adet", "satir_tutari"}
+func TestPrimaryMetricASTHintsAndProductFallback(t *testing.T) {
+	// 1. AST hints with language-agnostic column names: non-additive excluded, primary_metric promoted.
+	cols := []string{"dim", "col_a", "col_ratio", "col_b"}
 	rows := [][]string{
+		{"hepsiburada", "4", "0.25", "83596.20"},
+		{"mobile", "3", "0.50", "65997.00"},
+	}
+	s := ComputeWithHints(cols, rows, len(rows), false, false, MetricHints{
+		PrimaryMetric:      "col_b",
+		NonAdditiveColumns: []string{"col_ratio"},
+	})
+	if len(s.NumericColumns) != 2 {
+		t.Fatalf("expected 2 additive cols (col_ratio excluded), got %+v", s.NumericColumns)
+	}
+	if s.NumericColumns[0].Name != "col_b" {
+		t.Fatalf("primary metric = %q, want col_b", s.NumericColumns[0].Name)
+	}
+	if len(s.TopShares) == 0 || s.TopShares[0].MetricColumn != "col_b" {
+		t.Fatalf("TopShares primary metric = %+v, want col_b", s.TopShares)
+	}
+
+	// 2. Language-agnostic C ≈ A * B fallback (no AST hints, anonymous column names).
+	prodCols := []string{"dim", "m_unit", "m_cnt", "m_line"}
+	prodRows := [][]string{
 		{"hepsiburada", "20899.05", "4", "83596.20"},
 		{"mobile", "21999.00", "3", "65997.00"},
 		{"hepsiburada", "3149.10", "2", "6298.20"},
 	}
+	sp := Compute(prodCols, prodRows, len(prodRows), false, false)
+	if len(sp.NumericColumns) != 3 || sp.NumericColumns[0].Name != "m_line" {
+		t.Fatalf("product fallback primary = %+v, want m_line first", sp.NumericColumns)
+	}
+	if !strings.Contains(FormatInlineSummary(sp), "m_line") {
+		t.Fatalf("FormatInlineSummary should lead with m_line, got %q", FormatInlineSummary(sp))
+	}
 
-	s := Compute(cols, rows, len(rows), false, false)
-	if len(s.NumericColumns) != 3 {
-		t.Fatalf("got %d numeric cols, want 3: %+v", len(s.NumericColumns), s.NumericColumns)
+	// 3. Symmetry trap guard: when every row has factor 1 (1 * 50 = 50), do not promote arbitrarily.
+	unitCols := []string{"dim", "m_one", "m_x", "m_y"}
+	unitRows := [][]string{
+		{"a", "1", "50", "50"},
+		{"b", "1", "80", "80"},
 	}
-	if s.NumericColumns[0].Name != "satir_tutari" {
-		t.Fatalf("primary metric = %q, want satir_tutari (got order %+v)", s.NumericColumns[0].Name, s.NumericColumns)
-	}
-	if s.NumericColumns[1].Name != "adet" {
-		t.Fatalf("second metric = %q, want adet", s.NumericColumns[1].Name)
-	}
-	if s.NumericColumns[2].Name != "birim_fiyat" {
-		t.Fatalf("last metric = %q, want birim_fiyat", s.NumericColumns[2].Name)
-	}
-	if len(s.TopShares) == 0 || s.TopShares[0].MetricColumn != "satir_tutari" {
-		t.Fatalf("primary TopShares metric = %+v, want satir_tutari", s.TopShares)
-	}
-	summary := FormatInlineSummary(s)
-	if !strings.Contains(summary, "satir_tutari") {
-		t.Fatalf("FormatInlineSummary should lead with satir_tutari, got %q", summary)
+	su := Compute(unitCols, unitRows, len(unitRows), false, false)
+	if len(su.NumericColumns) != 3 || su.NumericColumns[0].Name != "m_one" {
+		t.Fatalf("unit-factor symmetry trap triggered unexpectedly: %+v", su.NumericColumns)
 	}
 }

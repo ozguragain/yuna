@@ -123,13 +123,21 @@ func isNonAdditiveFanOutColumn(rows [][]string, entityIDCol, numCol int) bool {
 	return false
 }
 
-func computeNumericColumns(columns []string, rows [][]string, timeColIdx, entityIDCol int) ([]NumericCol, map[int]bool, map[string]int) {
+func computeNumericColumns(columns []string, rows [][]string, timeColIdx, entityIDCol int, hints MetricHints) ([]NumericCol, map[int]bool, map[string]int) {
 	type candidate struct {
-		idx         int
-		name        string
-		vals        []float64
-		nonAdditive bool
+		idx            int
+		name           string
+		vals           []float64
+		astNonAdditive bool
+		fanOut         bool
 	}
+	astNonAddSet := make(map[string]bool, len(hints.NonAdditiveColumns))
+	for _, col := range hints.NonAdditiveColumns {
+		if k := strings.ToLower(strings.TrimSpace(col)); k != "" {
+			astNonAddSet[k] = true
+		}
+	}
+
 	cands := make([]candidate, 0)
 	isNumeric := make(map[int]bool)
 	hasAdditive := false
@@ -155,66 +163,116 @@ func computeNumericColumns(columns []string, rows [][]string, timeColIdx, entity
 			continue
 		}
 		isNumeric[ci] = true
-		nonAdd := isNonAdditiveFanOutColumn(rows, entityIDCol, ci)
-		if !nonAdd {
+		astNonAdd := astNonAddSet[strings.ToLower(strings.TrimSpace(colName))]
+		fanOut := isNonAdditiveFanOutColumn(rows, entityIDCol, ci)
+		if !astNonAdd && !fanOut {
 			hasAdditive = true
 		}
-		cands = append(cands, candidate{idx: ci, name: colName, vals: vals, nonAdditive: nonAdd})
+		cands = append(cands, candidate{
+			idx:            ci,
+			name:           colName,
+			vals:           vals,
+			astNonAdditive: astNonAdd,
+			fanOut:         fanOut,
+		})
 	}
 
 	out := make([]NumericCol, 0, len(cands))
 	byName := make(map[string]int, len(cands))
 	for _, c := range cands {
+		// Never sum AST-flagged non-additive columns (AVG, division, COUNT(DISTINCT)).
+		if c.astNonAdditive {
+			continue
+		}
 		// Drop parent-entity fan-out columns when real row-grain additive metrics exist.
-		if c.nonAdditive && hasAdditive {
+		if c.fanOut && hasAdditive {
 			continue
 		}
 		byName[c.name] = c.idx
 		out = append(out, summarizeColumn(c.name, len(rows), c.vals))
 	}
-	slices.SortStableFunc(out, func(a, b NumericCol) int {
-		return metricPriorityRank(a.Name) - metricPriorityRank(b.Name)
-	})
+
+	if len(out) > 1 {
+		primaryIdx := -1
+		if pm := strings.ToLower(strings.TrimSpace(hints.PrimaryMetric)); pm != "" {
+			for i, nc := range out {
+				if strings.ToLower(strings.TrimSpace(nc.Name)) == pm {
+					primaryIdx = i
+					break
+				}
+			}
+		}
+		if primaryIdx < 0 {
+			primaryIdx = detectProductPrimaryMetric(rows, out, byName)
+		}
+		if primaryIdx > 0 {
+			chosen := out[primaryIdx]
+			copy(out[1:primaryIdx+1], out[0:primaryIdx])
+			out[0] = chosen
+		}
+	}
+
 	return out, isNumeric, byName
 }
 
-// metricPriorityRank orders numeric columns for primary metric selection:
-//  0: additive monetary / total value columns (satir_tutari, tutar, ciro, amount, revenue, ...)
-//  1: additive volume / count columns (adet, miktar, count, qty, quantity, ...)
-//  2: other numeric columns
-//  3: non-summable unit/rate/average columns (birim_fiyat, unit_price, avg, ortalama, rate, oran, pct, yuzde)
-func metricPriorityRank(name string) int {
-	lower := strings.ToLower(strings.TrimSpace(name))
-	if lower == "" {
-		return 2
+// detectProductPrimaryMetric finds a column C where C ≈ A * B (+/-1%) across
+// at least 80% of non-zero rows, with at least one row having |A| != 1 and
+// |B| != 1 to avoid the 1 * x = x symmetry trap. Language- and schema-agnostic.
+func detectProductPrimaryMetric(rows [][]string, cols []NumericCol, byName map[string]int) int {
+	if len(cols) < 3 || len(rows) == 0 {
+		return -1
 	}
-	nonSummableTokens := []string{
-		"birim_fiyat", "unit_price", "price", "fiyat",
-		"avg", "ortalama", "rate", "oran", "pct", "yuzde", "yüzde", "percent", "ratio", "margin",
+	colIdxs := make([]int, len(cols))
+	for i, nc := range cols {
+		colIdxs[i] = byName[nc.Name]
 	}
-	for _, tok := range nonSummableTokens {
-		if strings.Contains(lower, tok) {
-			return 3
+
+	for ci := range cols {
+		idxC := colIdxs[ci]
+		for ai := 0; ai < len(cols); ai++ {
+			if ai == ci {
+				continue
+			}
+			idxA := colIdxs[ai]
+			for bi := ai + 1; bi < len(cols); bi++ {
+				if bi == ci {
+					continue
+				}
+				idxB := colIdxs[bi]
+				nonZeroRows := 0
+				matchedRows := 0
+				hasNonUnitFactors := false
+
+				for _, row := range rows {
+					if idxA >= len(row) || idxB >= len(row) || idxC >= len(row) {
+						continue
+					}
+					a, okA := parseNumericCell(row[idxA])
+					b, okB := parseNumericCell(row[idxB])
+					c, okC := parseNumericCell(row[idxC])
+					if !okA || !okB || !okC {
+						continue
+					}
+					if a == 0 && b == 0 && c == 0 {
+						continue
+					}
+					nonZeroRows++
+					prod := a * b
+					scale := math.Max(math.Abs(c), math.Abs(prod))
+					if scale == 0 || math.Abs(c-prod) <= math.Max(0.01, 0.01*scale) {
+						matchedRows++
+						if math.Abs(math.Abs(a)-1) > 1e-9 && math.Abs(math.Abs(b)-1) > 1e-9 {
+							hasNonUnitFactors = true
+						}
+					}
+				}
+				if nonZeroRows > 0 && hasNonUnitFactors && float64(matchedRows)/float64(nonZeroRows) >= numericParseThreshold {
+					return ci
+				}
+			}
 		}
 	}
-	monetaryTokens := []string{
-		"satir_tutari", "tutar", "ciro", "gelir", "satis", "satış",
-		"amount", "revenue", "sales", "total", "value", "cost", "maliyet", "profit", "kar", "kâr",
-	}
-	for _, tok := range monetaryTokens {
-		if strings.Contains(lower, tok) {
-			return 0
-		}
-	}
-	volumeTokens := []string{
-		"adet", "miktar", "sayi", "sayı", "count", "qty", "quantity", "units",
-	}
-	for _, tok := range volumeTokens {
-		if strings.Contains(lower, tok) {
-			return 1
-		}
-	}
-	return 2
+	return -1
 }
 
 func summarizeColumn(name string, totalRows int, vals []float64) NumericCol {
