@@ -380,3 +380,11 @@ def test_extract_metric_metadata_sum_mul_orderby_and_non_additive() -> None:
     )
     assert c3.primary_metric == "kpi_val"
     assert c3.non_additive_columns == ()
+
+    # 4. ORDER BY referencing source column (o.total_amount) maps to its SELECT alias.
+    c4 = check_sql(
+        "SELECT o.id AS siparis_id, o.total_amount AS toplam_tutar "
+        "FROM orders o ORDER BY o.total_amount DESC LIMIT 5"
+    )
+    assert c4.primary_metric == "toplam_tutar"
+    assert c4.non_additive_columns == ()

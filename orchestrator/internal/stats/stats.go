@@ -20,14 +20,16 @@ type Summary struct {
 
 // NumericCol holds descriptive statistics for a single numeric metric column.
 type NumericCol struct {
-	Name    string  `json:"name"`
-	Count   int     `json:"count"`
-	NonNull int     `json:"non_null"`
-	Sum     float64 `json:"sum"`
-	Mean    float64 `json:"mean"`
-	Median  float64 `json:"median"`
-	Min     float64 `json:"min"`
-	Max     float64 `json:"max"`
+	Name        string  `json:"name"`
+	Count       int     `json:"count"`
+	NonNull     int     `json:"non_null"`
+	Sum         float64 `json:"sum"`
+	Mean        float64 `json:"mean"`
+	Median      float64 `json:"median"`
+	Min         float64 `json:"min"`
+	Max         float64 `json:"max"`
+	NonAdditive bool    `json:"-"`
+	MaxLabel    string  `json:"-"`
 }
 
 // ShareGroup holds pre-computed Top-N percentage shares for a label+metric pair.
@@ -114,14 +116,51 @@ func ComputeWithHints(columns []string, rows [][]string, totalRowCount int, trun
 
 	labelColIdx := detectLabelColumn(columns, rows, timeColIdx, numIdx, entityIDCol)
 	if labelColIdx >= 0 {
-		basis := "all_rows"
-		if s.Truncated {
-			basis = "visible_rows"
+		for i := range s.NumericColumns {
+			if s.NumericColumns[i].NonAdditive {
+				if ci, ok := numByName[s.NumericColumns[i].Name]; ok {
+					s.NumericColumns[i].MaxLabel = findMaxRowLabel(rows, labelColIdx, ci)
+				}
+			}
 		}
-		s.TopShares = computeTopShares(columns, rows, labelColIdx, numCols, numByName, basis)
+		additiveCols := make([]NumericCol, 0, len(s.NumericColumns))
+		for _, nc := range s.NumericColumns {
+			if !nc.NonAdditive {
+				additiveCols = append(additiveCols, nc)
+			}
+		}
+		if len(additiveCols) > 0 {
+			basis := "all_rows"
+			if s.Truncated {
+				basis = "visible_rows"
+			}
+			s.TopShares = computeTopShares(columns, rows, labelColIdx, additiveCols, numByName, basis)
+		}
 	}
 
 	return s
+}
+
+func findMaxRowLabel(rows [][]string, labelColIdx, numColIdx int) string {
+	bestVal := math.Inf(-1)
+	bestLabel := ""
+	for _, row := range rows {
+		if labelColIdx >= len(row) || numColIdx >= len(row) {
+			continue
+		}
+		v, ok := parseNumericCell(row[numColIdx])
+		if !ok {
+			continue
+		}
+		if v > bestVal {
+			bestVal = v
+			lbl := strings.TrimSpace(row[labelColIdx])
+			if !isNullCell(lbl) {
+				bestLabel = lbl
+			}
+		}
+	}
+	return bestLabel
 }
 
 func isNullCell(raw string) bool {

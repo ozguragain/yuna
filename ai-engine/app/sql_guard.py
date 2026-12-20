@@ -728,6 +728,7 @@ def _extract_metric_metadata(tree: exp.Expression) -> tuple[str, tuple[str, ...]
     non_additive: list[str] = []
     non_additive_lower: set[str] = set()
     projected_by_lower: dict[str, str] = {}
+    projected_by_source: dict[str, str] = {}
     projected_pos: list[str] = []
 
     sum_col = ""
@@ -743,6 +744,8 @@ def _extract_metric_metadata(tree: exp.Expression) -> tuple[str, tuple[str, ...]
         projected_pos.append(col_name)
 
         inner = proj.this if isinstance(proj, exp.Alias) else proj
+        if isinstance(inner, exp.Column) and inner.name:
+            projected_by_source.setdefault(inner.name.lower(), col_name)
         resolved = _resolve_cte_expr(inner)
 
         if _is_non_additive_expr(inner) or _is_non_additive_expr(resolved):
@@ -773,7 +776,10 @@ def _extract_metric_metadata(tree: exp.Expression) -> tuple[str, tuple[str, ...]
                 if 0 <= idx < len(projected_pos):
                     cand = projected_pos[idx]
             elif isinstance(target, exp.Column):
-                cand = projected_by_lower.get((target.name or "").lower(), "")
+                tname = (target.name or "").lower()
+                cand = projected_by_lower.get(tname) or projected_by_source.get(
+                    tname, ""
+                )
             if cand and cand.lower() not in non_additive_lower:
                 order_col = cand
                 break

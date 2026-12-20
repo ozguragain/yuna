@@ -180,16 +180,17 @@ func computeNumericColumns(columns []string, rows [][]string, timeColIdx, entity
 	out := make([]NumericCol, 0, len(cands))
 	byName := make(map[string]int, len(cands))
 	for _, c := range cands {
-		// Never sum AST-flagged non-additive columns (AVG, division, COUNT(DISTINCT)).
-		if c.astNonAdditive {
-			continue
-		}
-		// Drop parent-entity fan-out columns when real row-grain additive metrics exist.
-		if c.fanOut && hasAdditive {
+		// Drop AST-flagged non-additive (AVG, Div, COUNT(DISTINCT)) and parent
+		// fan-out columns when real additive metrics exist. When no additive
+		// metric exists at all, keep the column marked NonAdditive so callers
+		// render leader + min/max range without computing a bogus SUM or % share.
+		if (c.astNonAdditive || c.fanOut) && hasAdditive {
 			continue
 		}
 		byName[c.name] = c.idx
-		out = append(out, summarizeColumn(c.name, len(rows), c.vals))
+		nc := summarizeColumn(c.name, len(rows), c.vals)
+		nc.NonAdditive = c.astNonAdditive || c.fanOut
+		out = append(out, nc)
 	}
 
 	if len(out) > 1 {

@@ -328,3 +328,36 @@ func TestPrimaryMetricASTHintsAndProductFallback(t *testing.T) {
 		t.Fatalf("unit-factor symmetry trap triggered unexpectedly: %+v", su.NumericColumns)
 	}
 }
+
+func TestSoleNonAdditiveMetricRendersLeaderAndRangeWithoutSumOrShare(t *testing.T) {
+	cols := []string{"platform", "siparis_sayisi"}
+	rows := [][]string{
+		{"trendyol", "22"},
+		{"hepsiburada", "15"},
+		{"mobile", "9"},
+		{"web", "6"},
+		{"n11", "4"},
+	}
+
+	s := ComputeWithHints(cols, rows, len(rows), false, false, MetricHints{
+		NonAdditiveColumns: []string{"siparis_sayisi"},
+	})
+	if len(s.NumericColumns) != 1 {
+		t.Fatalf("expected sole non-additive column kept, got %+v", s.NumericColumns)
+	}
+	nc := s.NumericColumns[0]
+	if !nc.NonAdditive || nc.MaxLabel != "trendyol" || nc.Min != 4 || nc.Max != 22 {
+		t.Fatalf("unexpected sole non-additive col: %+v", nc)
+	}
+	if len(s.TopShares) != 0 {
+		t.Fatalf("expected no TopShares for non-additive metric, got %+v", s.TopShares)
+	}
+
+	summary := FormatInlineSummary(s)
+	if strings.Contains(summary, "toplamı") || strings.Contains(summary, "%") {
+		t.Fatalf("non-additive summary must not include SUM or %% share: %q", summary)
+	}
+	if !strings.Contains(summary, "trendyol") || !strings.Contains(summary, "4–22") {
+		t.Fatalf("expected leader and min-max range in summary, got %q", summary)
+	}
+}
