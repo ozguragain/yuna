@@ -11,19 +11,133 @@ const (
 	maxTopShareLimit     = 10
 )
 
-func detectLabelColumn(columns []string, rows [][]string, timeColIdx int, numericIdx map[int]bool) int {
+func isExplanatoryDimensionName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	for _, token := range []string{
+		"kategori", "category",
+		"urun", "ürün", "product",
+		"kanal", "channel", "platform",
+		"sehir", "şehir", "city",
+		"bolge", "bölge", "region",
+		"segment", "marka", "brand",
+		"departman", "department",
+	} {
+		if strings.Contains(lower, token) {
+			return true
+		}
+	}
+	return false
+}
+
+// isOneToOneWithEntityID returns true when each entity ID maps to exactly one
+// label value and each label value maps to exactly one entity ID (e.g.
+// siparis_id <-> musteri_adi on a Top-5 orders fan-out table).
+func isOneToOneWithEntityID(rows [][]string, entityIDCol, labelCol int) bool {
+	if entityIDCol < 0 {
+		return false
+	}
+	idToLabel := make(map[string]string)
+	labelToID := make(map[string]string)
+	for _, row := range rows {
+		if entityIDCol >= len(row) || labelCol >= len(row) {
+			continue
+		}
+		if isNullCell(row[entityIDCol]) || isNullCell(row[labelCol]) {
+			continue
+		}
+		id := strings.TrimSpace(row[entityIDCol])
+		lbl := strings.TrimSpace(row[labelCol])
+		if prev, ok := idToLabel[id]; ok && prev != lbl {
+			return false
+		}
+		if prev, ok := labelToID[lbl]; ok && prev != id {
+			return false
+		}
+		idToLabel[id] = lbl
+		labelToID[lbl] = id
+	}
+	return len(idToLabel) >= 2 && len(idToLabel) == len(labelToID)
+}
+
+func detectLabelColumn(columns []string, rows [][]string, timeColIdx int, numericIdx map[int]bool, entityIDCol int) int {
+	if entityIDCol < 0 {
+		for ci, name := range columns {
+			if ci == timeColIdx || numericIdx[ci] || isIdentifierColumn(name) {
+				continue
+			}
+			for _, row := range rows {
+				if ci < len(row) && !isNullCell(row[ci]) {
+					return ci
+				}
+			}
+		}
+		return -1
+	}
+
+	// Fan-out table (repeating entity ID): prefer lower-cardinality explanatory
+	// dimensions (kategori_adi, kanal, urun_adi, sehir...) over columns that map
+	// 1:1 with the repeating entity ID (e.g. musteri_adi).
+	type labelCand struct {
+		idx         int
+		oneToOne    bool
+		explanatory bool
+		distinct    int
+	}
+	var cands []labelCand
 	for ci, name := range columns {
 		if ci == timeColIdx || numericIdx[ci] || isIdentifierColumn(name) {
 			continue
 		}
-		// Require at least one non-null value in the candidate label column.
+		uniq := make(map[string]struct{})
 		for _, row := range rows {
 			if ci < len(row) && !isNullCell(row[ci]) {
-				return ci
+				uniq[strings.TrimSpace(row[ci])] = struct{}{}
 			}
 		}
+		if len(uniq) == 0 {
+			continue
+		}
+		cands = append(cands, labelCand{
+			idx:         ci,
+			oneToOne:    isOneToOneWithEntityID(rows, entityIDCol, ci),
+			explanatory: isExplanatoryDimensionName(name),
+			distinct:    len(uniq),
+		})
 	}
-	return -1
+	if len(cands) == 0 {
+		return -1
+	}
+	slices.SortFunc(cands, func(a, b labelCand) int {
+		// 1. Prefer columns with >= 2 distinct values (non-constant).
+		aMulti := a.distinct >= 2
+		bMulti := b.distinct >= 2
+		if aMulti != bMulti {
+			if aMulti {
+				return -1
+			}
+			return 1
+		}
+		// 2. Demote columns that are 1:1 with the repeating entity ID.
+		if a.oneToOne != b.oneToOne {
+			if !a.oneToOne {
+				return -1
+			}
+			return 1
+		}
+		// 3. Prefer explicit explanatory dimension names (kategori, urun, kanal, sehir...).
+		if a.explanatory != b.explanatory {
+			if a.explanatory {
+				return -1
+			}
+			return 1
+		}
+		// 4. Prefer lower cardinality (cleaner summary breakdown), then column order.
+		if c := cmp.Compare(a.distinct, b.distinct); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.idx, b.idx)
+	})
+	return cands[0].idx
 }
 
 func computeTopShares(

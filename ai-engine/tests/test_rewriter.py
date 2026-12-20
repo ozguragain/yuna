@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from app.config import Settings
 from app.llm.base import LLMError
+from app.llm.fake import FakeClient
 from app.rag.chroma import SPACE
 from app.rag.embed import DIM, MODEL_NAME
 from app.rag.retriever import MAX_TABLES, retrieve
@@ -60,10 +61,12 @@ def _rw_reply(
     is_followup: bool,
     standalone_query: str,
     keywords: list[str] | None = None,
+    is_diagnostic: bool = False,
 ) -> str:
     return json.dumps(
         {
             "is_followup": is_followup,
+            "is_diagnostic": is_diagnostic,
             "standalone_query": standalone_query,
             "keywords": keywords or [],
         }
@@ -604,3 +607,110 @@ def test_build_rewrite_messages_caps_history_to_last_3_turns() -> None:
     assert "Soru 3" in content
     assert "Soru 4" in content
     assert "Soru 5" in content
+
+
+def test_rewriter_parses_is_diagnostic_and_enforces_followup_invariant() -> None:
+    history = [
+        ThreadSQLTurn(question="Ocak satışları", sql=TURN1_SQL, tables=["order_items", "orders", "products"])
+    ]
+    cfg = Settings(llm_mode="fake", ai_internal_token="test-internal-token-1234")
+    # 1. Follow-up diagnostic -> True
+    rw_diag = rewrite_followup(
+        client=FakeClient(cfg, script=[_rw_reply(is_followup=True, is_diagnostic=True, standalone_query="Ocak satışları kök neden", keywords=["satış"])]),
+        message="bunun arkasında ne var?",
+        history=history,
+        reference_date=date(2026, 12, 19),
+        timeout_s=5.0,
+    )
+    assert rw_diag.fallback is False
+    assert rw_diag.is_followup is True
+    assert rw_diag.is_diagnostic is True
+
+    # 2. Topic change with is_diagnostic=True -> forced False (invariant)
+    rw_topic = rewrite_followup(
+        client=FakeClient(cfg, script=[_rw_reply(is_followup=False, is_diagnostic=True, standalone_query="Mevcut depo stoğu", keywords=["stok"])]),
+        message="depoda kaç ürün var?",
+        history=history,
+        reference_date=date(2026, 12, 19),
+        timeout_s=5.0,
+    )
+    assert rw_topic.fallback is False
+    assert rw_topic.is_followup is False
+    assert rw_topic.is_diagnostic is False
+
+    # 3. Missing is_diagnostic defaults to False
+    rw_omitted = rewrite_followup(
+        client=FakeClient(cfg, script=['{"is_followup": true, "standalone_query": "2025 Ocak en yüksek 5 ürün", "keywords": []}']),
+        message="en yüksek 5",
+        history=history,
+        reference_date=date(2026, 12, 19),
+        timeout_s=5.0,
+    )
+    assert rw_omitted.fallback is False
+    assert rw_omitted.is_diagnostic is False
+
+    # 4. Non-boolean is_diagnostic triggers safe fallback
+    rw_bad = rewrite_followup(
+        client=FakeClient(cfg, script=['{"is_followup": true, "is_diagnostic": "yes", "standalone_query": "x"}']),
+        message="neden?",
+        history=history,
+        reference_date=date(2026, 12, 19),
+        timeout_s=5.0,
+    )
+    assert rw_bad.fallback is True
+    assert rw_bad.is_diagnostic is False
+
+
+def test_rewriter_prompt_enforces_no_fabrication_and_neutral_diagnostic_output() -> None:
+    history = [
+        ThreadSQLTurn(
+            question="2025 Ocak ayının en yüksek tutarlı 5 satışını isteyeceğim.",
+            sql=(
+                "SELECT o.id, o.customer_id, o.total_amount, o.order_date "
+                "FROM orders o WHERE o.order_date >= DATE '2025-01-01' "
+                "AND o.order_date < DATE '2025-02-01' ORDER BY o.total_amount DESC LIMIT 5"
+            ),
+            tables=["orders"],
+        )
+    ]
+    msgs = build_rewrite_messages(
+        message="Bunun arkasındaki sebep nedir, kırılımlarıyla inceleyelim",
+        history=history,
+        reference_date=date(2026, 12, 20),
+    )
+    sys_prompt = msgs[0]["content"]
+    # No-fabrication rule + balanced neutral/positive/negative examples + dimension keywords rule
+    assert "STRICT FAITHFULNESS (no fabrication)" in sys_prompt
+    assert "bunun arkasındaki sebep nedir?" in sys_prompt
+    assert "bu yüksek tutarın kaynağı ne?" in sys_prompt
+    assert "neden düşük?" in sys_prompt
+    assert "product" in sys_prompt and "category" in sys_prompt
+
+    cfg = Settings(llm_mode="fake", ai_internal_token="test-internal-token-1234")
+    neutral_standalone = (
+        "2025 Ocak ayındaki en yüksek tutarlı 5 siparişin arkasındaki etkenleri ve kırılımlarını incele"
+    )
+    dim_keywords = ["ürün", "kategori", "müşteri", "şehir", "product", "category", "customer", "city"]
+    rw = rewrite_followup(
+        client=FakeClient(
+            cfg,
+            script=[
+                _rw_reply(
+                    is_followup=True,
+                    is_diagnostic=True,
+                    standalone_query=neutral_standalone,
+                    keywords=dim_keywords,
+                )
+            ],
+        ),
+        message="Bunun arkasındaki sebep nedir, kırılımlarıyla inceleyelim",
+        history=history,
+        reference_date=date(2026, 12, 20),
+        timeout_s=5.0,
+    )
+    assert rw.fallback is False
+    assert rw.is_followup is True
+    assert rw.is_diagnostic is True
+    assert rw.standalone_query == neutral_standalone
+    assert "düşük" not in rw.standalone_query.lower()
+    assert set(dim_keywords).issubset(set(rw.keywords))

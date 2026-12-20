@@ -31,17 +31,20 @@ const (
 // repeating the rewriter LLM call. It is excluded from Artifact.Hash().
 type RewriteContext struct {
 	IsFollowup      bool     `json:"is_followup"`
+	IsDiagnostic    bool     `json:"is_diagnostic,omitempty"`
+	Fallback        bool     `json:"fallback,omitempty"`
 	StandaloneQuery string   `json:"standalone_query"`
 	Keywords        []string `json:"keywords,omitempty"`
 }
 
 type Artifact struct {
-	Kind           string          `json:"kind"`
-	Tool           string          `json:"tool"`
-	SQL            string          `json:"sql,omitempty"`
-	Tables         []string        `json:"tables,omitempty"`
-	Explanation    string          `json:"explanation,omitempty"`
-	RewriteContext *RewriteContext `json:"rewrite_context,omitempty"`
+	Kind               string          `json:"kind"`
+	Tool               string          `json:"tool"`
+	SQL                string          `json:"sql,omitempty"`
+	Tables             []string        `json:"tables,omitempty"`
+	TimeSeriesEligible bool            `json:"time_series_eligible,omitempty"`
+	Explanation        string          `json:"explanation,omitempty"`
+	RewriteContext     *RewriteContext `json:"rewrite_context,omitempty"`
 }
 
 func (a Artifact) Hash() string {

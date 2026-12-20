@@ -82,33 +82,9 @@ _EXPLICIT_REFRESH_RE: Final = re.compile(
 )
 
 
-_DIAGNOSTIC_RE: Final = re.compile(
-    r"(?i)(?:"
-    r"\bneden\b"
-    r"|\bniye\b"
-    r"|\bsebep\w*\b"
-    r"|\bsebebi\w*\b"
-    r"|\bkaynaklan\w*\b"
-    r"|\bwhy\b"
-    r"|\breason\w*\b"
-    r"|\broot\s+cause\b"
-    r"|\bdüşük\b"
-    r"|\bdüştü\b"
-    r"|\bazaldı\b"
-    r"|\barttı\b"
-    r"|\byüksek\b"
-    r")"
-)
-
-
 def is_explicit_refresh(message: str) -> bool:
     """Return True when the user explicitly asks to re-run/refresh the prior query."""
     return bool(_EXPLICIT_REFRESH_RE.search(message or ""))
-
-
-def is_diagnostic_question(message: str) -> bool:
-    """Return True when a follow-up asks for root-cause / diagnostic drill-down."""
-    return bool(_DIAGNOSTIC_RE.search(message or ""))
 
 
 router = APIRouter()
@@ -204,6 +180,7 @@ def mention(
 
     rewritten = False
     is_followup: bool | None = None
+    is_diagnostic = False
     rewrite_fallback = False
     rewrite_latency_ms = 0
     standalone_query = ""
@@ -219,6 +196,7 @@ def mention(
         if body.rewrite_context is not None:
             rewritten = True
             is_followup = body.rewrite_context.is_followup
+            is_diagnostic = body.rewrite_context.is_diagnostic
             standalone_query = body.rewrite_context.standalone_query
             rewrite_keywords = list(body.rewrite_context.keywords)
             search_query = standalone_query
@@ -250,6 +228,7 @@ def mention(
             rewrite_fallback = rw.fallback
             rewrite_latency_ms = rw.latency_ms
             is_followup = rw.is_followup
+            is_diagnostic = rw.is_diagnostic
             standalone_query = rw.standalone_query
             rewrite_keywords = list(rw.keywords)
             search_query = rw.standalone_query
@@ -281,7 +260,7 @@ def mention(
             row_count=0,
         )
 
-    diagnostic = bool(effective_prior_report is not None and is_diagnostic_question(body.message))
+    diagnostic = bool(effective_prior_report is not None and is_diagnostic)
 
     try:
         retrieved = retrieve(
@@ -380,6 +359,8 @@ def mention(
         "cached_tokens": None,
         "cache_hit_ratio": None,
         "ast_retried": False,
+        "ast_retry_code": None,
+        "ast_retry_reason": None,
         "retry_thinking": retry_thinking,
         "guard_unknown": 0,
         "schema_leak_guarded": False,
@@ -474,6 +455,7 @@ def mention(
                     guard_unknown=0,
                     rewritten=rewritten,
                     is_followup=is_followup,
+                    is_diagnostic=diagnostic,
                     rewrite_fallback=rewrite_fallback,
                     standalone_query=standalone_query,
                     rewrite_keywords=rewrite_keywords,
@@ -506,6 +488,7 @@ def mention(
                 guard_unknown=0,
                 rewritten=rewritten,
                 is_followup=is_followup,
+                is_diagnostic=diagnostic,
                 rewrite_fallback=rewrite_fallback,
                 standalone_query=standalone_query,
                 rewrite_keywords=rewrite_keywords,
@@ -555,6 +538,7 @@ def mention(
                 guard_unknown=0,
                 rewritten=rewritten,
                 is_followup=is_followup,
+                is_diagnostic=diagnostic,
                 rewrite_fallback=rewrite_fallback,
                 standalone_query=standalone_query,
                 rewrite_keywords=rewrite_keywords,
@@ -569,6 +553,8 @@ def mention(
 
             ast_retried = True
             fields["ast_retried"] = True
+            fields["ast_retry_code"] = exc.code
+            fields["ast_retry_reason"] = " ".join((exc.message or "").split())[:120]
             retry_messages: list[Message] = [
                 *messages,
                 {"role": "assistant", "content": completion.text},
@@ -606,10 +592,13 @@ def mention(
             )
             diag_instruction = (
                 "The SQL you generated repeats the prior published report (same query or alias-only rename). "
-                "Do NOT repeat the prior summary query. Focus on the specific segment, filter, or question "
-                "the user asked about and add concrete diagnostic metrics (e.g. order count, item quantity, "
-                "average basket/unit price, cancellation/return rate, unique customers/products, or "
-                "prior-period comparison) using the same sql_query JSON shape."
+                "Do NOT repeat the prior summary query. Enrich or group the target segment using relevant "
+                "dimension tables from the retrieved schema (e.g. product, category, customer, city, channel) "
+                "and row-grain metrics. NEVER attach table-wide or period-wide scalar constants to every row "
+                "via CROSS JOIN or uncorrelated scalar subqueries, include cancellation/return rates only if "
+                "explicitly asked or varying per row, prefer weighted average (total amount / total quantity) "
+                "over unweighted unit-price AVG, and round averages/rates with ROUND((...)::numeric, 2), "
+                "using the same sql_query JSON shape."
             )
             diag_messages: list[Message] = [
                 *messages,
@@ -639,6 +628,7 @@ def mention(
             intent="sql_query",
             sql=sql,
             sql_tables=list(checked.tables),
+            time_series_eligible=checked.time_series_eligible,
             explanation=answer.explanation[:EXPLANATION_MAX],
             reply="",
             model=ModelInfo(provider=client.name, name=completion.model or "unknown"),
@@ -661,6 +651,7 @@ def mention(
             guard_unknown=len(checked.unknown),
             rewritten=rewritten,
             is_followup=is_followup,
+            is_diagnostic=diagnostic,
             rewrite_fallback=rewrite_fallback,
             standalone_query=standalone_query,
             rewrite_keywords=rewrite_keywords,

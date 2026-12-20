@@ -35,10 +35,104 @@ func parseNumericCell(raw string) (float64, bool) {
 	return v, true
 }
 
-func computeNumericColumns(columns []string, rows [][]string, timeColIdx int) ([]NumericCol, map[int]bool, map[string]int) {
-	out := make([]NumericCol, 0)
+// detectRepeatingEntityIDColumn returns the index of the first identifier
+// column (id / *_id / *_code) that has >= 2 distinct values and repeats across
+// rows (1-to-N fan-out grain), or -1 if every entity ID is unique (1:1 table).
+func detectRepeatingEntityIDColumn(columns []string, rows [][]string) int {
+	if len(rows) < 2 {
+		return -1
+	}
+	for ci, name := range columns {
+		if !isIdentifierColumn(name) {
+			continue
+		}
+		counts := make(map[string]int)
+		nonNull := 0
+		hasRepeat := false
+		for _, row := range rows {
+			if ci >= len(row) || isNullCell(row[ci]) {
+				continue
+			}
+			key := strings.TrimSpace(row[ci])
+			nonNull++
+			counts[key]++
+			if counts[key] >= 2 {
+				hasRepeat = true
+			}
+		}
+		if nonNull >= 2 && len(counts) >= 2 && hasRepeat {
+			return ci
+		}
+	}
+	return -1
+}
+
+// isNonAdditiveFanOutColumn returns true when a numeric column is constant
+// within every repeating entity-ID group (zero intra-group variance) while
+// varying across different entity IDs — indicating a parent-entity total
+// repeated across 1-to-N child rows (e.g. orders.total_amount on order_items).
+func isNonAdditiveFanOutColumn(rows [][]string, entityIDCol, numCol int) bool {
+	if entityIDCol < 0 {
+		return false
+	}
+	type grp struct {
+		val   float64
+		count int
+	}
+	groups := make(map[string]grp)
+	hasRepeatingGroup := false
+	for _, row := range rows {
+		if entityIDCol >= len(row) || numCol >= len(row) {
+			continue
+		}
+		if isNullCell(row[entityIDCol]) {
+			continue
+		}
+		v, ok := parseNumericCell(row[numCol])
+		if !ok {
+			continue
+		}
+		id := strings.TrimSpace(row[entityIDCol])
+		g, exists := groups[id]
+		if !exists {
+			groups[id] = grp{val: v, count: 1}
+			continue
+		}
+		if math.Abs(g.val-v) > 1e-9 {
+			// Varies within the same entity ID -> true row-grain metric.
+			return false
+		}
+		g.count++
+		groups[id] = g
+		hasRepeatingGroup = true
+	}
+	if !hasRepeatingGroup || len(groups) < 2 {
+		return false
+	}
+	// Require inter-group variation so a uniform constant column isn't misclassified.
+	var first float64
+	firstSet := false
+	for _, g := range groups {
+		if !firstSet {
+			first = g.val
+			firstSet = true
+		} else if math.Abs(g.val-first) > 1e-9 {
+			return true
+		}
+	}
+	return false
+}
+
+func computeNumericColumns(columns []string, rows [][]string, timeColIdx, entityIDCol int) ([]NumericCol, map[int]bool, map[string]int) {
+	type candidate struct {
+		idx         int
+		name        string
+		vals        []float64
+		nonAdditive bool
+	}
+	cands := make([]candidate, 0)
 	isNumeric := make(map[int]bool)
-	byName := make(map[string]int)
+	hasAdditive := false
 
 	for ci, colName := range columns {
 		if ci == timeColIdx || isIdentifierColumn(colName) {
@@ -61,8 +155,22 @@ func computeNumericColumns(columns []string, rows [][]string, timeColIdx int) ([
 			continue
 		}
 		isNumeric[ci] = true
-		byName[colName] = ci
-		out = append(out, summarizeColumn(colName, len(rows), vals))
+		nonAdd := isNonAdditiveFanOutColumn(rows, entityIDCol, ci)
+		if !nonAdd {
+			hasAdditive = true
+		}
+		cands = append(cands, candidate{idx: ci, name: colName, vals: vals, nonAdditive: nonAdd})
+	}
+
+	out := make([]NumericCol, 0, len(cands))
+	byName := make(map[string]int, len(cands))
+	for _, c := range cands {
+		// Drop parent-entity fan-out columns when real row-grain additive metrics exist.
+		if c.nonAdditive && hasAdditive {
+			continue
+		}
+		byName[c.name] = c.idx
+		out = append(out, summarizeColumn(c.name, len(rows), c.vals))
 	}
 	return out, isNumeric, byName
 }

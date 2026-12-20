@@ -29,6 +29,7 @@ func TestFormatCell(t *testing.T) {
 		{"float", 12.5, "12.5"},
 		{"bool", true, "true"},
 		{"time", moment, "2025-06-01T12:30:00Z"},
+		{"midnight date", time.Date(2025, 1, 6, 0, 0, 0, 0, time.UTC), "2025-01-06"},
 		{"numeric", pgtype.Numeric{Int: big.NewInt(12345), Exp: -2, Valid: true}, "123.45"},
 		{"numeric nan", pgtype.Numeric{NaN: true, Valid: true}, "NaN"},
 	}
@@ -38,6 +39,10 @@ func TestFormatCell(t *testing.T) {
 				t.Fatalf("formatCell(%#v) = %q, want %q", c.value, got, c.want)
 			}
 		})
+	}
+
+	if got := formatCellWithOID(moment, pgtype.DateOID, 64, false); got != "2025-06-01" {
+		t.Fatalf("formatCellWithOID(DateOID) = %q, want 2025-06-01", got)
 	}
 }
 

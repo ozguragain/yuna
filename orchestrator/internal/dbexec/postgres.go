@@ -146,7 +146,11 @@ func (p *Postgres) Execute(ctx context.Context, a Artifact) (Result, error) {
 		}
 		row := make([]string, len(values))
 		for i, value := range values {
-			row[i] = formatCell(value, p.limits.MaxCellBytes, p.limits.RedactCells)
+			var oid uint32
+			if i < len(fields) {
+				oid = fields[i].DataTypeOID
+			}
+			row[i] = formatCellWithOID(value, oid, p.limits.MaxCellBytes, p.limits.RedactCells)
 		}
 		out.Rows = append(out.Rows, row)
 	}
@@ -176,6 +180,10 @@ func formatNumeric(n pgtype.Numeric) string {
 }
 
 func formatCell(value any, maxBytes int, redactPII bool) string {
+	return formatCellWithOID(value, 0, maxBytes, redactPII)
+}
+
+func formatCellWithOID(value any, dataTypeOID uint32, maxBytes int, redactPII bool) string {
 	var (
 		text      string
 		mayHasPII bool
@@ -184,7 +192,11 @@ func formatCell(value any, maxBytes int, redactPII bool) string {
 	case nil:
 		return "NULL"
 	case time.Time:
-		text = v.Format(time.RFC3339)
+		if dataTypeOID == pgtype.DateOID || (v.Hour() == 0 && v.Minute() == 0 && v.Second() == 0 && v.Nanosecond() == 0) {
+			text = v.Format(time.DateOnly)
+		} else {
+			text = v.Format(time.RFC3339)
+		}
 	case []byte:
 		text = string(v)
 		mayHasPII = true

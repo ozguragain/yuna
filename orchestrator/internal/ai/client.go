@@ -47,8 +47,9 @@ type UserContext struct {
 // Response mirrors GenerateResponse in ai-engine/app/schemas.py.
 type Response struct {
 	RequestID         string      `json:"request_id"`
-	SQL               string      `json:"sql"`
-	SQLTables         []string    `json:"sql_tables,omitempty"`
+	SQL                string      `json:"sql"`
+	SQLTables          []string    `json:"sql_tables,omitempty"`
+	TimeSeriesEligible bool        `json:"time_series_eligible,omitempty"`
 	Explanation       string      `json:"explanation"`
 	ContextRefs       ContextRefs `json:"context_refs"`
 	RetrievalFallback bool        `json:"retrieval_fallback"`
@@ -98,6 +99,7 @@ type ThreadSQLTurn struct {
 // preserve pre-retrieval rewriting without an extra rewriter LLM call.
 type RewriteContext struct {
 	IsFollowup      bool     `json:"is_followup"`
+	IsDiagnostic    bool     `json:"is_diagnostic,omitempty"`
 	StandaloneQuery string   `json:"standalone_query"`
 	Keywords        []string `json:"keywords,omitempty"`
 }
@@ -127,8 +129,9 @@ type MentionRequest struct {
 type MentionResponse struct {
 	RequestID         string      `json:"request_id"`
 	Intent            string      `json:"intent"`
-	SQL               string      `json:"sql,omitempty"`
-	SQLTables         []string    `json:"sql_tables,omitempty"`
+	SQL                string      `json:"sql,omitempty"`
+	SQLTables          []string    `json:"sql_tables,omitempty"`
+	TimeSeriesEligible bool        `json:"time_series_eligible,omitempty"`
 	Explanation       string      `json:"explanation,omitempty"`
 	Reply             string      `json:"reply,omitempty"`
 	ContextRefs       ContextRefs `json:"context_refs"`
@@ -146,6 +149,7 @@ type MentionResponse struct {
 	GuardUnknown      int         `json:"guard_unknown,omitempty"`
 	Rewritten         bool        `json:"rewritten,omitempty"`
 	IsFollowup        *bool       `json:"is_followup,omitempty"`
+	IsDiagnostic      bool        `json:"is_diagnostic,omitempty"`
 	RewriteFallback   bool        `json:"rewrite_fallback,omitempty"`
 	StandaloneQuery   string      `json:"standalone_query,omitempty"`
 	RewriteKeywords   []string    `json:"rewrite_keywords,omitempty"`

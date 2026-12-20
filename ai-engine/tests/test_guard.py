@@ -285,3 +285,63 @@ def test_redacted_pii_placeholder_in_sql_literal_is_rejected(dump):
         assert caught.value.code == "INVALID_OUTPUT"
         assert caught.value.retryable is False
         assert "REDACTED_PLACEHOLDER_IN_SQL" in caught.value.message
+
+
+@pytest.mark.parametrize(
+    ("sql", "want"),
+    [
+        # 1. Valid 1D DATE_TRUNC with positional GROUP BY + ORDER BY
+        (
+            "SELECT DATE_TRUNC('month', o.order_date) AS ay, SUM(o.total_amount) AS ciro "
+            "FROM orders o GROUP BY 1 ORDER BY 1",
+            True,
+        ),
+        # 2. Valid 1D DATE_TRUNC with alias GROUP BY + ORDER BY DESC
+        (
+            "SELECT DATE_TRUNC('month', o.order_date) AS ay, COUNT(*) AS adet "
+            "FROM orders o GROUP BY ay ORDER BY ay DESC",
+            True,
+        ),
+        # 3. Valid 1D EXTRACT with no ORDER BY
+        (
+            "SELECT EXTRACT(MONTH FROM o.order_date) AS ay, SUM(o.total_amount) AS ciro "
+            "FROM orders o GROUP BY ay",
+            True,
+        ),
+        # 4. Valid 1D direct schema date column
+        (
+            "SELECT o.order_date, COUNT(*) AS siparis_sayisi "
+            "FROM orders o GROUP BY o.order_date ORDER BY o.order_date ASC",
+            True,
+        ),
+        # 5. Top-N entity list (no GROUP BY, ORDER BY metric DESC LIMIT 5) -> False
+        (
+            "SELECT o.id AS siparis_id, o.customer_id AS musteri_id, "
+            "o.total_amount AS toplam_tutar, o.order_date AS siparis_tarihi "
+            "FROM orders o ORDER BY o.total_amount DESC LIMIT 5",
+            False,
+        ),
+        # 6. Grouped by date, but Top-N ordered by metric DESC LIMIT 5 -> False
+        (
+            "SELECT o.order_date, SUM(o.total_amount) AS ciro "
+            "FROM orders o GROUP BY o.order_date ORDER BY ciro DESC LIMIT 5",
+            False,
+        ),
+        # 7. Multi-dimensional GROUP BY (date + customer) -> False
+        (
+            "SELECT DATE_TRUNC('month', o.order_date) AS ay, o.customer_id, SUM(o.total_amount) "
+            "FROM orders o GROUP BY 1, 2 ORDER BY 1",
+            False,
+        ),
+        # 8. Non-date 1D GROUP BY -> False
+        (
+            "SELECT o.customer_id, SUM(o.total_amount) AS ciro "
+            "FROM orders o GROUP BY o.customer_id ORDER BY o.customer_id",
+            False,
+        ),
+    ],
+)
+def test_time_series_eligible_ast_classification(sql: str, want: bool) -> None:
+    dump = load_dump(FIXTURES / "schema_dump.json")
+    checked = check_sql(sql, dump=dump, mode="enforce")
+    assert checked.time_series_eligible is want

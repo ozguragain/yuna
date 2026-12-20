@@ -253,3 +253,23 @@ def test_llm_timeout_maps_to_504() -> None:
     res = client.post("/v1/analyze", json=_sample_payload(), headers=HEADERS)
     assert res.status_code == 504
     assert res.json()["error"]["code"] == "LLM_TIMEOUT"
+
+
+def test_analyze_prompt_enforces_trend_silence_and_non_circular_breakdowns() -> None:
+    client, fake = _make_client(
+        llm_mode="fake",
+        script=[
+            json.dumps(
+                {
+                    "summary": "Elektronik kategorisi 1.000 adet ile liderdir.",
+                    "highlights": [],
+                    "caveats": [],
+                }
+            )
+        ],
+    )
+    res = client.post("/v1/analyze", json=_sample_payload(mode="inline"), headers=HEADERS)
+    assert res.status_code == 200
+    sys_prompt = fake.calls[0][0]["content"]
+    assert "Trend silence" in sys_prompt
+    assert "Non-circular breakdown insights" in sys_prompt

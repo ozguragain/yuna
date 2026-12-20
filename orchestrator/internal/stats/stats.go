@@ -70,8 +70,9 @@ type TimeSeries struct {
 
 // Compute calculates deterministic statistics over visible rows.
 // totalRowCount is the database-reported row count (which may exceed len(rows)
-// when truncated or capped).
-func Compute(columns []string, rows [][]string, totalRowCount int, truncated bool) Summary {
+// when truncated or capped). timeSeriesEligible must be true (from AST
+// validation) before any time-series trend is computed.
+func Compute(columns []string, rows [][]string, totalRowCount int, truncated bool, timeSeriesEligible bool) Summary {
 	if totalRowCount < len(rows) {
 		totalRowCount = len(rows)
 	}
@@ -88,18 +89,19 @@ func Compute(columns []string, rows [][]string, totalRowCount int, truncated boo
 	}
 
 	timeColIdx := detectTimeColumn(columns, rows)
-	numCols, numIdx, numByName := computeNumericColumns(columns, rows, timeColIdx)
+	entityIDCol := detectRepeatingEntityIDColumn(columns, rows)
+	numCols, numIdx, numByName := computeNumericColumns(columns, rows, timeColIdx, entityIDCol)
 	s.NumericColumns = numCols
 
 	if len(numCols) == 0 {
 		return s
 	}
 
-	if timeColIdx >= 0 {
+	if timeSeriesEligible && timeColIdx >= 0 {
 		s.TimeSeries = computeTimeSeries(columns, rows, timeColIdx, numCols, numByName)
 	}
 
-	labelColIdx := detectLabelColumn(columns, rows, timeColIdx, numIdx)
+	labelColIdx := detectLabelColumn(columns, rows, timeColIdx, numIdx, entityIDCol)
 	if labelColIdx >= 0 {
 		basis := "all_rows"
 		if s.Truncated {

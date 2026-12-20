@@ -61,6 +61,22 @@ func detectTimeColumn(columns []string, rows [][]string) int {
 	return -1
 }
 
+func isStrictlyMonotonic(periods []string) bool {
+	if len(periods) < 2 {
+		return false
+	}
+	asc, desc := true, true
+	for i := 1; i < len(periods); i++ {
+		if periods[i] <= periods[i-1] {
+			asc = false
+		}
+		if periods[i] >= periods[i-1] {
+			desc = false
+		}
+	}
+	return asc || desc
+}
+
 func computeTimeSeries(
 	columns []string,
 	rows [][]string,
@@ -68,38 +84,56 @@ func computeTimeSeries(
 	numCols []NumericCol,
 	colByName map[string]int,
 ) []TimeSeries {
+	// Runtime guards (in addition to AST time_series_eligible):
+	// 1. At least 3 rows.
+	// 2. Every row has a valid, distinct canonical time key (distinct_dates == row_count).
+	// 3. Time keys are strictly monotonic (ascending or descending).
+	if len(rows) < 3 {
+		return []TimeSeries{}
+	}
+	periods := make([]string, 0, len(rows))
+	seen := make(map[string]struct{}, len(rows))
+	for _, row := range rows {
+		if timeColIdx >= len(row) {
+			return []TimeSeries{}
+		}
+		period, ok := canonicalPeriod(row[timeColIdx])
+		if !ok {
+			return []TimeSeries{}
+		}
+		if _, dup := seen[period]; dup {
+			return []TimeSeries{}
+		}
+		seen[period] = struct{}{}
+		periods = append(periods, period)
+	}
+	if len(seen) != len(rows) || !isStrictlyMonotonic(periods) {
+		return []TimeSeries{}
+	}
+
 	out := make([]TimeSeries, 0, len(numCols))
 	for _, nc := range numCols {
 		mi, ok := colByName[nc.Name]
 		if !ok {
 			continue
 		}
-		byPeriod := make(map[string]float64)
-		for _, row := range rows {
-			if timeColIdx >= len(row) || mi >= len(row) {
-				continue
-			}
-			period, ok := canonicalPeriod(row[timeColIdx])
-			if !ok {
+		type pt struct {
+			period string
+			val    float64
+		}
+		pts := make([]pt, 0, len(rows))
+		for i, row := range rows {
+			if mi >= len(row) {
 				continue
 			}
 			val, ok := parseNumericCell(row[mi])
 			if !ok {
 				continue
 			}
-			byPeriod[period] += val
+			pts = append(pts, pt{period: periods[i], val: val})
 		}
-		if len(byPeriod) < 2 {
+		if len(pts) < 3 {
 			continue
-		}
-
-		type pt struct {
-			period string
-			val    float64
-		}
-		pts := make([]pt, 0, len(byPeriod))
-		for p, v := range byPeriod {
-			pts = append(pts, pt{period: p, val: v})
 		}
 		slices.SortFunc(pts, func(a, b pt) int {
 			return cmp.Compare(a.period, b.period)

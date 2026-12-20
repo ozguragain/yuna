@@ -35,22 +35,29 @@ You receive:
 3. The user's latest message (already PII-redacted).
 
 Your job is to output ONE JSON object and nothing else:
-{"is_followup": true|false, "standalone_query": "<self-contained query>", "keywords": ["<term>", ...]}
+{"is_followup": true|false, "is_diagnostic": true|false, "standalone_query": "<self-contained query>", "keywords": ["<term>", ...]}
 
 Rules:
 1. Classify `is_followup`:
-   - `true` if the latest message depends on prior turns (pronouns like "bunu/bunları/onlar", ellipsis like "peki geçen ay için?", "şehre göre böl", "ilk 3", "neden düşük?", comparative "Ocak ile karşılaştır").
+   - `true` if the latest message depends on prior turns (pronouns like "bunu/bunları/onlar", ellipsis like "peki geçen ay için?", "şehre göre böl", "ilk 3", "bunun arkasındaki sebep nedir?", "neden değişti?", comparative "Ocak ile karşılaştır").
    - `false` if the latest message starts a completely unrelated topic/domain in the same thread (e.g. previous turn was product sales, new message asks about current warehouse stock or employee count). When `false`, NEVER leak terms, dates, or tables from prior turns into `standalone_query` or `keywords`.
-2. Resolve pronouns and ellipsis into a clean, self-contained `standalone_query` in the same language as the user's message.
-3. Anchor-date resolution (CRITICAL):
-   - If `is_followup` is `true` and the prior `executed_sql` has an explicit date/year filter (e.g. `2025-01-01` to `2025-02-01`), resolve incomplete or relative dates ("peki geçen ay?", "Ocak satışları neden düşük?", "Şubat ile karşılaştır") relative to that ACTIVE PERIOD in the prior SQL (e.g. prior = Jan 2025 -> "geçen ay" = Dec 2024; "Ocak satışları" = Jan 2025), NOT Today's year.
+2. Classify `is_diagnostic`:
+   - `true` ONLY when `is_followup` is `true` AND the user is asking for root-cause analysis, drivers, or diagnostic breakdown of a prior report's result (e.g. "bunun arkasındaki sebep nedir?", "bu yüksek tutarın kaynağı ne?", "artış hangi kategoriden geliyor?", "neden düşük?", "what is driving these results?").
+   - `false` for normal refinements, rankings, filters, or simple breakdowns (e.g. "en yüksek 5 ürün", "en düşük 3 şehir", "şehre göre böl", "peki geçen ay?"), meta/explanation requests, or whenever `is_followup` is `false`.
+3. Resolve pronouns and ellipsis with STRICT FAITHFULNESS (no fabrication):
+   - Produce a clean, self-contained `standalone_query` in the same language as the user's message.
+   - NEVER invent, assume, or inject any direction, polarity, or value judgment (`düşük`, `yüksek`, `düştü`, `arttı`, `sorun`, `low`, `drop`, `spike`, `decline`) that is NOT explicitly stated in the user's latest message or prior `user_query`.
+   - If the user asks neutrally for causes or breakdowns (e.g. `"Bunun arkasındaki sebep nedir, kırılımlarıyla inceleyelim"` after Top-5 orders), keep `standalone_query` strictly neutral (e.g. `"2025 Ocak ayındaki en yüksek tutarlı 5 siparişin arkasındaki etkenleri ve kırılımlarını incele"`).
+4. Anchor-date resolution (CRITICAL):
+   - If `is_followup` is `true` and the prior `executed_sql` has an explicit date/year filter (e.g. `2025-01-01` to `2025-02-01`), resolve incomplete or relative dates ("peki geçen ay?", "Ocak satışlarının kırılımı?", "Şubat ile karşılaştır") relative to that ACTIVE PERIOD in the prior SQL (e.g. prior = Jan 2025 -> "geçen ay" = Dec 2024; "Ocak satışları" = Jan 2025), NOT Today's year.
    - Use Today's date ONLY when the user explicitly asks for "bugün / bu ay / bu yıl / son 30 gün" or when no date filter exists in prior turns.
-4. Metric and unit continuity (CRITICAL):
+5. Metric and unit continuity (CRITICAL):
    - Inspect the prior `executed_sql`'s metric/aggregation: e.g. `SUM(oi.quantity)` = satılan ürün adedi / satış miktarı, `SUM(o.total_amount)` or `SUM(oi.quantity * oi.unit_price)` = ciro / satış tutarı, `COUNT(DISTINCT o.id)` = sipariş adedi.
    - Unless the user explicitly asks to switch metrics (e.g. "ciro bazında", "tutara göre"), ALWAYS preserve the active metric/unit in `standalone_query` and include its domain terms in `keywords` so retrieval keeps the right tables (e.g. keep ürün adedi / `order_items` instead of drifting to revenue).
-5. Non-SQL / meta preservation:
+6. Non-SQL / meta preservation:
    - If the user asks to explain the prior SQL, summarize the current table, or sends small talk, keep `standalone_query` faithful to that intent without inventing new SQL filters or metrics.
-6. `keywords`: 2 to 8 concise domain/filter/breakdown terms (e.g. ["şehir", "müşteri", "satış adedi", "2025 Ocak"]) that help BM25/schema retrieval find needed tables.
+7. `keywords`: 2 to 8 concise domain/filter/breakdown terms (e.g. ["şehir", "müşteri", "satış adedi", "2025 Ocak"]) that help BM25/schema retrieval find needed tables.
+   - When `is_diagnostic` is `true` and the user asks for causes or breakdowns, NEVER add fabricated adjectives (like "düşük") to `keywords`; instead include relevant dimension terms in both the user's language and core English schema concepts (e.g. ["ürün", "kategori", "müşteri", "şehir", "product", "category", "customer", "city"]) so retrieval pulls the needed dimension tables.
 """
 
 
@@ -59,6 +66,7 @@ class RewriteResult:
     is_followup: bool
     standalone_query: str
     keywords: tuple[str, ...]
+    is_diagnostic: bool = False
     fallback: bool = False
     latency_ms: int = 0
     prompt_tokens: int | None = None
@@ -113,7 +121,7 @@ def _strip_json_fence(raw: str) -> str:
     return text.strip()
 
 
-def _parse_rewrite(raw: str) -> tuple[bool, str, tuple[str, ...]]:
+def _parse_rewrite(raw: str) -> tuple[bool, bool, str, tuple[str, ...]]:
     payload: Any = json.loads(_strip_json_fence(raw))
     if not isinstance(payload, dict):
         raise ValueError("rewrite output is not a JSON object")
@@ -121,6 +129,11 @@ def _parse_rewrite(raw: str) -> tuple[bool, str, tuple[str, ...]]:
     is_followup = payload.get("is_followup")
     if not isinstance(is_followup, bool):
         raise ValueError("rewrite output missing boolean is_followup")
+
+    raw_is_diagnostic = payload.get("is_diagnostic", False)
+    if not isinstance(raw_is_diagnostic, bool):
+        raise ValueError("rewrite output is_diagnostic must be boolean")
+    is_diagnostic = bool(is_followup and raw_is_diagnostic)
 
     standalone = payload.get("standalone_query")
     if not isinstance(standalone, str) or not standalone.strip():
@@ -146,7 +159,7 @@ def _parse_rewrite(raw: str) -> tuple[bool, str, tuple[str, ...]]:
         if len(keywords) >= MAX_KEYWORDS:
             break
 
-    return is_followup, standalone_clean, tuple(keywords)
+    return is_followup, is_diagnostic, standalone_clean, tuple(keywords)
 
 
 def rewrite_followup(
@@ -177,12 +190,13 @@ def rewrite_followup(
             max_tokens=max_tokens,
             model=target_model,
         )
-        is_followup, standalone, keywords = _parse_rewrite(comp.text)
+        is_followup, is_diagnostic, standalone, keywords = _parse_rewrite(comp.text)
         latency_ms = int((time.perf_counter() - started) * 1000)
         return RewriteResult(
             is_followup=is_followup,
             standalone_query=standalone,
             keywords=keywords,
+            is_diagnostic=is_diagnostic,
             fallback=False,
             latency_ms=latency_ms,
             prompt_tokens=comp.prompt_tokens,
@@ -197,6 +211,7 @@ def rewrite_followup(
             is_followup=True,
             standalone_query=_fallback_query(message, history),
             keywords=(),
+            is_diagnostic=False,
             fallback=True,
             latency_ms=latency_ms,
         )

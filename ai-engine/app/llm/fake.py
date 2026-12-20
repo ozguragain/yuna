@@ -26,7 +26,7 @@ DEFAULT_ANALYZE_ANSWER: Final = (
     '{"summary": "Fake mode analiz özeti.", "highlights": [], "caveats": []}'
 )
 DEFAULT_REWRITE_ANSWER: Final = (
-    '{"is_followup": true, "standalone_query": "fake mode standalone query", "keywords": []}'
+    '{"is_followup": true, "is_diagnostic": false, "standalone_query": "fake mode standalone query", "keywords": []}'
 )
 
 

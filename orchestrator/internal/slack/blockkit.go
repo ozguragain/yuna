@@ -3,6 +3,7 @@ package slack
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -613,10 +614,17 @@ func sanitizeInline(s string) string {
 	return clean
 }
 
+var reLongDecimal = regexp.MustCompile(`^-?\d+\.\d{4,}$`)
+
 func formatTableCell(s string) string {
 	clean := strings.Join(strings.Fields(s), " ")
 	if clean == "" {
 		return "—"
+	}
+	if reLongDecimal.MatchString(clean) {
+		if v, err := strconv.ParseFloat(clean, 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && math.Abs(v) >= 1 {
+			clean = fmt.Sprintf("%.2f", v)
+		}
 	}
 	return truncateRunes(clean, maxTableCellRunes)
 }

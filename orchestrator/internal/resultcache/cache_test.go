@@ -30,7 +30,7 @@ func TestPutGetAndTTLExpiry(t *testing.T) {
 		Columns:   []string{"name", "sales"},
 		Rows:      rows,
 		RowCount:  3,
-		Stats:     stats.Compute([]string{"name", "sales"}, rows[:2], 3, true),
+		Stats:     stats.Compute([]string{"name", "sales"}, rows[:2], 3, true, false),
 	}, now)
 
 	// Mutate caller slice to verify defensive copy.

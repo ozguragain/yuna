@@ -587,3 +587,76 @@ func TestApprovalCardRetryOptionsAndRetryableClassifier(t *testing.T) {
 		}
 	}
 }
+
+func TestFormatTableCellLongDecimalsSafetyNet(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"10292.901818181817", "10292.90"},
+		{"-123.456789", "-123.46"},
+		{"1.00001", "1.00"},
+		{"0.0035", "0.0035"},     // |v| < 1 preserved
+		{"-0.0035", "-0.0035"},   // |v| < 1 preserved
+		{"1.2.3.4", "1.2.3.4"},   // IP/version preserved
+		{"123.45", "123.45"},     // < 4 decimal places preserved
+		{"123.456", "123.456"},   // < 4 decimal places preserved
+		{"v2.00001", "v2.00001"}, // non-numeric string preserved
+	}
+	for _, tc := range cases {
+		if got := formatTableCell(tc.in); got != tc.want {
+			t.Errorf("formatTableCell(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestFeedbackQuestionFollowupAndFallback(t *testing.T) {
+	// 1. Follow-up with clean standalone_query -> use standalone_query.
+	reqClean := store.Request{
+		Question: "Bunun arkasındaki sebep nedir?",
+		Artifact: &store.Artifact{
+			RewriteContext: &store.RewriteContext{
+				IsFollowup:      true,
+				StandaloneQuery: "2025 Q1 en yüksek tutarlı 5 satışın kırılımı",
+			},
+		},
+	}
+	if q, ok := feedbackQuestion(reqClean); !ok || q != "2025 Q1 en yüksek tutarlı 5 satışın kırılımı" {
+		t.Fatalf("clean follow-up: got (%q, %v)", q, ok)
+	}
+
+	// 2. Follow-up with rewrite_fallback=true -> skip feedback.
+	reqFallback := store.Request{
+		Question: "Bunun arkasındaki sebep nedir?",
+		Artifact: &store.Artifact{
+			RewriteContext: &store.RewriteContext{
+				IsFollowup:      true,
+				Fallback:        true,
+				StandaloneQuery: "Bunun arkasındaki sebep nedir?\nÖnceki soru",
+			},
+		},
+	}
+	if q, ok := feedbackQuestion(reqFallback); ok {
+		t.Fatalf("fallback follow-up must skip feedback, got (%q, %v)", q, ok)
+	}
+
+	// 3. Follow-up with empty standalone_query -> skip feedback.
+	reqEmpty := store.Request{
+		Question: "Bunu şehre böl",
+		Artifact: &store.Artifact{
+			RewriteContext: &store.RewriteContext{
+				IsFollowup:      true,
+				StandaloneQuery: "   ",
+			},
+		},
+	}
+	if q, ok := feedbackQuestion(reqEmpty); ok {
+		t.Fatalf("empty standalone follow-up must skip feedback, got (%q, %v)", q, ok)
+	}
+
+	// 4. Standalone query (no RewriteContext) -> use req.Question.
+	reqStandalone := store.Request{Question: "2025 Q1 en yüksek 5 satış"}
+	if q, ok := feedbackQuestion(reqStandalone); !ok || q != reqStandalone.Question {
+		t.Fatalf("standalone query: got (%q, %v)", q, ok)
+	}
+}

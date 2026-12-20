@@ -128,6 +128,8 @@ def generate(
         "cached_tokens": None,
         "cache_hit_ratio": None,
         "ast_retried": False,
+        "ast_retry_code": None,
+        "ast_retry_reason": None,
         "retry_thinking": retry_thinking,
         "guard_unknown": 0,
     }
@@ -198,6 +200,8 @@ def generate(
             # stays byte-identical. Security/policy violations never reach this branch.
             ast_retried = True
             fields["ast_retried"] = True
+            fields["ast_retry_code"] = exc.code
+            fields["ast_retry_reason"] = " ".join((exc.message or "").split())[:120]
             retry_messages: list[Message] = [
                 *messages,
                 {"role": "assistant", "content": completion.text},
@@ -226,6 +230,7 @@ def generate(
             request_id=body.request_id,
             sql=sql,
             sql_tables=list(checked.tables),
+            time_series_eligible=checked.time_series_eligible,
             explanation=answer.explanation[:EXPLANATION_MAX],
             model=ModelInfo(provider=client.name, name=completion.model or "unknown"),
             context_refs=ContextRefs(

@@ -445,11 +445,12 @@ func (h *Handler) work(ctx context.Context, cmd slack.SlashCommand) {
 	}
 
 	artifact := store.Artifact{
-		Kind:        "query",
-		Tool:        "postgres.query",
-		SQL:         res.SQL,
-		Tables:      res.SQLTables,
-		Explanation: res.Explanation,
+		Kind:               "query",
+		Tool:               "postgres.query",
+		SQL:                res.SQL,
+		Tables:             res.SQLTables,
+		TimeSeriesEligible: res.TimeSeriesEligible,
+		Explanation:        res.Explanation,
 	}
 	setNow := h.now()
 	if err := h.store.SetPending(workCtx, req.ID, artifact, setNow.Add(approvalTTL), setNow); err != nil {
@@ -648,6 +649,7 @@ func (h *Handler) handleMention(ctx context.Context, ev *slackevents.AppMentionE
 	engineReqID := engineRequestID(req.ID)
 	res := mentionToGenerateResponse(mres, engineReqID)
 	rewriteCtx := rewriteContextFromMention(mres)
+	storedRewriteCtx := storeRewriteContextFromMention(mres)
 
 	var (
 		preview   *dbexec.Preview
@@ -690,6 +692,9 @@ func (h *Handler) handleMention(ctx context.Context, ev *slackevents.AppMentionE
 			if nextRewrite := rewriteContextFromMention(retryMres); nextRewrite != nil {
 				rewriteCtx = nextRewrite
 			}
+			if nextStored := storeRewriteContextFromMention(retryMres); nextStored != nil {
+				storedRewriteCtx = nextStored
+			}
 			p = p2
 			perr = nil
 			autoFixed = true
@@ -703,12 +708,13 @@ func (h *Handler) handleMention(ctx context.Context, ev *slackevents.AppMentionE
 	}
 
 	artifact := store.Artifact{
-		Kind:           "query",
-		Tool:           "postgres.query",
-		SQL:            res.SQL,
-		Tables:         res.SQLTables,
-		Explanation:    res.Explanation,
-		RewriteContext: storeRewriteContext(rewriteCtx),
+		Kind:               "query",
+		Tool:               "postgres.query",
+		SQL:                res.SQL,
+		Tables:             res.SQLTables,
+		TimeSeriesEligible: res.TimeSeriesEligible,
+		Explanation:        res.Explanation,
+		RewriteContext:     storedRewriteCtx,
 	}
 	setNow := h.now()
 	if err := h.store.SetPending(workCtx, req.ID, artifact, setNow.Add(approvalTTL), setNow); err != nil {
@@ -925,7 +931,7 @@ func (h *Handler) handleApprove(
 
 	cacheRowLimit := min(len(res.Rows), h.effectiveCacheMaxRows())
 	visibleForStats := res.Rows[:cacheRowLimit]
-	summary := stats.Compute(res.Columns, visibleForStats, res.RowCount, res.Truncated || len(res.Rows) > cacheRowLimit)
+	summary := stats.Compute(res.Columns, visibleForStats, res.RowCount, res.Truncated || len(res.Rows) > cacheRowLimit, claimed.Artifact.TimeSeriesEligible)
 	insight, localInsightNote := h.buildInlineInsight(actionCtx, claimed, engineReqID, res, visibleForStats, summary)
 
 	// Start a fresh delivery context AFTER buildInlineInsight so an 8s inline
@@ -1001,18 +1007,22 @@ func (h *Handler) handleApprove(
 		h.deliverPrivateResult(deliverCtx, cb, channelID, messageTS, claimed, engineReqID, actorUserID, res, fallback, "", insight, localInsightNote)
 	}
 
-	h.sendFeedback(rootCtx, ai.FeedbackRequest{
-		RequestID: engineReqID,
-		Question:  claimed.Question,
-		SQL:       claimed.Artifact.SQL,
-		Verdict:   "approved",
-		Locale:    "tr",
-		Execution: &ai.Execution{
-			Success:    true,
-			RowCount:   res.RowCount,
-			DurationMS: int(res.Duration.Milliseconds()),
-		},
-	})
+	if fbQuestion, ok := feedbackQuestion(claimed); ok {
+		h.sendFeedback(rootCtx, ai.FeedbackRequest{
+			RequestID: engineReqID,
+			Question:  fbQuestion,
+			SQL:       claimed.Artifact.SQL,
+			Verdict:   "approved",
+			Locale:    "tr",
+			Execution: &ai.Execution{
+				Success:    true,
+				RowCount:   res.RowCount,
+				DurationMS: int(res.Duration.Milliseconds()),
+			},
+		})
+	} else {
+		log.Printf("slack feedback skipped req_id=%s reason=followup_rewrite_fallback", engineReqID)
+	}
 
 	log.Printf("slack executed req_id=%s id=%s target=%s attempt=%d status=DONE row_count=%d truncated=%v db_ms=%d",
 		engineReqID, claimed.ID, target, claimed.Attempt, res.RowCount, res.Truncated, res.Duration.Milliseconds())
@@ -1111,12 +1121,13 @@ func (h *Handler) retryAfterExecFailure(
 	}
 
 	newArtifact := store.Artifact{
-		Kind:           "query",
-		Tool:           "postgres.query",
-		SQL:            retryRes.SQL,
-		Tables:         retryRes.SQLTables,
-		Explanation:    retryRes.Explanation,
-		RewriteContext: claimed.Artifact.RewriteContext,
+		Kind:               "query",
+		Tool:               "postgres.query",
+		SQL:                retryRes.SQL,
+		Tables:             retryRes.SQLTables,
+		TimeSeriesEligible: retryRes.TimeSeriesEligible,
+		Explanation:        retryRes.Explanation,
+		RewriteContext:     claimed.Artifact.RewriteContext,
 	}
 	saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(rootCtx), cleanupTimeout)
 	defer saveCancel()
@@ -1299,13 +1310,17 @@ func (h *Handler) handleReject(
 		rejectedCardBlocks(req, engineReqID, actorUserID)...,
 	)
 	if req.Artifact != nil && strings.TrimSpace(req.Artifact.SQL) != "" {
-		h.sendFeedback(rootCtx, ai.FeedbackRequest{
-			RequestID: engineReqID,
-			Question:  req.Question,
-			SQL:       req.Artifact.SQL,
-			Verdict:   "rejected",
-			Locale:    "tr",
-		})
+		if fbQuestion, ok := feedbackQuestion(req); ok {
+			h.sendFeedback(rootCtx, ai.FeedbackRequest{
+				RequestID: engineReqID,
+				Question:  fbQuestion,
+				SQL:       req.Artifact.SQL,
+				Verdict:   "rejected",
+				Locale:    "tr",
+			})
+		} else {
+			log.Printf("slack feedback skipped req_id=%s reason=followup_rewrite_fallback", engineReqID)
+		}
 	}
 	log.Printf("slack rejected req_id=%s id=%s status=REJECTED", engineReqID, req.ID)
 }
@@ -1413,43 +1428,63 @@ func threadHistoryFromStore(reps []store.PublishedReport) []ai.ThreadSQLTurn {
 }
 
 func rewriteContextFromMention(m ai.MentionResponse) *ai.RewriteContext {
-	if m.IsFollowup == nil || strings.TrimSpace(m.StandaloneQuery) == "" {
+	if m.IsFollowup == nil || m.RewriteFallback || strings.TrimSpace(m.StandaloneQuery) == "" {
 		return nil
 	}
 	return &ai.RewriteContext{
 		IsFollowup:      *m.IsFollowup,
+		IsDiagnostic:    m.IsDiagnostic,
 		StandaloneQuery: strings.TrimSpace(m.StandaloneQuery),
 		Keywords:        append([]string(nil), m.RewriteKeywords...),
 	}
 }
 
-func storeRewriteContext(rc *ai.RewriteContext) *store.RewriteContext {
-	if rc == nil || strings.TrimSpace(rc.StandaloneQuery) == "" {
+func storeRewriteContextFromMention(m ai.MentionResponse) *store.RewriteContext {
+	if m.IsFollowup == nil {
 		return nil
 	}
 	return &store.RewriteContext{
+		IsFollowup:      *m.IsFollowup,
+		IsDiagnostic:    m.IsDiagnostic,
+		Fallback:        m.RewriteFallback,
+		StandaloneQuery: strings.TrimSpace(m.StandaloneQuery),
+		Keywords:        append([]string(nil), m.RewriteKeywords...),
+	}
+}
+
+func aiRewriteContext(rc *store.RewriteContext) *ai.RewriteContext {
+	if rc == nil || rc.Fallback || strings.TrimSpace(rc.StandaloneQuery) == "" {
+		return nil
+	}
+	return &ai.RewriteContext{
 		IsFollowup:      rc.IsFollowup,
+		IsDiagnostic:    rc.IsDiagnostic,
 		StandaloneQuery: rc.StandaloneQuery,
 		Keywords:        append([]string(nil), rc.Keywords...),
 	}
 }
 
-func aiRewriteContext(rc *store.RewriteContext) *ai.RewriteContext {
-	if rc == nil || strings.TrimSpace(rc.StandaloneQuery) == "" {
-		return nil
+// feedbackQuestion returns the clean question to store in ChromaDB feedback.
+// For thread follow-ups, it prefers the rewriter's self-contained standalone_query
+// and skips feedback when rewriting fell back or produced an empty query so
+// unresolved pronoun-heavy follow-ups never pollute few-shot retrieval.
+func feedbackQuestion(req store.Request) (string, bool) {
+	if req.Artifact != nil && req.Artifact.RewriteContext != nil && req.Artifact.RewriteContext.IsFollowup {
+		rc := req.Artifact.RewriteContext
+		if rc.Fallback || strings.TrimSpace(rc.StandaloneQuery) == "" {
+			return "", false
+		}
+		return strings.TrimSpace(rc.StandaloneQuery), true
 	}
-	return &ai.RewriteContext{
-		IsFollowup:      rc.IsFollowup,
-		StandaloneQuery: rc.StandaloneQuery,
-		Keywords:        append([]string(nil), rc.Keywords...),
-	}
+	return req.Question, true
 }
 
 func mentionToGenerateResponse(m ai.MentionResponse, engineReqID string) ai.Response {
 	return ai.Response{
 		RequestID:         engineReqID,
-		SQL:               m.SQL,
-		SQLTables:         m.SQLTables,
+		SQL:                m.SQL,
+		SQLTables:          m.SQLTables,
+		TimeSeriesEligible: m.TimeSeriesEligible,
 		Explanation:       m.Explanation,
 		ContextRefs:       m.ContextRefs,
 		RetrievalFallback: m.RetrievalFallback,

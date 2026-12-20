@@ -42,12 +42,14 @@ def _chat_reply(reply: str) -> str:
 def _rewrite_reply(
     *,
     is_followup: bool = True,
+    is_diagnostic: bool = False,
     standalone_query: str = "2025 Haziran en çok satan 5 ürün",
     keywords: list[str] | None = None,
 ) -> str:
     return json.dumps(
         {
             "is_followup": is_followup,
+            "is_diagnostic": is_diagnostic,
             "standalone_query": standalone_query,
             "keywords": keywords or [],
         }
@@ -457,6 +459,7 @@ def test_mention_same_sql_diagnostic_retry_and_explicit_refresh_exception(
     fake_diag = script(
         _rewrite_reply(
             is_followup=True,
+            is_diagnostic=True,
             standalone_query="Haziran siparişleri neden düşük, kök neden analizi",
             keywords=["sipariş", "Haziran", "düşük"],
         ),
@@ -478,14 +481,23 @@ def test_mention_same_sql_diagnostic_retry_and_explicit_refresh_exception(
     )
     assert res.status_code == 200
     body = res.json()
+    assert body["is_diagnostic"] is True
     assert body["same_sql_retry"] is True
     assert "GROUP BY order_date" in body["sql"]
     assert len(fake_diag.calls) == 3  # 1 rewrite + 1 initial sql + 1 diagnostic retry
-    assert "DIAGNOSTIC DRILL-DOWN" in fake_diag.calls[1][0]["content"]
-    assert "Recent @Yuna turns in this thread" in fake_diag.calls[1][0]["content"]
-    assert "U_AHMET" in fake_diag.calls[1][0]["content"]
-    # Diagnostic retry escalates thinking budget!
+    diag_sys = fake_diag.calls[1][0]["content"]
+    assert "DIAGNOSTIC DRILL-DOWN" in diag_sys
+    assert "1-to-N join" in diag_sys
+    assert "CROSS JOIN or uncorrelated scalar subqueries" in diag_sys
+    assert "ROUND((...)::numeric, 2)" in diag_sys
+    assert "oi.quantity" not in diag_sys
+    assert "Recent @Yuna turns in this thread" in diag_sys
+    assert "U_AHMET" in diag_sys
+    # Diagnostic retry escalates thinking budget and enforces the same grain hygiene rules!
     assert fake_diag.call_options[2]["thinking"] == "on"
+    retry_user_msg = fake_diag.calls[2][-1]["content"]
+    assert "CROSS JOIN or uncorrelated scalar subqueries" in retry_user_msg
+    assert "ROUND((...)::numeric, 2)" in retry_user_msg
 
     # 2. Explicit refresh request -> same SQL is ALLOWED without retry!
     fake_refresh = script(
@@ -504,3 +516,81 @@ def test_mention_same_sql_diagnostic_retry_and_explicit_refresh_exception(
     assert res_ref.status_code == 200
     assert res_ref.json()["same_sql_retry"] is False
     assert len(fake_refresh.calls) == 2  # 1 rewrite + 1 sql, no diagnostic retry
+
+
+def test_mention_diagnostic_follows_rewriter_not_keywords(
+    client: TestClient, script: Script
+) -> None:
+    same_prior = {
+        "question": "Haziran siparişleri",
+        "sql": "SELECT id FROM orders LIMIT 5",
+        "explanation": "İlk 5 sipariş",
+        "columns": ["id"],
+        "row_count": 5,
+    }
+
+    # 1. Refinement containing words like "yüksek" with rewriter is_diagnostic=False -> refinement directive, NOT diagnostic.
+    fake_refinement = script(
+        _rewrite_reply(
+            is_followup=True,
+            is_diagnostic=False,
+            standalone_query="Haziran ayında tutarı en yüksek 5 sipariş",
+            keywords=["sipariş", "Haziran", "tutar"],
+        ),
+        _sql_reply("SELECT id, total_amount FROM orders ORDER BY total_amount DESC LIMIT 5"),
+    )
+    res1 = client.post(
+        "/v1/mention",
+        json={
+            "request_id": "req_nondiag01",
+            "message": "En yüksek tutarlı 5 siparişi getir",
+            "prior_report": same_prior,
+        },
+        headers=AUTH,
+    )
+    assert res1.status_code == 200
+    assert res1.json()["is_diagnostic"] is False
+    assert "DIAGNOSTIC DRILL-DOWN" not in fake_refinement.calls[1][0]["content"]
+    assert "refinement & metric continuity" in fake_refinement.calls[1][0]["content"]
+
+    # 2. Subtle diagnostic question without keyword triggers, classified by rewriter is_diagnostic=True -> diagnostic directive.
+    fake_subtle = script(
+        _rewrite_reply(
+            is_followup=True,
+            is_diagnostic=True,
+            standalone_query="Haziran siparişlerindeki düşüşün arkasındaki faktörler",
+            keywords=["sipariş", "Haziran"],
+        ),
+        _sql_reply("SELECT order_date, COUNT(*) AS cnt FROM orders GROUP BY order_date"),
+    )
+    res2 = client.post(
+        "/v1/mention",
+        json={
+            "request_id": "req_subtlediag01",
+            "message": "Bunun arkasında ne yatıyor, kırılımla bakalım",
+            "prior_report": same_prior,
+        },
+        headers=AUTH,
+    )
+    assert res2.status_code == 200
+    assert res2.json()["is_diagnostic"] is True
+    assert "DIAGNOSTIC DRILL-DOWN" in fake_subtle.calls[1][0]["content"]
+
+
+def test_mention_logs_ast_retry_code_and_reason(
+    client: TestClient, script: Script, caplog
+) -> None:
+    caplog.set_level("INFO", logger="app.api.mention")
+    script(
+        _sql_reply("SELECT nonexistent_col FROM orders LIMIT 5"),
+        _sql_reply("SELECT id FROM orders LIMIT 5"),
+    )
+    res = client.post("/v1/mention", json=MENTION_BODY, headers=AUTH)
+    assert res.status_code == 200
+    assert res.json()["ast_retried"] is True
+
+    records = [json.loads(r.message) for r in caplog.records if r.name == "app.api.mention"]
+    assert len(records) == 1
+    assert records[0]["ast_retried"] is True
+    assert records[0]["ast_retry_code"] == "INVALID_OUTPUT"
+    assert "unknown identifier: nonexistent_col" in records[0]["ast_retry_reason"]

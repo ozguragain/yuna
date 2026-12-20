@@ -1255,12 +1255,14 @@ func TestArtifactRewriteContextPersistsWithoutChangingHash(t *testing.T) {
 
 	base := Artifact{Kind: "query", Tool: "postgres.query", SQL: "SELECT id FROM orders"}
 	withRW := Artifact{
-		Kind:   "query",
-		Tool:   "postgres.query",
-		SQL:    "SELECT id FROM orders",
-		Tables: []string{"orders"},
+		Kind:               "query",
+		Tool:               "postgres.query",
+		SQL:                "SELECT id FROM orders",
+		Tables:             []string{"orders"},
+		TimeSeriesEligible: true,
 		RewriteContext: &RewriteContext{
 			IsFollowup:      true,
+			IsDiagnostic:    true,
 			StandaloneQuery: "2025 Ocak en çok satan 5 ürünün şehre göre kırılımı",
 			Keywords:        []string{"şehir", "müşteri"},
 		},
@@ -1283,7 +1285,9 @@ func TestArtifactRewriteContextPersistsWithoutChangingHash(t *testing.T) {
 	if got.Artifact == nil || got.Artifact.RewriteContext == nil {
 		t.Fatalf("RewriteContext lost on SQLite roundtrip: %+v", got.Artifact)
 	}
-	if !got.Artifact.RewriteContext.IsFollowup ||
+	if !got.Artifact.TimeSeriesEligible ||
+		!got.Artifact.RewriteContext.IsFollowup ||
+		!got.Artifact.RewriteContext.IsDiagnostic ||
 		got.Artifact.RewriteContext.StandaloneQuery != withRW.RewriteContext.StandaloneQuery ||
 		len(got.Artifact.RewriteContext.Keywords) != 2 {
 		t.Fatalf("unexpected RewriteContext after Get: %+v", got.Artifact.RewriteContext)

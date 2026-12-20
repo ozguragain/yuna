@@ -101,6 +101,7 @@ class GenerateResponse(Wire):
     kind: ArtifactKind = "sql"
     sql: SQLText
     sql_tables: list[str] = Field(default_factory=list)
+    time_series_eligible: bool = False
     explanation: str = ""
     context_refs: ContextRefs = Field(default_factory=ContextRefs)
     # Diagnostics the eval reads back; a caller that does not care can ignore them.
@@ -140,6 +141,7 @@ class RewriteContext(Wire):
     # Preserved rewrite output passed back on DB preview/execution retries so retrieval never
     # regresses to raw pronoun-heavy follow-up text when the rewriter call is skipped.
     is_followup: bool
+    is_diagnostic: bool = False
     standalone_query: Annotated[str, Field(min_length=1, max_length=2000)]
     keywords: list[str] = Field(default_factory=list, max_length=16)
 
@@ -170,6 +172,7 @@ class MentionResponse(Wire):
     intent: MentionIntent
     sql: SQLText | None = None
     sql_tables: list[str] = Field(default_factory=list)
+    time_series_eligible: bool = False
     explanation: str = ""
     reply: Annotated[str, Field(max_length=2000)] = ""
     context_refs: ContextRefs = Field(default_factory=ContextRefs)
@@ -187,6 +190,7 @@ class MentionResponse(Wire):
     guard_unknown: int = Field(default=0, ge=0)
     rewritten: bool = False
     is_followup: bool | None = None
+    is_diagnostic: bool = False
     rewrite_fallback: bool = False
     standalone_query: str = ""
     rewrite_keywords: list[str] = Field(default_factory=list)
