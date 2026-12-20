@@ -1,0 +1,30 @@
+# docker-compose.replica.yaml — Logical Replication + gerçek ağ izolasyonu override'ı
+# Kullanım:
+#   docker compose -f docker-compose.yaml -f docker-compose.replica.yaml --profile replica up -d
+#   (veya `make replica-up`)
+#
+# Ağ topolojisi:
+#   postgres (prod publisher)  <-- replication_net -->  pg_replica (analytics subscriber)
+#   pg_replica                 <-- analytics_net   -->  orchestrator (ai_readonly)
+#   orchestrator               <-- default         -->  ai-engine + Slack WSS
+#
+# orchestrator prod `postgres` konteynerine DNS/TCP seviyesinde erişemez.
+
+services:
+  postgres:
+    networks: !override
+      - replication_net
+
+  orchestrator:
+    environment:
+      PGHOST: pg_replica
+    depends_on: !override
+      ai-engine:
+        condition: service_healthy
+      pg_replica:
+        condition: service_healthy
+      replica-init:
+        condition: service_completed_successfully
+    networks: !override
+      - default
+      - analytics_net

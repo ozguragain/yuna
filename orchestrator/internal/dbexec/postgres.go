@@ -17,10 +17,60 @@ import (
 	"github.com/ozguragain/yuna/orchestrator/internal/redact"
 )
 
+const (
+	DefaultPoolMinConns          int32 = 1
+	DefaultPoolMaxConnLifetime         = 30 * time.Minute
+	DefaultPoolMaxConnIdleTime         = 10 * time.Minute
+	DefaultPoolHealthCheckPeriod       = 1 * time.Minute
+)
+
+// ConfigurePool applies Yuna's production pgxpool defaults: at least one warm
+// connection, bounded lifetime/idle times for cloud firewalls, and
+// QueryExecModeExec so ad-hoc LLM SQL neither bloats Postgres prepared
+// statement caches nor breaks PgBouncer transaction pooling.
+func ConfigurePool(poolCfg *pgxpool.Config, maxConns int) {
+	if poolCfg == nil {
+		return
+	}
+	if maxConns > 0 {
+		poolCfg.MaxConns = int32(maxConns)
+		minConns := DefaultPoolMinConns
+		if poolCfg.MaxConns < minConns {
+			minConns = poolCfg.MaxConns
+		}
+		poolCfg.MinConns = minConns
+	}
+	poolCfg.MaxConnLifetime = DefaultPoolMaxConnLifetime
+	poolCfg.MaxConnIdleTime = DefaultPoolMaxConnIdleTime
+	poolCfg.HealthCheckPeriod = DefaultPoolHealthCheckPeriod
+	if poolCfg.ConnConfig != nil {
+		poolCfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeExec
+	}
+}
+
+func statementTimeoutSQL(d time.Duration) string {
+	ms := d.Milliseconds()
+	if ms < 1 {
+		ms = 1
+	}
+	return fmt.Sprintf("SET LOCAL statement_timeout = %d", ms)
+}
+
+func applyTxStatementTimeout(ctx context.Context, tx pgx.Tx, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	if _, err := tx.Exec(ctx, statementTimeoutSQL(d)); err != nil {
+		return fmt.Errorf("set statement_timeout: %w", err)
+	}
+	return nil
+}
+
 type Limits struct {
-	MaxRows      int
-	MaxCellBytes int
-	RedactCells  bool
+	MaxRows          int
+	MaxCellBytes     int
+	RedactCells      bool
+	StatementTimeout time.Duration
 }
 
 type Postgres struct {
@@ -103,6 +153,10 @@ func (p *Postgres) Preview(ctx context.Context, a Artifact) (Preview, error) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if err := applyTxStatementTimeout(ctx, tx, p.limits.StatementTimeout); err != nil {
+		return Preview{}, err
+	}
+
 	var raw []byte
 	if err := tx.QueryRow(ctx, "EXPLAIN (FORMAT JSON) "+a.SQL).Scan(&raw); err != nil {
 		return Preview{}, fmt.Errorf("explain: %w", err)
@@ -122,6 +176,10 @@ func (p *Postgres) Execute(ctx context.Context, a Artifact) (Result, error) {
 		return Result{}, fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := applyTxStatementTimeout(ctx, tx, p.limits.StatementTimeout); err != nil {
+		return Result{}, err
+	}
 
 	rows, err := tx.Query(ctx, a.SQL)
 	if err != nil {

@@ -118,7 +118,7 @@ func runWithReady(ctx context.Context, cfg config.Config, ready, adminReady chan
 		if err != nil {
 			return fmt.Errorf("postgres dsn: %w", err)
 		}
-		poolCfg.MaxConns = int32(cfg.Postgres.MaxConnections)
+		dbexec.ConfigurePool(poolCfg, cfg.Postgres.MaxConnections)
 		notices := dbexec.AttachNotices(poolCfg)
 		pgPool, err = pgxpool.NewWithConfig(ctx, poolCfg)
 		if err != nil {
@@ -137,12 +137,13 @@ func runWithReady(ctx context.Context, cfg config.Config, ready, adminReady chan
 			return fmt.Errorf("postgres ping: %w", err)
 		}
 		pgExec = dbexec.NewWithNotices(pgPool, dbexec.Limits{
-			MaxRows:      cfg.Query.MaxRows,
-			MaxCellBytes: cfg.Query.MaxCellBytes,
-			RedactCells:  cfg.PII.Mode != "off",
+			MaxRows:          cfg.Query.MaxRows,
+			MaxCellBytes:     cfg.Query.MaxCellBytes,
+			RedactCells:      cfg.PII.Mode != "off",
+			StatementTimeout: config.RoleStatementTimeout,
 		}, notices)
-		log.Printf("postgres: connected host=%s db=%s user=%s max_conns=%d",
-			cfg.Postgres.Host, cfg.Postgres.Database, cfg.Postgres.User, cfg.Postgres.MaxConnections)
+		log.Printf("postgres: connected host=%s db=%s user=%s min_conns=%d max_conns=%d statement_timeout=%s",
+			cfg.Postgres.Host, cfg.Postgres.Database, cfg.Postgres.User, poolCfg.MinConns, poolCfg.MaxConns, config.RoleStatementTimeout)
 	}
 
 	var (

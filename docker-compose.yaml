@@ -3,6 +3,16 @@ name: yuna
 services:
   postgres:
     image: postgres:16-alpine
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_replication_slots=4
+      - -c
+      - max_wal_senders=4
+      - -c
+      - max_slot_wal_keep_size=1GB
     ports:
       - "127.0.0.1:${PG_HOST_PORT:-5433}:5432"
     environment:
@@ -13,12 +23,64 @@ services:
       TZ: Europe/Istanbul
     volumes:
       - pgdata:/var/lib/postgresql/data
+    networks:
+      - default
+      - replication_net
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
       timeout: 3s
       retries: 20
       start_period: 20s
+
+  pg_replica:
+    profiles: ["replica"]
+    image: postgres:16-alpine
+    ports:
+      - "127.0.0.1:${PG_REPLICA_HOST_PORT:-5434}:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?gerekli}
+      POSTGRES_DB: ${POSTGRES_DB:-company}
+      AI_READONLY_PASSWORD: ${AI_READONLY_PASSWORD:?gerekli}
+      TZ: Europe/Istanbul
+    volumes:
+      - pg_replica_data:/var/lib/postgresql/data
+    networks:
+      - replication_net
+      - analytics_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 20s
+
+  replica-init:
+    profiles: ["replica"]
+    image: postgres:16-alpine
+    restart: "no"
+    entrypoint: ["/bin/sh", "/sql/replica_init.sh"]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?gerekli}
+      POSTGRES_DB: ${POSTGRES_DB:-company}
+      AI_READONLY_PASSWORD: ${AI_READONLY_PASSWORD:?gerekli}
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-${AI_READONLY_PASSWORD:?gerekli}}
+      PUBLISHER_HOST: postgres
+      PUBLISHER_DB: ${POSTGRES_DB:-company}
+      SUBSCRIBER_HOST: pg_replica
+      TZ: Europe/Istanbul
+    volumes:
+      - ./infra/postgres:/sql:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      pg_replica:
+        condition: service_healthy
+    networks:
+      - replication_net
+      - analytics_net
 
   chromadb:
     image: chromadb/chroma:1.5.9
@@ -155,8 +217,13 @@ services:
 networks:
   chroma-internal:
     internal: true
+  replication_net:
+    internal: true
+  analytics_net:
+    internal: true
 
 volumes:
   pgdata:
+  pg_replica_data:
   chroma-data:
   orchestrator-state:
