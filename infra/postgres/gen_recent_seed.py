@@ -75,7 +75,7 @@ def weighted(rng: random.Random, options: list[tuple[str, float]]) -> str:
     return options[-1][0]
 
 
-def generate_sql(as_of: dt.date, *, days: int = 120, num_orders: int = 96) -> str:
+def generate_sql(as_of: dt.date, *, days: int = 365, num_orders: int = 240) -> str:
     rng = random.Random(20261221)
     start_date = as_of - dt.timedelta(days=days - 1)
 
@@ -244,8 +244,8 @@ def generate_sql(as_of: dt.date, *, days: int = 120, num_orders: int = 96) -> st
 def main() -> None:
     parser = argparse.ArgumentParser(description="Generate idempotent recent demo SQL seed.")
     parser.add_argument("--as-of", default="", help="Reference end date YYYY-MM-DD (default: today)")
-    parser.add_argument("--days", type=int, default=120, help="Lookback window in days (default: 120)")
-    parser.add_argument("--orders", type=int, default=96, help="Number of recent orders (default: 96)")
+    parser.add_argument("--days", type=int, default=365, help="Lookback window in days (default: 365)")
+    parser.add_argument("--orders", type=int, default=240, help="Number of recent orders (default: 240)")
     args = parser.parse_args()
     as_of = dt.date.fromisoformat(args.as_of) if args.as_of else dt.date.today()
     print(generate_sql(as_of, days=args.days, num_orders=args.orders))
