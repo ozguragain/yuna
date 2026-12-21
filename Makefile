@@ -1,7 +1,7 @@
 COMPOSE ?= docker compose
 PSQL = $(COMPOSE) exec -T postgres sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -f -'
 
-.PHONY: up down db-rebuild replica-verify seed psql psql-replica verify-db test test-go test-ai check-dump dump-schema ingest holding-up holding-down reset smoke eval ablation ask ask-sql slack-check slack-smoke rebuild-ai fmt
+.PHONY: up down db-rebuild replica-verify seed seed-recent psql psql-replica verify-db test test-go test-ai check-dump dump-schema ingest holding-up holding-down reset smoke eval ablation ask ask-sql slack-check slack-smoke rebuild-ai fmt
 
 up:
 	$(COMPOSE) up -d
@@ -16,6 +16,9 @@ db-rebuild:
 
 seed:
 	$(PSQL) < infra/postgres/02_seed.sql
+
+seed-recent:
+	python3 infra/postgres/gen_recent_seed.py | $(PSQL)
 
 psql:
 	$(COMPOSE) exec postgres sh -c 'exec psql -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"'
