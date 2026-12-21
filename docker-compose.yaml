@@ -13,13 +13,10 @@ services:
       - max_wal_senders=4
       - -c
       - max_slot_wal_keep_size=1GB
-    ports:
-      - "127.0.0.1:${PG_HOST_PORT:-5433}:5432"
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?gerekli}
       POSTGRES_DB: ${POSTGRES_DB:-company}
-      AI_READONLY_PASSWORD: ${AI_READONLY_PASSWORD:?gerekli}
       TZ: Europe/Istanbul
     volumes:
       - pgdata:/var/lib/postgresql/data
@@ -34,8 +31,6 @@ services:
 
   pg_replica:
     image: postgres:16-alpine
-    ports:
-      - "127.0.0.1:${PG_REPLICA_HOST_PORT:-5434}:5432"
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?gerekli}

@@ -229,51 +229,50 @@ func detectProductPrimaryMetric(rows [][]string, cols []NumericCol, byName map[s
 	}
 
 	for ci := range cols {
-		idxC := colIdxs[ci]
 		for ai := 0; ai < len(cols); ai++ {
 			if ai == ci {
 				continue
 			}
-			idxA := colIdxs[ai]
 			for bi := ai + 1; bi < len(cols); bi++ {
 				if bi == ci {
 					continue
 				}
-				idxB := colIdxs[bi]
-				nonZeroRows := 0
-				matchedRows := 0
-				hasNonUnitFactors := false
-
-				for _, row := range rows {
-					if idxA >= len(row) || idxB >= len(row) || idxC >= len(row) {
-						continue
-					}
-					a, okA := parseNumericCell(row[idxA])
-					b, okB := parseNumericCell(row[idxB])
-					c, okC := parseNumericCell(row[idxC])
-					if !okA || !okB || !okC {
-						continue
-					}
-					if a == 0 && b == 0 && c == 0 {
-						continue
-					}
-					nonZeroRows++
-					prod := a * b
-					scale := math.Max(math.Abs(c), math.Abs(prod))
-					if scale == 0 || math.Abs(c-prod) <= math.Max(0.01, 0.01*scale) {
-						matchedRows++
-						if math.Abs(math.Abs(a)-1) > 1e-9 && math.Abs(math.Abs(b)-1) > 1e-9 {
-							hasNonUnitFactors = true
-						}
-					}
-				}
-				if nonZeroRows > 0 && hasNonUnitFactors && float64(matchedRows)/float64(nonZeroRows) >= numericParseThreshold {
+				if matchesProductTriple(rows, colIdxs[ai], colIdxs[bi], colIdxs[ci]) {
 					return ci
 				}
 			}
 		}
 	}
 	return -1
+}
+
+func matchesProductTriple(rows [][]string, idxA, idxB, idxC int) bool {
+	nonZeroRows := 0
+	matchedRows := 0
+	hasNonUnitFactors := false
+
+	for _, row := range rows {
+		if idxA >= len(row) || idxB >= len(row) || idxC >= len(row) {
+			continue
+		}
+		a, okA := parseNumericCell(row[idxA])
+		b, okB := parseNumericCell(row[idxB])
+		c, okC := parseNumericCell(row[idxC])
+		if !okA || !okB || !okC || (a == 0 && b == 0 && c == 0) {
+			continue
+		}
+		nonZeroRows++
+		prod := a * b
+		scale := math.Max(math.Abs(c), math.Abs(prod))
+		if scale != 0 && math.Abs(c-prod) > math.Max(0.01, 0.01*scale) {
+			continue
+		}
+		matchedRows++
+		if math.Abs(math.Abs(a)-1) > 1e-9 && math.Abs(math.Abs(b)-1) > 1e-9 {
+			hasNonUnitFactors = true
+		}
+	}
+	return nonZeroRows > 0 && hasNonUnitFactors && float64(matchedRows)/float64(nonZeroRows) >= numericParseThreshold
 }
 
 func summarizeColumn(name string, totalRows int, vals []float64) NumericCol {

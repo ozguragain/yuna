@@ -6,7 +6,7 @@ read -r -a compose <<< "${COMPOSE:-docker compose}"
 failures=0
 
 run() {
-  "${compose[@]}" exec -T postgres sh -c \
+  "${compose[@]}" exec -T pg_replica sh -c \
     'PGPASSWORD="$AI_READONLY_PASSWORD" psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U ai_readonly -d "$POSTGRES_DB" -At' <<< "$1"
 }
 
@@ -72,7 +72,7 @@ expect_eq "idle timeout" "SHOW idle_in_transaction_session_timeout" "10s"
 expect_eq "search path" "SHOW search_path" "ai, pg_catalog, pg_temp"
 
 for _ in 1 2 3 4 5; do
-  "${compose[@]}" exec -T postgres sh -c \
+  "${compose[@]}" exec -T pg_replica sh -c \
     'PGPASSWORD="$AI_READONLY_PASSWORD" psql -X -h 127.0.0.1 -U ai_readonly -d "$POSTGRES_DB" -Atc "SELECT pg_sleep(6)"' >/dev/null 2>&1 &
 done
 sleep 3
