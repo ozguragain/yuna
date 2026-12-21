@@ -2,7 +2,7 @@
 # verify_replica.sh — Logical Replication + PII kolonsuz şema + Ağ izolasyonu doğrulaması.
 set -euo pipefail
 
-COMPOSE="${COMPOSE:-docker compose -f docker-compose.yaml -f docker-compose.replica.yaml --profile replica}"
+COMPOSE="${COMPOSE:-docker compose}"
 
 psql_pub() {
   $COMPOSE exec -T postgres sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "$1"' -- "$1"

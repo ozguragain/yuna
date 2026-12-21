@@ -24,7 +24,6 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
     networks:
-      - default
       - replication_net
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
@@ -34,7 +33,6 @@ services:
       start_period: 20s
 
   pg_replica:
-    profiles: ["replica"]
     image: postgres:16-alpine
     ports:
       - "127.0.0.1:${PG_REPLICA_HOST_PORT:-5434}:5432"
@@ -57,7 +55,6 @@ services:
       start_period: 20s
 
   replica-init:
-    profiles: ["replica"]
     image: postgres:16-alpine
     restart: "no"
     entrypoint: ["/bin/sh", "/sql/replica_init.sh"]
@@ -175,7 +172,7 @@ services:
     environment:
       AI_ENGINE_URL: http://ai-engine:8000
       AI_INTERNAL_TOKEN: ${AI_INTERNAL_TOKEN:?gerekli}
-      PGHOST: postgres
+      PGHOST: pg_replica
       PGUSER: ai_readonly
       PGPASSWORD: ${AI_READONLY_PASSWORD:?gerekli}
       PGDATABASE: ${POSTGRES_DB:-company}
@@ -204,8 +201,13 @@ services:
     depends_on:
       ai-engine:
         condition: service_healthy
-      postgres:
+      pg_replica:
         condition: service_healthy
+      replica-init:
+        condition: service_completed_successfully
+    networks:
+      - default
+      - analytics_net
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8081/healthz >/dev/null"]
       interval: 10s

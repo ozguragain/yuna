@@ -10,14 +10,8 @@ down:
 	$(COMPOSE) down
 
 db-rebuild:
-	$(COMPOSE) rm -sfv postgres
-	docker volume rm -f yuna_pgdata
-	$(COMPOSE) up -d postgres
-	@until $(COMPOSE) exec -T postgres sh -c 'pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"' >/dev/null 2>&1; do sleep 1; done
-	$(PSQL) < infra/postgres/01_schema.sql
-	$(PSQL) < infra/postgres/02_seed.sql
-	$(PSQL) < infra/postgres/03_ai_views.sql
-	$(PSQL) < infra/postgres/04_ai_role.sql
+	$(COMPOSE) rm -sfv postgres pg_replica replica-init
+	docker volume rm -f yuna_pgdata yuna_pg_replica_data
 	$(COMPOSE) up -d
 
 seed:
@@ -29,16 +23,14 @@ psql:
 verify-db:
 	COMPOSE="$(COMPOSE)" bash infra/postgres/verify_db.sh
 
-REPLICA_COMPOSE = $(COMPOSE) -f docker-compose.yaml -f docker-compose.replica.yaml --profile replica
-
 replica-up:
-	$(REPLICA_COMPOSE) up -d
+	$(COMPOSE) up -d
 
 replica-down:
-	$(REPLICA_COMPOSE) down
+	$(COMPOSE) down
 
 replica-verify:
-	COMPOSE="$(REPLICA_COMPOSE)" bash infra/postgres/verify_replica.sh
+	COMPOSE="$(COMPOSE)" bash infra/postgres/verify_replica.sh
 
 test: test-go test-ai
 
