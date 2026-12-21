@@ -81,6 +81,19 @@ _EXPLICIT_REFRESH_RE: Final = re.compile(
     r")"
 )
 
+_PURE_SMALL_TALK_RE: Final = re.compile(
+    r"(?i)^\s*(?:"
+    r"merhaba|selam(?:lar)?|günaydın|iyi\s+(?:günler|akşamlar|geceler)|"
+    r"hi|hello|hey|good\s+(?:morning|afternoon|evening)|"
+    r"teşekkür(?:ler|\s+ederim)?|sağ\s*ol(?:un)?|thanks?|thank\s+you|thx"
+    r")(?:\s+yuna)?[\s!.,?~]*$"
+)
+
+
+def is_pure_small_talk(message: str) -> bool:
+    """Return True only when the entire message is a standalone greeting/thanks."""
+    return bool(_PURE_SMALL_TALK_RE.match(message or ""))
+
 
 def is_explicit_refresh(message: str) -> bool:
     """Return True when the user explicitly asks to re-run/refresh the prior query."""
@@ -261,59 +274,84 @@ def mention(
         )
 
     diagnostic = bool(effective_prior_report is not None and is_diagnostic)
+    small_talk = (
+        effective_prior_report is None
+        and not is_retry
+        and not history_turns
+        and is_pure_small_talk(body.message)
+    )
 
-    try:
-        retrieved = retrieve(
-            search_query,
-            mode=settings.retrieval_mode,
-            top_k_examples=body.options.top_k_examples,
-            dump=dump,
-            settings=settings,
-            glossary=glossary,
-            locale=locale,
-            chroma_client=getattr(request.app.state, "chroma_client", None),
-            embedder=getattr(request.app.state, "embedder", embed),
-            lexical_query=lexical_query,
-            carry_over_tables=carry_over_tables,
-        )
-    except ApiError as exc:
-        raise ApiError(exc.code, exc.message, body.request_id) from exc
-    except RetrievalError as exc:
-        log.error("retrieval index unusable, degrading to canonical_full: %s", exc)
-        if len(dump.tables) > settings.max_flat_tables:
-            raise ApiError(
-                "RETRIEVAL_UNAVAILABLE",
-                f"retrieval index unusable and schema has {len(dump.tables)} tables "
-                f"(MAX_FLAT_TABLES={settings.max_flat_tables})",
-                body.request_id,
-            ) from exc
-        glossary_terms = sorted(entry.term for entry in glossary.terms_for_locale(locale))
-        retrieved = Retrieved(
-            tables=sorted(t.name for t in dump.tables),
-            glossary=glossary_terms,
-            examples=[],
-            fallback=True,
-        )
+    if small_talk:
+        retrieved = Retrieved(tables=[], glossary=[], examples=[], fallback=False)
+    else:
+        try:
+            retrieved = retrieve(
+                search_query,
+                mode=settings.retrieval_mode,
+                top_k_examples=body.options.top_k_examples,
+                dump=dump,
+                settings=settings,
+                glossary=glossary,
+                locale=locale,
+                chroma_client=getattr(request.app.state, "chroma_client", None),
+                embedder=getattr(request.app.state, "embedder", embed),
+                lexical_query=lexical_query,
+                carry_over_tables=carry_over_tables,
+            )
+        except ApiError as exc:
+            raise ApiError(exc.code, exc.message, body.request_id) from exc
+        except RetrievalError as exc:
+            log.error("retrieval index unusable, degrading to canonical_full: %s", exc)
+            if len(dump.tables) > settings.max_flat_tables:
+                raise ApiError(
+                    "RETRIEVAL_UNAVAILABLE",
+                    f"retrieval index unusable and schema has {len(dump.tables)} tables "
+                    f"(MAX_FLAT_TABLES={settings.max_flat_tables})",
+                    body.request_id,
+                ) from exc
+            glossary_terms = sorted(entry.term for entry in glossary.terms_for_locale(locale))
+            retrieved = Retrieved(
+                tables=sorted(t.name for t in dump.tables),
+                glossary=glossary_terms,
+                examples=[],
+                fallback=True,
+            )
 
     p_version = prompt_version(glossary, glossary_sql_hints=settings.glossary_sql_hints)
     min_dist = round(retrieved.min_distance, 4) if retrieved.min_distance is not None else None
 
-    messages = build_mention_messages(
-        dump=dump,
-        retrieved=retrieved,
-        glossary=glossary,
-        message=body.message,
-        locale=locale,
-        prior_report=effective_prior_report,
-        thread_turns=body.thread_turns,
-        thread_history=history_turns if is_followup is not False else None,
-        standalone_query=standalone_query if is_followup is True else None,
-        is_followup=is_followup,
-        is_diagnostic=diagnostic,
-        previous_attempt=body.previous_attempt,
-        reference_date=ref_date,
-        glossary_sql_hints=settings.glossary_sql_hints,
-    )
+    if small_talk:
+        lang = "Turkish" if locale.lower().startswith("tr") else "English"
+        messages: list[Message] = [
+            {
+                "role": "system",
+                "content": (
+                    f"You are Yuna, an enterprise SQL & data analytics assistant. "
+                    f"Reply warmly and briefly (1-2 sentences) in {lang}, mentioning that you "
+                    f"can answer questions on business data (orders, customers, products, sales) "
+                    f"without revealing internal database table or column names. "
+                    f'Return JSON only: {{"intent": "meta_chat", "reply": "<short reply>"}}'
+                ),
+            },
+            {"role": "user", "content": body.message.strip()},
+        ]
+    else:
+        messages = build_mention_messages(
+            dump=dump,
+            retrieved=retrieved,
+            glossary=glossary,
+            message=body.message,
+            locale=locale,
+            prior_report=effective_prior_report,
+            thread_turns=body.thread_turns,
+            thread_history=history_turns if is_followup is not False else None,
+            standalone_query=standalone_query if is_followup is True else None,
+            is_followup=is_followup,
+            is_diagnostic=diagnostic,
+            previous_attempt=body.previous_attempt,
+            reference_date=ref_date,
+            glossary_sql_hints=settings.glossary_sql_hints,
+        )
 
     prompt_tokens: int | None = None
     cached_tokens: int | None = None
@@ -393,7 +431,11 @@ def mention(
             )
         else:
             comp = client.complete(
-                prompt_messages, json_mode=True, timeout_s=settings.llm_timeout_s
+                prompt_messages,
+                json_mode=True,
+                timeout_s=settings.llm_timeout_s,
+                thinking="off" if small_talk else None,
+                max_tokens=200 if small_talk else None,
             )
         _record_usage(comp)
         fields["model"] = comp.model

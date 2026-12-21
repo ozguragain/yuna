@@ -178,6 +178,7 @@ def test_probe_timeout_and_week5_env_settings() -> None:
     assert cfg.reference_date is None
     assert cfg.llm_thinking is None
     assert cfg.llm_thinking_budget is None
+    assert cfg.llm_keep_alive == ""
 
     custom = Settings.from_env(
         env
@@ -186,6 +187,7 @@ def test_probe_timeout_and_week5_env_settings() -> None:
             "REFERENCE_DATE": "2025-09-30",
             "LLM_THINKING": "on",
             "LLM_THINKING_BUDGET": "256",
+            "LLM_KEEP_ALIVE": "-1",
             "ALLOW_VOLATILE_TIME_FUNCS": "true",
         }
     )
@@ -193,4 +195,57 @@ def test_probe_timeout_and_week5_env_settings() -> None:
     assert custom.reference_date == date(2025, 9, 30)
     assert custom.llm_thinking == "on"
     assert custom.llm_thinking_budget == 256
+    assert custom.llm_keep_alive == "-1"
     assert custom.allow_volatile_time_funcs is True
+
+
+def test_self_hosted_sends_keep_alive_and_reasoning_effort_none() -> None:
+    captured: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "mimo-v2.6:9b-q4_K_M"}]})
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json=chat_body('{"ok": true}', "stop"))
+
+    # Default self_hosted: keep_alive="30m" and reasoning_effort="none".
+    c = client(
+        handler,
+        llm_mode="self_hosted",
+        llm_base_url="http://ollama.local:11434/v1",
+        llm_model="mimo-v2.6:9b-q4_K_M",
+        llm_api_key="",
+    )
+    c.probe(10.0)
+    assert captured[-1]["keep_alive"] == "30m"
+    assert captured[-1]["reasoning_effort"] == "none"
+
+    c.complete([{"role": "user", "content": "Merhaba"}], json_mode=True, timeout_s=30)
+    assert captured[-1]["keep_alive"] == "30m"
+    assert captured[-1]["reasoning_effort"] == "none"
+
+    # Explicit keep_alive="-1" parses as int -1; thinking="on" omits reasoning_effort="none".
+    c_pin = client(
+        handler,
+        llm_mode="self_hosted",
+        llm_base_url="http://ollama.local:11434/v1",
+        llm_model="mimo-v2.6:9b-q4_K_M",
+        llm_api_key="",
+        llm_keep_alive="-1",
+    )
+    c_pin.complete(
+        [{"role": "user", "content": "q"}],
+        json_mode=True,
+        timeout_s=30,
+        thinking="on",
+        thinking_budget=256,
+    )
+    assert captured[-1]["keep_alive"] == -1
+    assert "reasoning_effort" not in captured[-1]
+
+    # external_api never sends keep_alive or Ollama-specific reasoning_effort="none".
+    client(handler, llm_mode="external_api", llm_keep_alive="-1").complete(
+        [{"role": "user", "content": "q"}], json_mode=True, timeout_s=30, thinking="off"
+    )
+    assert "keep_alive" not in captured[-1]
+    assert "reasoning_effort" not in captured[-1]

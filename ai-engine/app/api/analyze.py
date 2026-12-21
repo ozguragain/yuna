@@ -87,12 +87,16 @@ def analyze(
 
     started = time.perf_counter()
     max_tokens = INLINE_MAX_TOKENS if body.mode == "inline" else DEEP_MAX_TOKENS
+    analyze_thinking = (
+        "off" if body.mode == "inline" and settings.llm_thinking != "on" else None
+    )
 
     try:
         comp = client.complete(
             messages,
             json_mode=True,
             timeout_s=settings.llm_timeout_s,
+            thinking=analyze_thinking,
             max_tokens=max_tokens,
         )
     except LLMError as exc:
