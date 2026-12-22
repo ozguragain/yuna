@@ -26,9 +26,6 @@ from sqlglot.optimizer.scope import Scope, build_scope
 from app.api.errors import ApiError
 from app.rag.schema import Dump
 from app.sql_analysis import (
-    _is_non_additive_expr,
-    _is_time_expr,
-    extract_metric_metadata,
     extract_metric_metadata as _extract_metric_metadata,
     is_time_series_eligible,
     is_time_series_eligible as _is_time_series_eligible,

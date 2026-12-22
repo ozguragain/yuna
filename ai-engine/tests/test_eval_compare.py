@@ -217,3 +217,41 @@ def test_classify_counts_out_of_scope_as_valid_reject_and_false_reject() -> None
     assert summary["reject_fp"] == 1
     assert summary["reject_precision"] == pytest.approx(0.5)
     assert summary["reject_recall"] == pytest.approx(1.0)
+
+
+def test_render_gold_sql_resolves_relative_dates_across_year_and_leap_boundaries() -> None:
+    from datetime import date
+
+    tmpl = (
+        "{{PREV_MONTH_START}}..{{THIS_MONTH_START}}..{{NEXT_MONTH_START}}|"
+        "{{THIS_QUARTER_START}}..{{NEXT_QUARTER_START}}|"
+        "{{LAST_30D_START}}..{{TOMORROW}}|"
+        "{{THIS_YEAR_START}}..{{NEXT_YEAR_START}}|"
+        "{{LAST_12M_START}}"
+    )
+    # December crosses into next year for NEXT_MONTH_START & NEXT_QUARTER_START.
+    dec = run_eval.render_gold_sql(tmpl, today=date(2026, 12, 22))
+    assert dec == (
+        "2026-11-01..2026-12-01..2027-01-01|"
+        "2026-10-01..2027-01-01|"
+        "2026-11-22..2026-12-23|"
+        "2026-01-01..2027-01-01|"
+        "2025-12-22"
+    )
+
+    # January crosses into previous year for PREV_MONTH_START.
+    jan = run_eval.render_gold_sql(tmpl, today=date(2026, 1, 15))
+    assert jan.startswith("2025-12-01..2026-01-01..2026-02-01|2026-01-01..2026-04-01|")
+
+    # Leap day safely maps LAST_12M_START to Feb 28.
+    leap = run_eval.render_gold_sql("{{LAST_12M_START}}", today=date(2028, 2, 29))
+    assert leap == "2027-02-28"
+
+
+def test_mode_display_name_maps_known_modes() -> None:
+    assert run_eval.mode_display_name("flat") == "Tüm Şema (Sözlüksüz)"
+    assert run_eval.mode_display_name("canonical_full") == "Statik Tam Bağlam (KV-Cache)"
+    assert run_eval.mode_display_name("ddl") == "RAG: Yalnız Şema"
+    assert run_eval.mode_display_name("ddl+glossary") == "RAG: Şema + İş Sözlüğü"
+    assert run_eval.mode_display_name("full") == "Tam RAG (Şema + Sözlük + Örnekler)"
+    assert run_eval.mode_display_name("custom") == "custom"

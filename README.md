@@ -47,10 +47,13 @@ The Python half runs `ai-engine/.venv/bin/pytest`, so the virtualenv must exist.
 | --- | --- |
 | `make up` | Start all services in the background |
 | `make down` | Stop services; named volumes are kept |
-| `make psql` | Open an interactive `psql` session in the Postgres container |
-| `make db-rebuild` | Recreate the Postgres schema and re-apply all four SQL files |
+| `make psql` | Open an interactive `psql` session in the prod `postgres` container |
+| `make psql-replica` | Open an interactive `psql` session in the analytics `pg_replica` container |
+| `make db-rebuild` | Recreate `postgres`, `pg_replica` and `replica-init` volumes/containers from scratch |
+| `make replica-verify` | Verify logical replication sync, live CDC, PII column filtering and network isolation |
 | `make seed` | Re-apply `02_seed.sql` without touching the schema |
-| `make verify-db` | Run the `ai_readonly` view and grant tests |
+| `make seed-recent` | Seed idempotent 365-day live demo data up to today (`gen_recent_seed.py`) |
+| `make verify-db` | Run the `ai_readonly` view and grant tests against `pg_replica` |
 | `make test` | Run `make test-go` then `make test-ai` |
 | `make test-go` | Run `go test ./...` inside `orchestrator/` |
 | `make test-ai` | Run the ai-engine pytest suite from `ai-engine/.venv` |
@@ -59,12 +62,11 @@ The Python half runs `ai-engine/.venv/bin/pytest`, so the virtualenv must exist.
 | `make ask-sql Q="…"` | The Week 2 Python path: SQL only, no execution |
 | `make smoke` | Run the golden questions through `ai-engine` and print a markdown table |
 | `make eval` | Run the 50-question Execution Accuracy & Retrieval Recall@k suite via Go `cmd/ask` (`EXTRA=...`) |
-| `make ingest` | Dump the catalog, then index tables, glossary and examples into chroma |
-| `make holding-up` | Apply the additive 42-table holding DWH overlay (56 tables total) and re-ingest chroma |
-| `make holding-down` | Drop the 42-table holding overlay back to the 14-table base fixture and re-ingest chroma |
+| `make ingest` | Dump the catalog from `pg_replica`, then index tables, glossary and examples into chroma |
+| `make holding-up` | Apply the additive 42-table holding DWH overlay (56 tables total) on `pg_replica` and re-ingest chroma |
+| `make holding-down` | Drop the 42-table holding overlay on `pg_replica` back to 14 tables and re-ingest chroma |
 | `make reset` | Drop every volume and rebuild, then ingest |
-| `make ablation` | Run the four retrieval arms and write `eval/smoke_*.jsonl` and `eval/ask_*.jsonl` |
-| `make dump-schema` | Write `data/schema_dump.json` from the live catalog |
+| `make dump-schema` | Write `data/schema_dump.json` from the live `pg_replica` catalog |
 | `make check-dump` | Check `data/schema_dump.json` against the SQL view files, no database |
 | `make slack-check` | Probe Slack `auth.test` and one Socket Mode connection for 20s |
 | `make slack-smoke` | Post `"yuna: smoke"` to `SLACK_TEST_CHANNEL` (skips when unset) |
@@ -261,7 +263,7 @@ escalate thinking when `LLM_THINKING_ON_RETRY=true` and reject `meta_chat` with
 | `LLM_THINKING_ON_RETRY` | escalate to low-budget thinking (`enable_thinking=true`) on `previous_attempt` retries only, default `true` |
 | `LLM_THINKING_RETRY_BUDGET` | reasoning token cap used during retry escalation, default `256` |
 | `FEEDBACK_DEDUP_DISTANCE` | cosine distance ceiling for near-duplicate deduplication in `POST /v1/feedback`, default `0.08` |
-| `REFERENCE_DATE` | optional `YYYY-MM-DD` anchor for relative date queries (empty uses live `Europe/Istanbul` date; `2025-09-30` for dev/eval) |
+| `LLM_KEEP_ALIVE` | optional Ollama model keep-alive duration (e.g. `30m`, `-1` to keep loaded) |
 | `SQL_GUARD_IDENTIFIERS` | AST identifier gate: `off` \| `log` \| `enforce` (default `enforce`; 1 append-only micro-retry on initial requests, skipped on `previous_attempt` retries, never on security violations) |
 | `ALLOW_VOLATILE_TIME_FUNCS` | policy flag for `CURRENT_DATE`/`NOW()`, default `false` |
 | `PII_MASK_MODE` | Go orchestrator ingress PII redaction (`internal/redact`): `redact` (default) \| `block` \| `off` |
@@ -357,19 +359,19 @@ stale-fingerprint index fails fast at boot.
 
 `make eval` runs [eval/run_eval.py](eval/run_eval.py) over the 50-question
 [eval/golden_set.yaml](eval/golden_set.yaml) via Go `orchestrator /app/ask`
-(`ai_readonly`, Python never connects to Postgres), reporting Execution Accuracy
-(EX), Retrieval Recall@k, Reject P/R (counting both `NO_RELEVANT_SCHEMA` and
+(`ai_readonly` on `pg_replica`, Python never connects to Postgres), resolving
+relative-date golden SQL dynamically against today's live `Europe/Istanbul` date
+(with `make seed-recent` live data). It reports Execution Accuracy (EX),
+Retrieval Recall@k, Reject P/R (counting both `NO_RELEVANT_SCHEMA` and
 `OUT_OF_SCOPE`), Retrieval Miss vs LLM SQL Error, and cold #1 vs warm 2..N
 latency and prompt-cache metrics. Use `make holding-up` / `make holding-down` to
-toggle the additive 42-table holding DWH overlay (56 tables total). Weekly
-evaluation reports live in [eval/matrix_week5.md](eval/matrix_week5.md),
-[eval/matrix_week7.md](eval/matrix_week7.md),
-[eval/matrix_week8.md](eval/matrix_week8.md),
-[eval/matrix_week9.md](eval/matrix_week9.md), and the consolidated 10-week final
-evaluation and 8-layer Zero-Trust verification matrix in
-[eval/matrix_week10_final.md](eval/matrix_week10_final.md). The live demo script
-is in [docs/demo_script.md](docs/demo_script.md) and the final technical/thesis
-report in [docs/thesis_report.md](docs/thesis_report.md).
+toggle the additive 42-table holding DWH overlay (56 tables total) on
+`pg_replica`. The final apples-to-apples two-model evaluation matrix
+(`nvidia/nemotron-3.5-super-vl-120b-a12b` vs `qwen2.5-coder:7b-16k`) lives in
+[eval/matrix_final_presentation.md](eval/matrix_final_presentation.md), the
+Pareto accuracy-vs-token notebook in
+[eval/pareto_56t_comparison.ipynb](eval/pareto_56t_comparison.ipynb), and the
+consolidated metrics summary in [docs/final_metrics.md](docs/final_metrics.md).
 
 `make check-dump` fails when `data/schema_dump.json` drifts from the views in
 `infra/postgres/03_ai_views.sql` (pass `--overlay infra/postgres/05_holding_overlay.sql`
@@ -379,8 +381,8 @@ when the holding overlay is active), and needs no database.
 
 ```
 ai-engine/            FastAPI service: health, schema, SQL generation, mention, analyze, feedback
-docs/                 Live demo script (demo_script.md) and final technical/thesis report (thesis_report.md)
-eval/golden_set.yaml  NL-to-SQL acceptance questions and weekly/final evaluation matrices
-infra/postgres/       01 schema, 02 seed, 03 ai views, 04 ai role and grants, verifier
-orchestrator/         Go module: config, dbexec, SQLite store, stats, resultcache, Slack & Admin Control Plane
+docs/                 Consolidated final metrics summary (final_metrics.md)
+eval/                 Golden set, eval runners, Pareto notebook/charts, and evaluation matrices
+infra/postgres/       Prod schema/seed/publication, lean replica schema/views/role/subscription, verifiers
+orchestrator/         Go module: config, dbexec (pgxpool), SQLite store, stats, resultcache, Slack & Admin Control Plane
 ```

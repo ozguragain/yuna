@@ -1,7 +1,8 @@
 COMPOSE ?= docker compose
 PSQL = $(COMPOSE) exec -T postgres sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -f -'
+PSQL_REPLICA = $(COMPOSE) exec -T pg_replica sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -f -'
 
-.PHONY: up down db-rebuild replica-verify seed seed-recent psql psql-replica verify-db test test-go test-ai check-dump dump-schema ingest holding-up holding-down reset smoke eval ablation ask ask-sql slack-check slack-smoke rebuild-ai fmt
+.PHONY: up down db-rebuild replica-verify seed seed-recent psql psql-replica verify-db test test-go test-ai check-dump dump-schema ingest holding-up holding-down reset smoke eval ask ask-sql slack-check slack-smoke rebuild-ai fmt
 
 up:
 	$(COMPOSE) up -d
@@ -54,13 +55,13 @@ ingest: dump-schema
 	$(COMPOSE) run --rm -T ai-engine python scripts/load_glossary.py
 	$(COMPOSE) run --rm -T ai-engine python scripts/load_examples.py
 
-# Holding DWH overlay (+42 tables -> 56 tables total) for scale/RAG crossover benchmarks.
+# Holding DWH overlay (+42 tables -> 56 tables total) on pg_replica for scale/RAG crossover benchmarks.
 holding-up:
-	$(PSQL) < infra/postgres/05_holding_overlay.sql
+	$(PSQL_REPLICA) < infra/postgres/05_holding_overlay.sql
 	$(MAKE) ingest
 
 holding-down:
-	$(PSQL) < infra/postgres/05_holding_overlay_drop.sql
+	$(PSQL_REPLICA) < infra/postgres/05_holding_overlay_drop.sql
 	$(MAKE) ingest
 
 # Full clean slate: drops every volume (including chroma and orchestrator-state).
@@ -76,23 +77,6 @@ smoke:
 # Execution Accuracy + Retrieval Recall@k via Go cmd/ask (Python never touches Postgres).
 eval:
 	ai-engine/.venv/bin/python eval/run_eval.py $(EXTRA)
-
-# Q is quoted so Turkish apostrophes survive the shell; pass flags via EXTRA.
-# Retrieval mode is server env, so each arm restarts the service; smoke.py asserts the
-# label it reads back matches, which is the only way to notice a stale container.
-ablation:
-	@mkdir -p eval
-	@for m in flat ddl ddl+glossary full; do \
-	  echo "== $$m"; \
-	  RETRIEVAL_MODE=$$m $(COMPOSE) up -d --wait ai-engine >/dev/null || exit 1; \
-	  $(COMPOSE) run --rm -T ai-engine python scripts/smoke.py \
-	    --base-url http://ai-engine:8000 --label $$m --json > eval/smoke_$$m.jsonl || exit 1; \
-	  ai-engine/.venv/bin/python -c "import yaml; [print(q['id']+'\t'+q['question']) for q in yaml.safe_load(open('eval/golden_set.yaml'))]" > /tmp/yuna_questions.tsv; \
-	  test -s /tmp/yuna_questions.tsv || { echo "no questions"; exit 1; }; \
-	  while IFS=$$'\t' read -r id question; do \
-	    $(COMPOSE) exec -T orchestrator /app/ask -q "$$question" -id "$$id" -json < /dev/null || true; \
-	  done < /tmp/yuna_questions.tsv > eval/ask_$$m.jsonl; \
-	done
 
 ask:
 	@$(COMPOSE) run --rm -T --entrypoint /app/ask orchestrator -q "$(Q)" $(EXTRA)

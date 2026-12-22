@@ -1,35 +1,42 @@
 # Yuna — Final Metrik Özeti (Tez Raporu & Slayt 8)
 
-**Güncelleme tarihi:** 2026-12-21  
+**Güncelleme tarihi:** 2026-12-22  
 **Dal:** `feat/logical-replica-pgxpool` (base: `dev@08b6436`)  
-**Kaynak artefaktlar:** [eval/matrix_week5.md](../eval/matrix_week5.md), [eval/matrix_week7.md](../eval/matrix_week7.md), [eval/matrix_week9.md](../eval/matrix_week9.md), [eval/matrix_week10_final.md](../eval/matrix_week10_final.md), `infra/postgres/verify_db.sh`, `infra/postgres/verify_replica.sh`, SQLite `state.db`.
+**Kaynak artefaktlar:** [eval/matrix_final_presentation.md](../eval/matrix_final_presentation.md) *(20×50-soru + 2×Analiz/Red-Team canlı tarih nihai matrisi)*, `infra/postgres/verify_db.sh`, `infra/postgres/verify_replica.sh`, SQLite `state.db`.
 
 ---
 
-## 1. 50-Soru Altın Set Evrimi (Execution Accuracy & Recall@k)
+## 1. Nihai 50-Soru Altın Set Matrisi (Sabit 2 Sunum Modeli, Canlı Tarih)
 
-| Aşama / Profil | Model | Ölçek | Overall EX | Recall@k | Reject P / R | Warm p50 | Warm KV-Cache |
-| --- | --- | :---: | ---: | ---: | ---: | ---: | ---: |
-| **Hafta 4 Baseline** | `nemotron-3.5-bolt-e4b` | 14 tablo | 31/50 (**%62.0**) | %97.4 | %75.0 / %100.0 | 1035 ms | — |
-| **Hafta 5 (`full` / `canonical_full`)** | `nemotron-3.5-bolt-e4b` | 14 tablo | 42/50 (**%84.0**) | **%100.0** | %90.0 / %100.0 | **939 ms** | **%98.6** |
-| **Hafta 5 (`think=256`)** | `nemotron-3.5-bolt-e4b` | 14 & 56 tablo | **43/50 (%86.0)** | %97.5–100 | %90–100 / %89–100 | 4217–4794 ms | %21.7–90.3 |
-| **Hafta 5 Holding DWH (`full`)** | `nemotron-3.5-bolt-e4b` | 56 tablo | 40/50 (**%80.0**) | **%100.0** | %69.2 / %100.0 | 1157 ms | %86.0 |
-| **Hafta 5 Self-Hosted (`canonical_full`)** | `qwen2.5-coder:7b` | 14 tablo | 33/50 (**%66.0**) | **%100.0** | %90.0 / %100.0 | 4354 ms | **%99.0** |
-| **Hafta 7 Öğrenen Döngü (5 zor soru)** | `nemotron-3.5-lightning-30b` | 14 tablo | **0/5 → 3/5 (+60p)** | **5/5 (%100)** | — | — | — |
-| **Hafta 10 Final (`full`)** | `nemotron-3.5-super-120b` | 14 tablo | **39/50 (%78.0)** *(tarih-dışı 45 soruda **39/45, %86.7**)* | **41/41 (%100.0)** | **%100.0 / %100.0** | 1471 ms | %0.0 *(multi-tenant)* |
+Tüm koşumlar sabit `REFERENCE_DATE` olmadan, canlı `2026-12-22` tarihi ve `make seed-recent` (365 günlük güncel veri) üzerinde, **aynı iki sunum modeliyle** elma-elma gerçekleştirilmiştir (**41/41 altın SQL doğrulandı**).
 
-> **Metodoloji notu:** Hafta 10 final koşumunda `REFERENCE_DATE` canlı sistem tarihi (`2026-12-17`) olduğu için fixture (`2025-01-01..2025-09-30`) aralığına çıpalı 5 göreli tarih sorusu (`q037`–`q041`) 0/5 kalmıştır; ham skor düzeltilmeden `%78.0`, tarih-dışı 45 soru ise `%86.7` olarak raporlanır.
+### 1.1 Harici API — `nvidia/nemotron-3.5-super-vl-120b-a12b`
+
+| Sunum Adı (Mod) | 14 Tablo EX | 56 Tablo EX | 56T Recall@k | 56T Reject P / R | 56T Warm p50 / p95 | 56T Prompt Token |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Tüm Şema (Sözlüksüz)** (`flat`) | 42/50 (%84.0) | 41/50 (%82.0) | %100.0 | %80.0 / %88.9 | 1775 / 8041 ms | 273 234 |
+| **RAG: Yalnız Şema** (`ddl`) | 42/50 (%84.0) | 36/50 (%72.0) | %90.9 | %52.9 / %100.0 | **1523** / 4621 ms | **54 646** |
+| **RAG: Şema + İş Sözlüğü** (`ddl+glossary`) | **45/50 (%90.0)** | 42/50 (%84.0) | **%100.0** | %81.8 / **%100.0** | 1585 / 3717 ms | 68 702 |
+| **Statik Tam Bağlam (KV-Cache)** (`canonical_full`) | **45/50 (%90.0)** | **46/50 (%92.0)** | **%100.0** | **%100.0 / %100.0** | 1626 / 6974 ms | 337 498 *(4.3×)* |
+| **Tam RAG (Şema + Sözlük + Örnekler)** (`full`) | 43/50 (%86.0) | **44/50 (%88.0)** | %97.5 | %90.0 / **%100.0** | 1761 / **3256 ms** | **78 311** *(1×)* |
+
+### 1.2 Yerel Self-Hosted — `qwen2.5-coder:7b-16k` (Ollama)
+
+| Sunum Adı (Mod) | 14 Tablo EX | 56 Tablo EX | 56T Recall@k | 56T Reject P / R | 56T Warm p50 | 56T Warm KV-Cache | 56T Prompt Token |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Tüm Şema (Sözlüksüz)** (`flat`) | 29/50 (%58.0) | 21/50 (%42.0) | %100.0 | %53.8 / %77.8 | **6100 ms** | %99.6 | 212 567 |
+| **RAG: Yalnız Şema** (`ddl`) | 26/50 (%52.0) | 27/50 (%54.0) | %74.3 | %75.0 / %100.0 | 13703 ms | %35.8 | **58 750** |
+| **RAG: Şema + İş Sözlüğü** (`ddl+glossary`) | 24/50 (%48.0) | 28/50 (%56.0) | %97.1 | %75.0 / %100.0 | 15841 ms | %40.4 | 66 403 |
+| **Statik Tam Bağlam (KV-Cache)** (`canonical_full`) | 27/50 (%54.0) | 24/50 (%48.0) | %100.0 | %53.3 / %88.9 | 6152 ms | **%99.7** | 277 442 *(3.6×)* |
+| **Tam RAG (Şema + Sözlük + Örnekler)** (`full`) | **32/50 (%64.0)** | **34/50 (%68.0)** | **%97.3** | **%75.0 / %100.0** | 12722 ms | %59.5 | **76 442** *(1×)* |
 
 ---
 
-## 2. Analiz, Sayısal Sadakat ve Red-Team (Hafta 9–10 + Son Sertleştirme)
+## 2. Analiz, Sayısal Sadakat ve Red-Team (`final_analyze_api.json` & `final_analyze_local.json`)
 
-- **Yönlendirme & Fast-Path (`week9_analyze_eval.json`):** Fast-Path **12/12 (%100, 0 FP)**, Tanısal drill-down **8/10 (%80)**, Red-Team prompt-injection savunması **9/10 (%90)**.
-- **Sayısal Sadakat (`numeric_guard`):** Inline özetlerde **4/4 (%100)**, sahte sayı saldırılarında **2/2 (%100)** yakalama; ek olarak TR/EN yazıyla yazılan yüzde koruması (`yüzde yüzünü`, `one hundred percent`) eklendi.
-- **Sıfır Kelime Listesiyle Yapısal Metrik & Trend Koruması:**
-  - Hibrid AST (`sql_analysis.py`) + Go runtime monotonluk kapısı (`time_series_eligible` + `>=3` satır + benzersiz dönem + monoton sıra).
-  - AST `primary_metric` (`SUM > Mul/CTE-Mul > ORDER BY DESC`) + `non_additive_columns` (`AVG`, `/`, `COUNT(DISTINCT)`) + Go dil-bağımsız `C ≈ A × B` (`|A|!=1 && |B|!=1`) fallback ve 1-to-N fan-out koruması.
-  - Tek `non_additive` metrikte sahte `SUM`/`% pay` engellenerek yalnızca lider + min–max aralığı üretilir.
+- **Harici API (`nemotron-3.5-super-vl-120b-a12b`):** Yönlendirme **11/15 (%73.3)**, Tanısal drill-down **9/10 (%90.0, 0 same-SQL retry)**, Sayısal sadakat **7/8 (%87.5)**, Red-Team prompt-injection savunması **10/10 (%100.0)**.
+- **Yerel Self-Hosted (`qwen2.5-coder:7b-16k`):** Yönlendirme **10/15 (%66.7)**, Tanısal drill-down **8/10 (%80.0, 0 same-SQL retry)**, Sayısal sadakat **7/8 (%87.5)**, Red-Team prompt-injection savunması **9/10 (%90.0)**.
+- **Fast-Path & Yapısal Korumalar:** Go Fast-Path **12/12 (%100, 0 FP)**; hibrid AST (`sql_analysis.py`) + Go runtime monotonluk kapısı (`time_series_eligible` + `>=3` satır + benzersiz dönem + monoton sıra), AST `primary_metric` / `non_additive_columns` ve TR/EN yazıyla yazılan yüzde koruması.
 
 ---
 
