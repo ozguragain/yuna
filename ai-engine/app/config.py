@@ -46,6 +46,7 @@ class Settings(BaseModel):
     llm_thinking_budget: int | None = Field(default=None, ge=1)
     llm_thinking_on_retry: bool = True
     llm_thinking_retry_budget: int = Field(default=256, ge=1)
+    llm_keep_alive: str = ""
     chroma_url: str = DEFAULT_CHROMA_URL
     dump_path: Path = DEFAULT_DUMP_PATH
     glossary_path: Path = DEFAULT_GLOSSARY_PATH
@@ -113,6 +114,7 @@ class Settings(BaseModel):
             llm_thinking_budget=_opt_int(source, "LLM_THINKING_BUDGET"),
             llm_thinking_on_retry=_flag(source, "LLM_THINKING_ON_RETRY", True),
             llm_thinking_retry_budget=_number(source, "LLM_THINKING_RETRY_BUDGET", "256", int),
+            llm_keep_alive=_raw(source, "LLM_KEEP_ALIVE"),
             chroma_url=_raw(source, "CHROMA_URL", DEFAULT_CHROMA_URL).rstrip("/"),
             dump_path=_path(source, "DUMP_PATH") or DEFAULT_DUMP_PATH,
             glossary_path=_path(source, "GLOSSARY_PATH") or DEFAULT_GLOSSARY_PATH,

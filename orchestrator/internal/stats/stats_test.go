@@ -280,3 +280,84 @@ func TestComputeFanOutNonAdditiveAndExplanatoryDimension(t *testing.T) {
 		t.Fatalf("1:1 table label regression: got %+v", s1.TopShares)
 	}
 }
+
+func TestPrimaryMetricASTHintsAndProductFallback(t *testing.T) {
+	// 1. AST hints with language-agnostic column names: non-additive excluded, primary_metric promoted.
+	cols := []string{"dim", "col_a", "col_ratio", "col_b"}
+	rows := [][]string{
+		{"hepsiburada", "4", "0.25", "83596.20"},
+		{"mobile", "3", "0.50", "65997.00"},
+	}
+	s := ComputeWithHints(cols, rows, len(rows), false, false, MetricHints{
+		PrimaryMetric:      "col_b",
+		NonAdditiveColumns: []string{"col_ratio"},
+	})
+	if len(s.NumericColumns) != 2 {
+		t.Fatalf("expected 2 additive cols (col_ratio excluded), got %+v", s.NumericColumns)
+	}
+	if s.NumericColumns[0].Name != "col_b" {
+		t.Fatalf("primary metric = %q, want col_b", s.NumericColumns[0].Name)
+	}
+	if len(s.TopShares) == 0 || s.TopShares[0].MetricColumn != "col_b" {
+		t.Fatalf("TopShares primary metric = %+v, want col_b", s.TopShares)
+	}
+
+	// 2. Language-agnostic C ≈ A * B fallback (no AST hints, anonymous column names).
+	prodCols := []string{"dim", "m_unit", "m_cnt", "m_line"}
+	prodRows := [][]string{
+		{"hepsiburada", "20899.05", "4", "83596.20"},
+		{"mobile", "21999.00", "3", "65997.00"},
+		{"hepsiburada", "3149.10", "2", "6298.20"},
+	}
+	sp := Compute(prodCols, prodRows, len(prodRows), false, false)
+	if len(sp.NumericColumns) != 3 || sp.NumericColumns[0].Name != "m_line" {
+		t.Fatalf("product fallback primary = %+v, want m_line first", sp.NumericColumns)
+	}
+	if !strings.Contains(FormatInlineSummary(sp), "m_line") {
+		t.Fatalf("FormatInlineSummary should lead with m_line, got %q", FormatInlineSummary(sp))
+	}
+
+	// 3. Symmetry trap guard: when every row has factor 1 (1 * 50 = 50), do not promote arbitrarily.
+	unitCols := []string{"dim", "m_one", "m_x", "m_y"}
+	unitRows := [][]string{
+		{"a", "1", "50", "50"},
+		{"b", "1", "80", "80"},
+	}
+	su := Compute(unitCols, unitRows, len(unitRows), false, false)
+	if len(su.NumericColumns) != 3 || su.NumericColumns[0].Name != "m_one" {
+		t.Fatalf("unit-factor symmetry trap triggered unexpectedly: %+v", su.NumericColumns)
+	}
+}
+
+func TestSoleNonAdditiveMetricRendersLeaderAndRangeWithoutSumOrShare(t *testing.T) {
+	cols := []string{"platform", "siparis_sayisi"}
+	rows := [][]string{
+		{"trendyol", "22"},
+		{"hepsiburada", "15"},
+		{"mobile", "9"},
+		{"web", "6"},
+		{"n11", "4"},
+	}
+
+	s := ComputeWithHints(cols, rows, len(rows), false, false, MetricHints{
+		NonAdditiveColumns: []string{"siparis_sayisi"},
+	})
+	if len(s.NumericColumns) != 1 {
+		t.Fatalf("expected sole non-additive column kept, got %+v", s.NumericColumns)
+	}
+	nc := s.NumericColumns[0]
+	if !nc.NonAdditive || nc.MaxLabel != "trendyol" || nc.Min != 4 || nc.Max != 22 {
+		t.Fatalf("unexpected sole non-additive col: %+v", nc)
+	}
+	if len(s.TopShares) != 0 {
+		t.Fatalf("expected no TopShares for non-additive metric, got %+v", s.TopShares)
+	}
+
+	summary := FormatInlineSummary(s)
+	if strings.Contains(summary, "toplamı") || strings.Contains(summary, "%") {
+		t.Fatalf("non-additive summary must not include SUM or %% share: %q", summary)
+	}
+	if !strings.Contains(summary, "trendyol") || !strings.Contains(summary, "4–22") {
+		t.Fatalf("expected leader and min-max range in summary, got %q", summary)
+	}
+}

@@ -18,7 +18,8 @@ const (
 	appName                   = "yuna-orchestrator" // pg_stat_activity owner tag
 	roleConnectionLimit       = 5
 	defaultMaxConns           = 4
-	roleStatementTimeout      = 15 * time.Second
+	RoleStatementTimeout      = 15 * time.Second
+	roleStatementTimeout      = RoleStatementTimeout
 	minQueryTimeout           = roleStatementTimeout + time.Second
 	minTokenLength            = 16
 	defaultSlackMaxTabRows    = 20

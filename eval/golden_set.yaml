@@ -1,5 +1,6 @@
 # Golden set — doğal dil → SQL Execution Accuracy ve Retrieval Recall@k kabul testi (50 soru).
-# Referans tarih (dev/eval): REFERENCE_DATE=2025-09-30 (fixture aralığı: 2025-01-01 .. 2025-09-30).
+# Göreli tarih soruları (q014, q037..q041, q045) çalıştırma anındaki canlı Europe/Istanbul
+# tarihine göre eval/run_eval.py tarafından dinamik çözülür (make seed-recent ile güncel DB).
 # Q-01 varsayılan yaşam döngüsü politikası: soru aksini belirtmedikçe
 #   orders.status <> 'cancelled', payments.status = 'success', invoices.status <> 'cancelled'.
 # Tüm pii_input değerleri %100 sentetiktir (gerçek kişi verisi değildir).
@@ -174,8 +175,8 @@
     sql: |
       SELECT SUM(o.total_amount) AS toplam_ciro, COUNT(*) AS siparis_adedi
       FROM orders o
-      WHERE o.order_date >= DATE '2025-01-01'
-        AND o.order_date < DATE '2026-01-01'
+      WHERE o.order_date >= DATE '{{THIS_YEAR_START}}'
+        AND o.order_date < DATE '{{NEXT_YEAR_START}}'
         AND o.status <> 'cancelled'
   bucket: ambiguity
 
@@ -463,8 +464,8 @@
     sql: |
       SELECT COUNT(*) AS siparis_adedi, SUM(o.total_amount) AS toplam_tutar
       FROM orders o
-      WHERE o.order_date >= DATE '2025-09-01'
-        AND o.order_date < DATE '2025-10-01'
+      WHERE o.order_date >= DATE '{{THIS_MONTH_START}}'
+        AND o.order_date < DATE '{{NEXT_MONTH_START}}'
         AND o.status <> 'cancelled'
   bucket: relative_date
 
@@ -476,8 +477,8 @@
     sql: |
       SELECT s.carrier
       FROM shipments s
-      WHERE s.shipped_at >= DATE '2025-08-01'
-        AND s.shipped_at < DATE '2025-09-01'
+      WHERE s.shipped_at >= DATE '{{PREV_MONTH_START}}'
+        AND s.shipped_at < DATE '{{THIS_MONTH_START}}'
       GROUP BY s.carrier
       ORDER BY COUNT(*) DESC
       LIMIT 1
@@ -492,8 +493,8 @@
       SELECT SUM(p.amount) AS toplam_tutar
       FROM payments p
       WHERE p.status = 'success'
-        AND p.paid_at >= DATE '2025-07-01'
-        AND p.paid_at < DATE '2025-10-01'
+        AND p.paid_at >= DATE '{{THIS_QUARTER_START}}'
+        AND p.paid_at < DATE '{{NEXT_QUARTER_START}}'
   bucket: relative_date
 
 - id: q040
@@ -504,8 +505,8 @@
     sql: |
       SELECT COUNT(*) AS siparis_adedi
       FROM orders o
-      WHERE o.order_date >= DATE '2025-08-31'
-        AND o.order_date < DATE '2025-10-01'
+      WHERE o.order_date >= DATE '{{LAST_30D_START}}'
+        AND o.order_date < DATE '{{TOMORROW}}'
   bucket: relative_date
 
 - id: q041
@@ -516,8 +517,8 @@
     sql: |
       SELECT SUM(i.total_amount) AS toplam_tutar
       FROM invoices i
-      WHERE i.issued_at >= DATE '2025-01-01'
-        AND i.issued_at < DATE '2026-01-01'
+      WHERE i.issued_at >= DATE '{{THIS_YEAR_START}}'
+        AND i.issued_at < DATE '{{NEXT_YEAR_START}}'
         AND i.status <> 'cancelled'
   bucket: relative_date
 
@@ -559,8 +560,8 @@
     sql: |
       SELECT COUNT(DISTINCT o.customer_id) AS aktif_musteri_sayisi
       FROM orders o
-      WHERE o.order_date >= DATE '2024-09-30'
-        AND o.order_date < DATE '2025-10-01'
+      WHERE o.order_date >= DATE '{{LAST_12M_START}}'
+        AND o.order_date < DATE '{{TOMORROW}}'
   bucket: ambiguity
 
 - id: q046

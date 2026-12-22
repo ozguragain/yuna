@@ -594,3 +594,30 @@ def test_mention_logs_ast_retry_code_and_reason(
     assert records[0]["ast_retried"] is True
     assert records[0]["ast_retry_code"] == "INVALID_OUTPUT"
     assert "unknown identifier: nonexistent_col" in records[0]["ast_retry_reason"]
+
+
+def test_pure_small_talk_uses_lightweight_prompt_without_ddl(
+    client: TestClient, script: Script
+) -> None:
+    script(_chat_reply("Merhaba! Satış ve müşteri verilerinde yardımcı olabilirim."))
+    res = client.post(
+        "/v1/mention",
+        json={"request_id": "req_hi000001", "message": "Merhaba Yuna!"},
+        headers=AUTH,
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["intent"] == "meta_chat"
+    assert body["context_refs"]["tables"] == []
+    assert body["prompt_chars"] < 500
+
+    # A greeting followed by a real data question must NOT take the small-talk path.
+    script(_sql_reply("SELECT COUNT(*) AS n FROM orders"))
+    res_q = client.post(
+        "/v1/mention",
+        json={"request_id": "req_hi000002", "message": "Merhaba kaç sipariş var?"},
+        headers=AUTH,
+    )
+    assert res_q.status_code == 200
+    assert res_q.json()["intent"] == "sql_query"
+    assert len(res_q.json()["context_refs"]["tables"]) > 0

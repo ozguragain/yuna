@@ -25,6 +25,11 @@ from sqlglot.optimizer.scope import Scope, build_scope
 
 from app.api.errors import ApiError
 from app.rag.schema import Dump
+from app.sql_analysis import (
+    extract_metric_metadata as _extract_metric_metadata,
+    is_time_series_eligible,
+    is_time_series_eligible as _is_time_series_eligible,
+)
 
 DIALECT: Final = "postgres"
 
@@ -123,7 +128,14 @@ class GuardError(ApiError):
 
 
 class Checked:
-    __slots__ = ("sql", "unknown", "tables", "time_series_eligible")
+    __slots__ = (
+        "sql",
+        "unknown",
+        "tables",
+        "time_series_eligible",
+        "primary_metric",
+        "non_additive_columns",
+    )
 
     def __init__(
         self,
@@ -131,11 +143,15 @@ class Checked:
         unknown: list[str],
         tables: tuple[str, ...] = (),
         time_series_eligible: bool = False,
+        primary_metric: str = "",
+        non_additive_columns: tuple[str, ...] = (),
     ) -> None:
         self.sql = sql
         self.unknown = unknown
         self.tables = tables
         self.time_series_eligible = time_series_eligible
+        self.primary_metric = primary_metric
+        self.non_additive_columns = non_additive_columns
 
 
 def check_sql(
@@ -178,11 +194,14 @@ def check_sql(
         )
     tables = _referenced_tables(tree, dump)
     ts_eligible = _is_time_series_eligible(tree, dump)
+    primary_metric, non_additive = _extract_metric_metadata(tree)
     return Checked(
         sql=sql.rstrip().rstrip(";").rstrip(),
         unknown=unknown,
         tables=tables,
         time_series_eligible=ts_eligible,
+        primary_metric=primary_metric,
+        non_additive_columns=non_additive,
     )
 
 
@@ -504,152 +523,3 @@ def is_effectively_same_sql(sql_a: str, sql_b: str) -> bool:
         dialect=DIALECT, normalize=True, comments=False
     ).lower()
     return bool(norm_a) and norm_a == norm_b
-
-
-_TIME_BUCKET_NODES: Final = (
-    exp.TimestampTrunc,
-    exp.DateTrunc,
-    exp.Extract,
-    exp.TimeToStr,
-    exp.ToChar,
-    exp.Date,
-)
-_TIME_BUCKET_FUNCS: Final[frozenset[str]] = frozenset(
-    {"date_trunc", "date_part", "extract", "to_char"}
-)
-_DATE_CAST_TYPES: Final = (
-    exp.DataType.Type.DATE,
-    exp.DataType.Type.DATETIME,
-    exp.DataType.Type.TIMESTAMP,
-    exp.DataType.Type.TIMESTAMPTZ,
-    exp.DataType.Type.TIMESTAMPLTZ,
-)
-
-
-def _is_time_expr(
-    expr: exp.Expression,
-    scope: Scope | None,
-    date_cols_by_table: dict[str, set[str]],
-    *,
-    depth: int = 0,
-) -> bool:
-    """Return True when `expr` is a date/time bucketing expression or date/timestamp column."""
-    if depth > 3:
-        return False
-    while isinstance(expr, (exp.Paren, exp.Alias)):
-        expr = expr.this
-
-    if isinstance(expr, _TIME_BUCKET_NODES):
-        return True
-    if isinstance(expr, exp.Func) and _func_name(expr) in _TIME_BUCKET_FUNCS:
-        return True
-    if isinstance(expr, (exp.Cast, exp.TryCast)):
-        target = expr.to
-        if isinstance(target, exp.DataType) and target.is_type(*_DATE_CAST_TYPES):
-            return True
-        return False
-
-    if not isinstance(expr, exp.Column) or scope is None:
-        return False
-
-    col_name = expr.name.lower()
-    tbl_alias = (expr.table or "").lower()
-
-    def _source_has_date_col(source: Any) -> bool:
-        if isinstance(source, exp.Table):
-            return col_name in date_cols_by_table.get(source.name.lower(), set())
-        if isinstance(source, Scope) and isinstance(source.expression, exp.Select):
-            for proj in source.expression.expressions:
-                if isinstance(proj, exp.Alias) and proj.alias.lower() == col_name:
-                    return _is_time_expr(
-                        proj.this, source, date_cols_by_table, depth=depth + 1
-                    )
-                if isinstance(proj, exp.Column) and proj.name.lower() == col_name:
-                    return _is_time_expr(
-                        proj, source, date_cols_by_table, depth=depth + 1
-                    )
-        return False
-
-    if tbl_alias:
-        source = scope.sources.get(tbl_alias)
-        return _source_has_date_col(source)
-
-    return any(_source_has_date_col(src) for src in scope.sources.values())
-
-
-def _is_time_series_eligible(tree: exp.Expression, dump: Dump | None) -> bool:
-    """Return True iff the top-level SELECT is a 1-dimensional time-bucketed series.
-
-    Requires:
-    1. Top-level SELECT with GROUP BY containing exactly 1 date/time dimension
-       (DATE_TRUNC, EXTRACT, TO_CHAR, CAST AS DATE/TIMESTAMP, or schema date/timestamp col).
-    2. ORDER BY is either absent or ordered primarily by that time dimension
-       (rejects Top-N metric rankings such as ORDER BY total_amount DESC LIMIT 5).
-    """
-    if not isinstance(tree, exp.Select):
-        return False
-
-    group = tree.args.get("group")
-    if (
-        group is None
-        or len(group.expressions) != 1
-        or group.args.get("grouping_sets")
-        or group.args.get("cube")
-        or group.args.get("rollup")
-    ):
-        return False
-
-    root = build_scope(tree)
-    date_cols_by_table = (
-        {
-            table.name.lower(): {
-                col.name.lower()
-                for col in table.columns
-                if col.type.lower().startswith(("date", "timestamp"))
-            }
-            for table in dump.tables
-        }
-        if dump is not None
-        else {}
-    )
-
-    alias_map: dict[str, exp.Expression] = {}
-    pos_list: list[exp.Expression] = []
-    for item in tree.expressions:
-        if isinstance(item, exp.Alias):
-            if item.alias:
-                alias_map[item.alias.lower()] = item.this
-            pos_list.append(item.this)
-        else:
-            pos_list.append(item)
-
-    def _resolve_ref(expr: exp.Expression) -> exp.Expression:
-        if isinstance(expr, exp.Literal) and expr.is_int:
-            idx = int(expr.this) - 1
-            if 0 <= idx < len(pos_list):
-                return pos_list[idx]
-        if isinstance(expr, exp.Column) and not expr.table:
-            aliased = alias_map.get(expr.name.lower())
-            if aliased is not None:
-                return aliased
-        return expr
-
-    dim_raw = group.expressions[0]
-    dim_resolved = _resolve_ref(dim_raw)
-    if not _is_time_expr(dim_resolved, root, date_cols_by_table):
-        return False
-
-    order = tree.args.get("order")
-    if order is not None:
-        if not order.expressions:
-            return False
-        first_order = order.expressions[0].this
-        order_resolved = _resolve_ref(first_order)
-        if not (
-            first_order == dim_raw
-            or order_resolved == dim_resolved
-            or _is_time_expr(order_resolved, root, date_cols_by_table)
-        ):
-            return False
-
-    return True

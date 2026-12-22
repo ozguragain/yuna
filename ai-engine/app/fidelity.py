@@ -61,6 +61,20 @@ _UNIT_SCALE: Final[dict[str, float]] = {
     "b": 1e9,
 }
 
+# Catch spelled-out percentages (e.g. "yüzde yüzünü", "one hundred percent") that
+# would otherwise bypass digit-based numeric verification.
+_SPELLED_PERCENT_RE: Final = re.compile(
+    r"(?i)(?:"
+    r"\byüzde\s+(?:sıfır|bir|iki|üç|dört|beş|altı|yedi|sekiz|dokuz|"
+    r"on|yirmi|otuz|kırk|elli|altmış|yetmiş|seksen|doksan|yüz)\w*\b"
+    r"|\b(?:(?:one|two|three|four|five|six|seven|eight|nine|ten|"
+    r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)\s+)?"
+    r"(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|"
+    r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred)\s+percent\b"
+    r")",
+    re.UNICODE,
+)
+
 
 @dataclass(frozen=True, slots=True)
 class FidelityResult:
@@ -87,6 +101,12 @@ def check_numerical_fidelity(
         if not text:
             continue
         cleaned = _strip_non_metric_spans(text)
+        for sp_match in _SPELLED_PERCENT_RE.finditer(cleaned):
+            checked += 1
+            token = sp_match.group(0).strip()
+            if token not in seen_ungrounded:
+                seen_ungrounded.add(token)
+                ungrounded.append(token)
         for match in _NUMBER_TOKEN_RE.finditer(cleaned):
             raw_num = match.group("num")
             if not raw_num:

@@ -34,6 +34,19 @@ DEFAULT_RETRY_DELAY_S = 0.5
 MAX_RETRY_DELAY_S = 2.0
 
 
+DEFAULT_SELF_HOSTED_KEEP_ALIVE = "30m"
+
+
+def _parse_keep_alive(raw: str) -> int | str | None:
+    val = raw.strip()
+    if not val:
+        return None
+    try:
+        return int(val)
+    except ValueError:
+        return val
+
+
 class OpenAICompatClient:
     name: Provider
 
@@ -43,6 +56,12 @@ class OpenAICompatClient:
         self._max_tokens = cfg.llm_max_tokens
         self._thinking = cfg.llm_thinking
         self._thinking_budget = cfg.llm_thinking_budget
+        raw_keep_alive = getattr(cfg, "llm_keep_alive", "") or ""
+        if self.name == "self_hosted" and not raw_keep_alive.strip():
+            raw_keep_alive = DEFAULT_SELF_HOSTED_KEEP_ALIVE
+        self._keep_alive: int | str | None = (
+            _parse_keep_alive(raw_keep_alive) if self.name == "self_hosted" else None
+        )
         self._base_url = cfg.llm_base_url
         self._url = f"{cfg.llm_base_url}/chat/completions"
 
@@ -83,8 +102,16 @@ class OpenAICompatClient:
         eff_budget = thinking_budget if thinking_budget is not None else self._thinking_budget
         if eff_thinking is not None:
             payload["chat_template_kwargs"] = {"enable_thinking": eff_thinking == "on"}
+        # Ollama /v1/chat/completions ignores chat_template_kwargs and top-level
+        # "think": false; it disables reasoning via OpenAI-standard reasoning_effort.
+        # Default self_hosted calls to reasoning_effort="none" unless thinking="on"
+        # is explicitly requested (e.g. retry escalation or LLM_THINKING=on).
+        if self.name == "self_hosted" and eff_thinking != "on":
+            payload["reasoning_effort"] = "none"
         if eff_budget is not None and eff_thinking != "off":
             payload["reasoning_budget"] = eff_budget
+        if self._keep_alive is not None:
+            payload["keep_alive"] = self._keep_alive
 
         response = self._post(payload, httpx.Timeout(timeout_s, connect=min(CONNECT_TIMEOUT_S, timeout_s)))
         return self._completion(response)
@@ -120,7 +147,14 @@ class OpenAICompatClient:
         # required here: a reasoning model spends a one-token budget on thinking and
         # returns null, which is still a working endpoint.
         try:
-            body = self._post(_ping_payload(self._model), httpx.Timeout(timeout_s)).json()
+            body = self._post(
+                _ping_payload(
+                    self._model,
+                    self_hosted=self.name == "self_hosted",
+                    keep_alive=self._keep_alive,
+                ),
+                httpx.Timeout(timeout_s),
+            ).json()
             body["choices"][0]
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise LLMError(
@@ -202,14 +236,24 @@ def _opt_int(value: Any) -> int | None:
     return None
 
 
-def _ping_payload(model: str) -> dict[str, Any]:
-    return {
+def _ping_payload(
+    model: str,
+    *,
+    self_hosted: bool = False,
+    keep_alive: int | str | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
         "model": model,
         "messages": [{"role": "user", "content": "ping"}],
         "stream": False,
         "temperature": 0,
         "max_tokens": 1,
     }
+    if self_hosted:
+        payload["reasoning_effort"] = "none"
+    if keep_alive is not None:
+        payload["keep_alive"] = keep_alive
+    return payload
 
 
 def _retryable(status: int) -> bool:

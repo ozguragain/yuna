@@ -109,6 +109,27 @@ func FormatInlineSummary(s Summary) string {
 	// 4. Generic numeric summary fallback.
 	if len(s.NumericColumns) > 0 {
 		nc := s.NumericColumns[0]
+		if nc.NonAdditive {
+			if nc.MaxLabel != "" {
+				return fmt.Sprintf(
+					"%d kayıtta `%s` %s–%s aralığında; *%s* (%s) lider.",
+					s.RowCount,
+					nc.Name,
+					FormatTRNumber(nc.Min),
+					FormatTRNumber(nc.Max),
+					nc.MaxLabel,
+					FormatTRNumber(nc.Max),
+				)
+			}
+			return fmt.Sprintf(
+				"%d kayıtta `%s` %s–%s aralığında (en yüksek %s).",
+				s.RowCount,
+				nc.Name,
+				FormatTRNumber(nc.Min),
+				FormatTRNumber(nc.Max),
+				FormatTRNumber(nc.Max),
+			)
+		}
 		return fmt.Sprintf(
 			"%d satırda `%s` toplamı %s (ortalama %s, medyan %s).",
 			s.RowCount,

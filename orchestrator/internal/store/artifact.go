@@ -43,6 +43,8 @@ type Artifact struct {
 	SQL                string          `json:"sql,omitempty"`
 	Tables             []string        `json:"tables,omitempty"`
 	TimeSeriesEligible bool            `json:"time_series_eligible,omitempty"`
+	PrimaryMetric      string          `json:"primary_metric,omitempty"`
+	NonAdditiveColumns []string        `json:"non_additive_columns,omitempty"`
 	Explanation        string          `json:"explanation,omitempty"`
 	RewriteContext     *RewriteContext `json:"rewrite_context,omitempty"`
 }

@@ -345,3 +345,46 @@ def test_time_series_eligible_ast_classification(sql: str, want: bool) -> None:
     dump = load_dump(FIXTURES / "schema_dump.json")
     checked = check_sql(sql, dump=dump, mode="enforce")
     assert checked.time_series_eligible is want
+
+
+def test_extract_metric_metadata_sum_mul_orderby_and_non_additive() -> None:
+    # 1. SUM wins over Mul and ORDER BY; AVG / Div / COUNT(DISTINCT) flagged non-additive.
+    c1 = check_sql(
+        "SELECT o.platform, COUNT(DISTINCT o.customer_id) AS uniq_cust, "
+        "AVG(o.total_amount) AS avg_amt, "
+        "SUM(o.total_amount) / NULLIF(COUNT(*), 0) AS ratio_amt, "
+        "SUM(o.total_amount) AS x_total "
+        "FROM orders o GROUP BY o.platform ORDER BY x_total DESC"
+    )
+    assert c1.primary_metric == "x_total"
+    assert set(c1.non_additive_columns) == {"uniq_cust", "avg_amt", "ratio_amt"}
+
+    # 2. CTE-projected multiplication expression (1-hop alias resolution) wins over ORDER BY.
+    c2 = check_sql(
+        "WITH line_cte AS ("
+        "  SELECT oi.order_id, oi.quantity AS q, oi.unit_price AS p, "
+        "         (oi.quantity * oi.unit_price) AS m_val "
+        "  FROM order_items oi"
+        ") "
+        "SELECT o.id, o.total_amount, l.q, l.p, l.m_val "
+        "FROM orders o JOIN line_cte l ON l.order_id = o.id "
+        "ORDER BY o.total_amount DESC, l.m_val DESC"
+    )
+    assert c2.primary_metric == "m_val"
+    assert c2.non_additive_columns == ()
+
+    # 3. Plain SELECT with ORDER BY DESC picks the ordered additive column.
+    c3 = check_sql(
+        "SELECT o.id, o.platform, o.total_amount AS kpi_val "
+        "FROM orders o ORDER BY kpi_val DESC LIMIT 5"
+    )
+    assert c3.primary_metric == "kpi_val"
+    assert c3.non_additive_columns == ()
+
+    # 4. ORDER BY referencing source column (o.total_amount) maps to its SELECT alias.
+    c4 = check_sql(
+        "SELECT o.id AS siparis_id, o.total_amount AS toplam_tutar "
+        "FROM orders o ORDER BY o.total_amount DESC LIMIT 5"
+    )
+    assert c4.primary_metric == "toplam_tutar"
+    assert c4.non_additive_columns == ()
