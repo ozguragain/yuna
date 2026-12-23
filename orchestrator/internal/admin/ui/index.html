@@ -1,0 +1,2264 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f8fafc">
+  <title>Yuna Admin Console</title>
+  <style nonce="__CSP_NONCE__">
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-subtle: #f1f5f9;
+      --surface-hover: #f8fafc;
+      --ink: #0f172a;
+      --ink-secondary: #334155;
+      --ink-muted: #64748b;
+      --line: #e2e8f0;
+      --line-strong: #cbd5e1;
+      --accent: #0f172a;
+      --accent-hover: #1e293b;
+      --accent-fg: #ffffff;
+
+      --ok-fg: #065f46;
+      --ok-bg: #ecfdf5;
+      --ok-line: #a7f3d0;
+      --warn-fg: #92400e;
+      --warn-bg: #fffbeb;
+      --warn-line: #fde68a;
+      --err-fg: #9f1239;
+      --err-bg: #fff1f2;
+      --err-line: #fecdd3;
+      --neutral-fg: #334155;
+      --neutral-bg: #f1f5f9;
+      --neutral-line: #cbd5e1;
+
+      --radius-lg: 12px;
+      --radius-md: 8px;
+      --radius-sm: 6px;
+      --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
+      --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.06), 0 1px 3px rgba(15, 23, 42, 0.04);
+
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+      --ease: cubic-bezier(0.22, 1, 0.36, 1);
+      --dur-fast: 150ms;
+      --dur: 220ms;
+      --max: 1280px;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+      text-rendering: optimizeLegibility;
+    }
+
+    button, input, select {
+      font: inherit;
+      color: inherit;
+    }
+
+    button {
+      cursor: pointer;
+      touch-action: manipulation;
+    }
+
+    button:disabled {
+      cursor: not-allowed;
+      opacity: 0.55;
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .is-hidden {
+      display: none !important;
+    }
+
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    .skip-link {
+      position: absolute;
+      left: 16px;
+      top: -48px;
+      padding: 8px 14px;
+      background: var(--accent);
+      color: var(--accent-fg);
+      border-radius: var(--radius-sm);
+      text-decoration: none;
+      font-weight: 500;
+      z-index: 50;
+    }
+    .skip-link:focus {
+      top: 12px;
+    }
+
+    .mono {
+      font-family: var(--mono);
+      font-size: 12.5px;
+    }
+
+    .num {
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Token Gate */
+    .gate-wrap {
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+    }
+
+    .gate-card {
+      width: 100%;
+      max-width: 440px;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-lg);
+      padding: 32px;
+      box-shadow: var(--shadow-md);
+      animation: panelEnter var(--dur) var(--ease) both;
+    }
+
+    .brand-lockup {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .brand-icon {
+      width: 24px;
+      height: 24px;
+      flex-shrink: 0;
+      color: var(--ink);
+    }
+
+    .gate-title {
+      margin: 16px 0 6px;
+      font-size: 20px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      text-wrap: balance;
+    }
+
+    .gate-desc {
+      margin: 0 0 24px;
+      color: var(--ink-muted);
+      font-size: 14px;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .field-label {
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--ink-secondary);
+    }
+
+    .input, .select {
+      height: 38px;
+      padding: 0 12px;
+      background: var(--surface);
+      border: 1px solid var(--line-strong);
+      border-radius: var(--radius-sm);
+      color: var(--ink);
+      transition: border-color var(--dur-fast) var(--ease), background-color var(--dur-fast) var(--ease);
+    }
+
+    .input:hover, .select:hover {
+      border-color: var(--ink-muted);
+    }
+
+    .input::placeholder {
+      color: var(--ink-muted);
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 36px;
+      padding: 0 14px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--line-strong);
+      background: var(--surface);
+      color: var(--ink);
+      font-size: 13px;
+      font-weight: 500;
+      white-space: nowrap;
+      transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+    }
+
+    .btn:hover:not(:disabled) {
+      background: var(--surface-subtle);
+      border-color: var(--ink-muted);
+    }
+
+    .btn:active:not(:disabled) {
+      transform: scale(0.985);
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--accent-fg);
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+
+    .btn-danger {
+      color: var(--err-fg);
+      border-color: var(--err-line);
+      background: var(--err-bg);
+    }
+
+    .btn-danger:hover:not(:disabled) {
+      background: #ffe4e6;
+      border-color: #fda4af;
+    }
+
+    .btn-quiet {
+      height: 30px;
+      padding: 0 10px;
+      font-size: 12.5px;
+    }
+
+    .btn-full {
+      width: 100%;
+      height: 40px;
+      margin-top: 16px;
+    }
+
+    .gate-error {
+      margin-top: 12px;
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      background: var(--err-bg);
+      border: 1px solid var(--err-line);
+      color: var(--err-fg);
+      font-size: 13px;
+    }
+
+    .gate-note {
+      margin: 20px 0 0;
+      font-size: 12.5px;
+      color: var(--ink-muted);
+    }
+
+    /* App Shell */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: rgba(248, 250, 252, 0.9);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--line);
+    }
+
+    .topbar-inner {
+      max-width: var(--max);
+      margin: 0 auto;
+      padding: 12px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .topbar-left {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    .brand-name {
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+
+    .brand-sub {
+      color: var(--ink-muted);
+      font-size: 13px;
+    }
+
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .sync-stamp {
+      font-size: 12.5px;
+      color: var(--ink-muted);
+    }
+
+    /* Tabs */
+    .tabbar {
+      max-width: var(--max);
+      margin: 0 auto;
+      padding: 0 24px;
+      display: flex;
+      gap: 4px;
+      overflow-x: auto;
+    }
+
+    .tab-btn {
+      position: relative;
+      height: 40px;
+      padding: 0 14px;
+      border: 0;
+      border-bottom: 2px solid transparent;
+      background: transparent;
+      color: var(--ink-muted);
+      font-size: 13.5px;
+      font-weight: 500;
+      white-space: nowrap;
+      transition: color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+    }
+
+    .tab-btn:hover {
+      color: var(--ink);
+    }
+
+    .tab-btn[aria-selected="true"] {
+      color: var(--ink);
+      border-bottom-color: var(--accent);
+    }
+
+    /* Main Layout */
+    .container {
+      max-width: var(--max);
+      margin: 0 auto;
+      padding: 28px 24px 64px;
+    }
+
+    .panel {
+      animation: panelEnter var(--dur) var(--ease) both;
+    }
+
+    .section-head {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      margin-bottom: 20px;
+    }
+
+    .section-title {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      text-wrap: balance;
+    }
+
+    .section-desc {
+      margin: 4px 0 0;
+      color: var(--ink-muted);
+      font-size: 13.5px;
+    }
+
+    .section-gap {
+      margin-top: 36px;
+    }
+
+    /* Badges */
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      border: 1px solid var(--neutral-line);
+      background: var(--neutral-bg);
+      color: var(--neutral-fg);
+      white-space: nowrap;
+    }
+
+    .badge-ok {
+      color: var(--ok-fg);
+      background: var(--ok-bg);
+      border-color: var(--ok-line);
+    }
+
+    .badge-warn {
+      color: var(--warn-fg);
+      background: var(--warn-bg);
+      border-color: var(--warn-line);
+    }
+
+    .badge-err {
+      color: var(--err-fg);
+      background: var(--err-bg);
+      border-color: var(--err-line);
+    }
+
+    .badge-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    /* KPI Strip & Cards */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 16px;
+      margin-bottom: 28px;
+    }
+
+    .kpi-card {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-lg);
+      padding: 18px 20px;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .kpi-label {
+      font-size: 13px;
+      color: var(--ink-muted);
+      margin: 0 0 8px;
+    }
+
+    .kpi-value {
+      font-size: 26px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+      margin: 0;
+    }
+
+    .kpi-sub {
+      margin: 6px 0 0;
+      font-size: 12.5px;
+      color: var(--ink-muted);
+    }
+
+    .card-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-lg);
+      padding: 20px;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+
+    .card-title {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 600;
+    }
+
+    .kv-list {
+      display: grid;
+      gap: 10px;
+      margin: 0;
+    }
+
+    .kv-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 16px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .kv-row:last-child {
+      padding-bottom: 0;
+      border-bottom: 0;
+    }
+
+    .kv-key {
+      color: var(--ink-muted);
+      font-size: 13px;
+    }
+
+    .kv-val {
+      color: var(--ink);
+      font-size: 13.5px;
+      font-weight: 500;
+      text-align: right;
+      min-width: 0;
+      word-break: break-word;
+    }
+
+    /* Filter Bar */
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      gap: 12px;
+      margin-bottom: 16px;
+      padding: 16px;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-lg);
+    }
+
+    .toolbar .field {
+      min-width: 130px;
+    }
+
+    .toolbar .input, .toolbar .select {
+      height: 34px;
+      font-size: 13px;
+    }
+
+    .check-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 34px;
+      padding: 0 4px;
+      font-size: 13px;
+      color: var(--ink-secondary);
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .check-label input {
+      width: 15px;
+      height: 15px;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+
+    .toolbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-left: auto;
+    }
+
+    /* Segmented filter */
+    .segmented {
+      display: inline-flex;
+      padding: 3px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-md);
+      gap: 2px;
+    }
+
+    .seg-btn {
+      height: 30px;
+      padding: 0 12px;
+      border: 0;
+      border-radius: var(--radius-sm);
+      background: transparent;
+      color: var(--ink-secondary);
+      font-size: 13px;
+      font-weight: 500;
+      transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+    }
+
+    .seg-btn:hover {
+      color: var(--ink);
+    }
+
+    .seg-btn.is-active {
+      background: var(--surface);
+      color: var(--ink);
+      box-shadow: var(--shadow-sm);
+    }
+
+    /* Tables */
+    .table-wrap {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-lg);
+      overflow-x: auto;
+      box-shadow: var(--shadow-sm);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      text-align: left;
+    }
+
+    th {
+      padding: 11px 14px;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--ink-muted);
+      background: var(--surface-subtle);
+      border-bottom: 1px solid var(--line);
+      white-space: nowrap;
+    }
+
+    td {
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--line);
+      vertical-align: top;
+      font-size: 13.5px;
+    }
+
+    tbody tr:last-child td {
+      border-bottom: 0;
+    }
+
+    tbody tr.data-row:hover {
+      background: var(--surface-hover);
+    }
+
+    .cell-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+    }
+
+    .cell-sub {
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+
+    .question-text {
+      max-width: 380px;
+      word-break: break-word;
+    }
+
+    .detail-row td {
+      background: var(--surface-subtle);
+      padding: 14px 16px;
+    }
+
+    .code-block {
+      margin: 6px 0 0;
+      padding: 12px 14px;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      font-family: var(--mono);
+      font-size: 12.5px;
+      line-height: 1.55;
+      white-space: pre-wrap;
+      word-break: break-word;
+      overflow-x: auto;
+    }
+
+    .err-box {
+      margin-top: 10px;
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      background: var(--err-bg);
+      border: 1px solid var(--err-line);
+      color: var(--err-fg);
+      font-size: 12.5px;
+      word-break: break-word;
+    }
+
+    /* Pagination */
+    .pager {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-top: 14px;
+      flex-wrap: wrap;
+    }
+
+    .pager-info {
+      font-size: 13px;
+      color: var(--ink-muted);
+    }
+
+    .pager-btns {
+      display: flex;
+      gap: 8px;
+    }
+
+    /* Schema Accordion */
+    .schema-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 16px 20px;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-lg);
+      margin-bottom: 14px;
+    }
+
+    .fp-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .fp-code {
+      padding: 4px 8px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      word-break: break-all;
+    }
+
+    .schema-search-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+
+    .schema-search {
+      width: 100%;
+      max-width: 340px;
+    }
+
+    .schema-list {
+      display: grid;
+      gap: 10px;
+    }
+
+    details.schema-table {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-lg);
+      overflow: hidden;
+    }
+
+    details.schema-table summary {
+      padding: 13px 16px;
+      cursor: pointer;
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      transition: background-color var(--dur-fast) var(--ease);
+    }
+
+    details.schema-table summary::-webkit-details-marker {
+      display: none;
+    }
+
+    details.schema-table summary:hover {
+      background: var(--surface-hover);
+    }
+
+    .schema-table-title {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+
+    .schema-table-body {
+      border-top: 1px solid var(--line);
+      overflow-x: auto;
+    }
+
+    .readonly-note {
+      margin-top: 14px;
+      font-size: 12.5px;
+      color: var(--ink-muted);
+    }
+
+    /* Empty & Error States */
+    .state-box {
+      padding: 36px 20px;
+      text-align: center;
+      color: var(--ink-muted);
+      font-size: 13.5px;
+    }
+
+    .inline-alert {
+      padding: 12px 14px;
+      border-radius: var(--radius-md);
+      background: var(--err-bg);
+      border: 1px solid var(--err-line);
+      color: var(--err-fg);
+      font-size: 13px;
+      margin-bottom: 16px;
+    }
+
+    /* Toast */
+    .toast {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      z-index: 40;
+      max-width: 380px;
+      padding: 12px 16px;
+      border-radius: var(--radius-md);
+      background: var(--ink);
+      color: var(--accent-fg);
+      font-size: 13px;
+      box-shadow: var(--shadow-md);
+      animation: panelEnter var(--dur-fast) var(--ease) both;
+    }
+
+    .toast.is-err {
+      background: var(--err-fg);
+    }
+
+    /* Confirm Dialog */
+    dialog.confirm-dialog {
+      width: min(440px, calc(100vw - 32px));
+      padding: 24px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-lg);
+      background: var(--surface);
+      color: var(--ink);
+      box-shadow: var(--shadow-md);
+    }
+
+    dialog.confirm-dialog::backdrop {
+      background: rgba(15, 23, 42, 0.35);
+    }
+
+    .dialog-title {
+      margin: 0 0 8px;
+      font-size: 16px;
+      font-weight: 600;
+    }
+
+    .dialog-body {
+      margin: 0 0 14px;
+      font-size: 13.5px;
+      color: var(--ink-secondary);
+    }
+
+    .dialog-preview {
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-subtle);
+      border: 1px solid var(--line);
+      font-size: 13px;
+      margin-bottom: 20px;
+      word-break: break-word;
+    }
+
+    .dialog-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 10px;
+    }
+
+    .icon-sm {
+      width: 15px;
+      height: 15px;
+      flex-shrink: 0;
+    }
+
+    @keyframes panelEnter {
+      from {
+        opacity: 0;
+        transform: translateY(6px);
+      }
+      to {
+        opacity: 1;
+        transform: translateY(0);
+      }
+    }
+
+    @media (max-width: 960px) {
+      .kpi-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      .card-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    @media (max-width: 600px) {
+      .kpi-grid {
+        grid-template-columns: 1fr;
+      }
+      .topbar-inner, .tabbar, .container {
+        padding-left: 16px;
+        padding-right: 16px;
+      }
+      .toolbar-actions {
+        margin-left: 0;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <a href="#main-content" class="skip-link">Ana içeriğe geç</a>
+
+  <!-- Token Gate (zero sensitive data in initial HTML) -->
+  <section id="gate-view" class="gate-wrap" aria-label="Yönetici oturumu">
+    <div class="gate-card">
+      <div class="brand-lockup">
+        <svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+          <rect x="3" y="3" width="18" height="18" rx="4"></rect>
+          <path d="M8 9l4 4 4-4"></path>
+          <path d="M12 13v4"></path>
+        </svg>
+        <span class="brand-name" translate="no">Yuna</span>
+      </div>
+      <h1 class="gate-title">Yönetici kontrol paneli</h1>
+      <p class="gate-desc">Loopback kontrol paneline bağlanmak için <span class="mono" translate="no">ADMIN_TOKEN</span> değerini girin.</p>
+      <form id="token-form" novalidate>
+        <div class="field">
+          <label class="field-label" for="token-input">Yönetici belirteci</label>
+          <input
+            id="token-input"
+            name="admin_token"
+            type="password"
+            class="input mono"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="Bearer token değerini yapıştırın…"
+            required
+          >
+        </div>
+        <div id="gate-error" class="gate-error is-hidden" role="alert" aria-live="polite"></div>
+        <button id="token-submit" type="submit" class="btn btn-primary btn-full">Bağlan</button>
+      </form>
+      <p class="gate-note">Belirteç yalnızca bu tarayıcı sekmesinde <span class="mono" translate="no">sessionStorage</span> içinde tutulur ve sekme kapandığında silinir.</p>
+    </div>
+  </section>
+
+  <!-- Main Console -->
+  <div id="console-view" class="is-hidden">
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="topbar-left">
+          <div class="brand-lockup">
+            <svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+              <rect x="3" y="3" width="18" height="18" rx="4"></rect>
+              <path d="M8 9l4 4 4-4"></path>
+              <path d="M12 13v4"></path>
+            </svg>
+            <span class="brand-name" translate="no">Yuna</span>
+          </div>
+          <span class="brand-sub">Admin Control Plane</span>
+          <span id="global-status-badge" class="badge">Kontrol ediliyor…</span>
+        </div>
+        <div class="topbar-right">
+          <span id="sync-stamp" class="sync-stamp num"></span>
+          <button id="refresh-btn" type="button" class="btn">
+            <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36"></path>
+              <path d="M21 3v6h-6"></path>
+            </svg>
+            <span>Yenile</span>
+          </button>
+          <button id="clear-token-btn" type="button" class="btn">Token Temizle</button>
+        </div>
+      </div>
+
+      <nav class="tabbar" role="tablist" aria-label="Kontrol paneli sekmeleri">
+        <button id="tab-health" type="button" class="tab-btn" role="tab" aria-selected="true" aria-controls="panel-health" data-tab="health">Health</button>
+        <button id="tab-audit" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-audit" data-tab="audit">Audit</button>
+        <button id="tab-published" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-published" data-tab="published">Published Reports</button>
+        <button id="tab-feedback-schema" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-feedback-schema" data-tab="feedback-schema">Feedback &amp; Schema</button>
+      </nav>
+    </header>
+
+    <main id="main-content" class="container">
+      <!-- Tab 1: Health -->
+      <section id="panel-health" class="panel" role="tabpanel" aria-labelledby="tab-health">
+        <div class="section-head">
+          <div>
+            <h1 class="section-title">Sistem sağlığı ve gizlilik politikası</h1>
+            <p class="section-desc">Orchestrator, Slack Socket Mode, PostgreSQL, RAM önbellek ve AI Engine canlı durumu.</p>
+          </div>
+        </div>
+        <div id="health-alert" class="inline-alert is-hidden" role="alert"></div>
+        <div id="health-kpis" class="kpi-grid"></div>
+        <div id="health-cards" class="card-grid"></div>
+      </section>
+
+      <!-- Tab 2: Audit -->
+      <section id="panel-audit" class="panel is-hidden" role="tabpanel" aria-labelledby="tab-audit">
+        <div class="section-head">
+          <div>
+            <h1 class="section-title">Audit ve PII maskeleme akışı</h1>
+            <p class="section-desc">Append-only SQLite denetim kayıtları. Satır verisi saklanmaz, yalnızca metadata ve redakte sorular gösterilir.</p>
+          </div>
+        </div>
+
+        <form id="audit-filter-form" class="toolbar">
+          <div class="field">
+            <label class="field-label" for="f-verdict">Karar</label>
+            <select id="f-verdict" name="verdict" class="select">
+              <option value="">Tümü</option>
+              <option value="approved">approved</option>
+              <option value="rejected">rejected</option>
+              <option value="expired">expired</option>
+            </select>
+          </div>
+          <div class="field">
+            <label class="field-label" for="f-kind">Tür</label>
+            <select id="f-kind" name="kind" class="select">
+              <option value="">Tümü</option>
+              <option value="execution">execution</option>
+              <option value="approval">approval</option>
+            </select>
+          </div>
+          <div class="field">
+            <label class="field-label" for="f-user">Slack kullanıcısı</label>
+            <input id="f-user" name="slack_user" type="text" class="input mono" autocomplete="off" spellcheck="false" placeholder="U0123…">
+          </div>
+          <div class="field">
+            <label class="field-label" for="f-req">Request ID</label>
+            <input id="f-req" name="request_id" type="text" class="input mono" autocomplete="off" spellcheck="false" placeholder="req_…">
+          </div>
+          <div class="field">
+            <label class="field-label" for="f-audit-limit">Sayfa boyutu</label>
+            <select id="f-audit-limit" name="limit" class="select num">
+              <option value="25">25</option>
+              <option value="50" selected>50</option>
+              <option value="100">100</option>
+            </select>
+          </div>
+          <label class="check-label">
+            <input id="f-errors" type="checkbox" name="only_errors">
+            <span>Yalnız hatalar</span>
+          </label>
+          <label class="check-label">
+            <input id="f-pii" type="checkbox" name="only_pii">
+            <span>Yalnız PII maskeli</span>
+          </label>
+          <div class="toolbar-actions">
+            <button type="submit" class="btn btn-primary">Filtrele</button>
+            <button id="audit-reset-btn" type="button" class="btn">Sıfırla</button>
+          </div>
+        </form>
+
+        <div id="audit-alert" class="inline-alert is-hidden" role="alert"></div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Zaman</th>
+                <th>Kullanıcı</th>
+                <th>Soru (redakte)</th>
+                <th>Tür ve karar</th>
+                <th>Satır / Süre</th>
+                <th>PII</th>
+                <th>Detay</th>
+              </tr>
+            </thead>
+            <tbody id="audit-tbody"></tbody>
+          </table>
+        </div>
+        <div class="pager">
+          <span id="audit-pager-info" class="pager-info num"></span>
+          <div class="pager-btns">
+            <button id="audit-prev-btn" type="button" class="btn">Önceki</button>
+            <button id="audit-next-btn" type="button" class="btn">Sonraki</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 3: Published Reports -->
+      <section id="panel-published" class="panel is-hidden" role="tabpanel" aria-labelledby="tab-published">
+        <div class="section-head">
+          <div>
+            <h1 class="section-title">Yayınlanan raporlar</h1>
+            <p class="section-desc">Kanallara paylaşılan raporların thread bağlamı, kullanılan tablolar ve satır sayıları.</p>
+          </div>
+          <div class="field">
+            <label class="field-label" for="f-pub-limit">Sayfa boyutu</label>
+            <select id="f-pub-limit" class="select num">
+              <option value="25">25</option>
+              <option value="50" selected>50</option>
+              <option value="100">100</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="published-alert" class="inline-alert is-hidden" role="alert"></div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Zaman</th>
+                <th>Kanal ve kullanıcı</th>
+                <th>Soru</th>
+                <th>Tablolar</th>
+                <th>Satır</th>
+                <th>Detay</th>
+              </tr>
+            </thead>
+            <tbody id="published-tbody"></tbody>
+          </table>
+        </div>
+        <div class="pager">
+          <span id="published-pager-info" class="pager-info num"></span>
+          <div class="pager-btns">
+            <button id="published-prev-btn" type="button" class="btn">Önceki</button>
+            <button id="published-next-btn" type="button" class="btn">Sonraki</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 4: Feedback & Schema -->
+      <section id="panel-feedback-schema" class="panel is-hidden" role="tabpanel" aria-labelledby="tab-feedback-schema">
+        <div class="section-head">
+          <div>
+            <h1 class="section-title">Öğrenen döngü (Feedback ve Seed)</h1>
+            <p class="section-desc">ChromaDB examples koleksiyonu. Seed kayıtları korumalıdır; zehirli veya bayat feedback örnekleri tek tıkla silinebilir.</p>
+          </div>
+          <div class="segmented" role="group" aria-label="Kaynak filtresi">
+            <button type="button" class="seg-btn is-active" data-origin="all">Tümü</button>
+            <button type="button" class="seg-btn" data-origin="feedback">Feedback</button>
+            <button type="button" class="seg-btn" data-origin="seed">Seed</button>
+          </div>
+        </div>
+
+        <div id="feedback-counts" class="badge-list"></div>
+        <div id="feedback-alert" class="inline-alert is-hidden" role="alert"></div>
+
+        <div class="table-wrap section-gap">
+          <table>
+            <thead>
+              <tr>
+                <th>Örnek ve kaynak</th>
+                <th>Soru ve tablolar</th>
+                <th>Dil / Tarih</th>
+                <th>SQL</th>
+                <th>İşlem</th>
+              </tr>
+            </thead>
+            <tbody id="feedback-tbody"></tbody>
+          </table>
+        </div>
+
+        <div class="section-head section-gap">
+          <div>
+            <h2 class="section-title">Salt-okunur şema ve fingerprint</h2>
+            <p class="section-desc">AI Engine tarafından yüklenen ai şema görünümü kataloğu. Hassas base tablo kolonları bu katmanda yer almaz.</p>
+          </div>
+        </div>
+
+        <div id="schema-alert" class="inline-alert is-hidden" role="alert"></div>
+        <div id="schema-meta" class="schema-meta is-hidden"></div>
+        <div class="schema-search-row">
+          <label class="sr-only" for="schema-search">Tablo veya kolon ara</label>
+          <input id="schema-search" type="search" class="input schema-search" autocomplete="off" spellcheck="false" placeholder="Tablo veya kolon adına göre filtrele…">
+          <span id="schema-match-count" class="pager-info num"></span>
+        </div>
+        <div id="schema-list" class="schema-list"></div>
+        <p class="readonly-note">Salt-okunur görünüm: şema ve indeks yenilemesi yalnızca CLI üzerinden <span class="mono" translate="no">make ingest</span> ile yapılır.</p>
+      </section>
+    </main>
+  </div>
+
+  <!-- Delete Confirmation Dialog -->
+  <dialog id="delete-dialog" class="confirm-dialog" aria-labelledby="delete-dialog-title">
+    <h2 id="delete-dialog-title" class="dialog-title">Feedback örneğini sil</h2>
+    <p class="dialog-body">Bu örnek ChromaDB öğrenen döngü indeksinden kalıcı olarak kaldırılacak. Seed kayıtları etkilenmez.</p>
+    <div id="delete-dialog-preview" class="dialog-preview"></div>
+    <div class="dialog-actions">
+      <button id="delete-cancel-btn" type="button" class="btn">Vazgeç</button>
+      <button id="delete-confirm-btn" type="button" class="btn btn-danger">Örneği sil</button>
+    </div>
+  </dialog>
+
+  <div id="toast" class="toast is-hidden" role="status" aria-live="polite"></div>
+
+  <script nonce="__CSP_NONCE__">
+    (() => {
+      "use strict";
+
+      const TOKEN_KEY = "yuna_admin_token";
+      const VALID_TABS = ["health", "audit", "published", "feedback-schema"];
+
+      const fmtNum = new Intl.NumberFormat("tr-TR");
+      const fmtDate = new Intl.DateTimeFormat("tr-TR", {
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+      });
+
+      const state = {
+        token: "",
+        activeTab: "health",
+        auditOffset: 0,
+        auditLimit: 50,
+        auditTotal: 0,
+        pubOffset: 0,
+        pubLimit: 50,
+        pubTotal: 0,
+        feedbackOrigin: "all",
+        schemaData: null,
+        pendingDelete: null,
+        toastTimer: null,
+      };
+
+      const $ = (id) => document.getElementById(id);
+
+      const gateView = $("gate-view");
+      const consoleView = $("console-view");
+      const tokenForm = $("token-form");
+      const tokenInput = $("token-input");
+      const tokenSubmit = $("token-submit");
+      const gateError = $("gate-error");
+      const globalStatusBadge = $("global-status-badge");
+      const syncStamp = $("sync-stamp");
+      const refreshBtn = $("refresh-btn");
+      const clearTokenBtn = $("clear-token-btn");
+      const toastEl = $("toast");
+      const deleteDialog = $("delete-dialog");
+      const deletePreview = $("delete-dialog-preview");
+      const deleteCancelBtn = $("delete-cancel-btn");
+      const deleteConfirmBtn = $("delete-confirm-btn");
+
+      const tabButtons = Array.from(document.querySelectorAll(".tab-btn"));
+
+      function el(tag, className, text) {
+        const node = document.createElement(tag);
+        if (className) node.className = className;
+        if (text !== undefined && text !== null) node.textContent = String(text);
+        return node;
+      }
+
+      function clearNode(node) {
+        node.replaceChildren();
+      }
+
+      function formatTime(iso) {
+        if (!iso) return "-";
+        const d = new Date(iso);
+        if (Number.isNaN(d.getTime())) return String(iso);
+        return fmtDate.format(d);
+      }
+
+      function formatUptime(sec) {
+        const total = Math.max(0, Number(sec) || 0);
+        const h = Math.floor(total / 3600);
+        const m = Math.floor((total % 3600) / 60);
+        const s = total % 60;
+        if (h > 0) return `${h} sa ${m} dk`;
+        if (m > 0) return `${m} dk ${s} sn`;
+        return `${s} sn`;
+      }
+
+      function showToast(msg, isError) {
+        if (state.toastTimer) clearTimeout(state.toastTimer);
+        toastEl.textContent = msg;
+        toastEl.classList.toggle("is-err", Boolean(isError));
+        toastEl.classList.remove("is-hidden");
+        state.toastTimer = setTimeout(() => {
+          toastEl.classList.add("is-hidden");
+        }, 3600);
+      }
+
+      function setAlert(id, msg) {
+        const box = $(id);
+        if (!msg) {
+          box.textContent = "";
+          box.classList.add("is-hidden");
+          return;
+        }
+        box.textContent = msg;
+        box.classList.remove("is-hidden");
+      }
+
+      function statusBadgeClass(value) {
+        const v = String(value || "").toLowerCase();
+        if (v === "ok" || v === "up" || v === "approved" || v === "done" || v === "true") return "badge badge-ok";
+        if (v === "degraded" || v === "connecting" || v === "expired" || v === "stale" || v === "pending_approval") return "badge badge-warn";
+        if (v === "down" || v === "rejected" || v === "failed" || v === "error") return "badge badge-err";
+        return "badge";
+      }
+
+      function makeBadge(text, variantValue) {
+        return el("span", statusBadgeClass(variantValue !== undefined ? variantValue : text), text);
+      }
+
+      function makeLockIcon() {
+        const ns = "http://www.w3.org/2000/svg";
+        const svg = document.createElementNS(ns, "svg");
+        svg.setAttribute("viewBox", "0 0 24 24");
+        svg.setAttribute("fill", "none");
+        svg.setAttribute("stroke", "currentColor");
+        svg.setAttribute("stroke-width", "1.7");
+        svg.setAttribute("aria-hidden", "true");
+        svg.classList.add("icon-sm");
+        const rect = document.createElementNS(ns, "rect");
+        rect.setAttribute("x", "5");
+        rect.setAttribute("y", "11");
+        rect.setAttribute("width", "14");
+        rect.setAttribute("height", "10");
+        rect.setAttribute("rx", "2");
+        const path = document.createElementNS(ns, "path");
+        path.setAttribute("d", "M8 11V7a4 4 0 0 1 8 0v4");
+        svg.appendChild(rect);
+        svg.appendChild(path);
+        return svg;
+      }
+
+      function resetToGate(errorMessage) {
+        state.token = "";
+        state.schemaData = null;
+        try {
+          sessionStorage.removeItem(TOKEN_KEY);
+        } catch (_err) {
+          // ignore storage errors
+        }
+        consoleView.classList.add("is-hidden");
+        gateView.classList.remove("is-hidden");
+        tokenInput.value = "";
+        if (errorMessage) {
+          gateError.textContent = errorMessage;
+          gateError.classList.remove("is-hidden");
+        } else {
+          gateError.textContent = "";
+          gateError.classList.add("is-hidden");
+        }
+        tokenInput.focus();
+      }
+
+      async function apiFetch(path, options) {
+        const opts = Object.assign({ method: "GET" }, options || {});
+        const headers = new Headers(opts.headers || {});
+        headers.set("Authorization", `Bearer ${state.token}`);
+        headers.set("Accept", "application/json");
+        opts.headers = headers;
+
+        const resp = await fetch(path, opts);
+        let data = null;
+        try {
+          data = await resp.json();
+        } catch (_err) {
+          data = null;
+        }
+
+        if (resp.status === 401) {
+          resetToGate("Oturum belirteci reddedildi (401). Lütfen geçerli ADMIN_TOKEN girin.");
+          const err = new Error("UNAUTHORIZED");
+          err.status = 401;
+          throw err;
+        }
+
+        if (!resp.ok) {
+          const msg = (data && data.error && data.error.message) || `İstek başarısız oldu (HTTP ${resp.status}).`;
+          const err = new Error(msg);
+          err.status = resp.status;
+          err.code = data && data.error ? data.error.code : "";
+          throw err;
+        }
+        return data;
+      }
+
+      function readTabFromHash() {
+        const raw = (window.location.hash || "").replace(/^#/, "");
+        return VALID_TABS.includes(raw) ? raw : "health";
+      }
+
+      function selectTab(tabName, updateHash, skipLoad) {
+        if (!VALID_TABS.includes(tabName)) tabName = "health";
+        state.activeTab = tabName;
+        if (updateHash) {
+          history.replaceState(null, "", `#${tabName}`);
+        }
+        tabButtons.forEach((btn) => {
+          const active = btn.dataset.tab === tabName;
+          btn.setAttribute("aria-selected", active ? "true" : "false");
+          btn.tabIndex = active ? 0 : -1;
+        });
+        VALID_TABS.forEach((t) => {
+          const panel = $(`panel-${t}`);
+          if (panel) panel.classList.toggle("is-hidden", t !== tabName);
+        });
+        if (!skipLoad) {
+          loadActiveTab();
+        }
+      }
+
+      function updateSyncStamp() {
+        syncStamp.textContent = `Son güncelleme: ${fmtDate.format(new Date())}`;
+      }
+
+      /* ---------------- Tab 1: Health ---------------- */
+      function renderHealth(data) {
+        setAlert("health-alert", "");
+        globalStatusBadge.className = statusBadgeClass(data.status);
+        globalStatusBadge.textContent = data.status === "ok" ? "Sağlıklı" : "Kısmi kesinti";
+
+        const summary = data.summary || {};
+        const reqStatus = summary.requests_by_status || {};
+        const verdicts = summary.audit_by_verdict || {};
+
+        const kpiHost = $("health-kpis");
+        clearNode(kpiHost);
+        const kpis = [
+          {
+            label: "Toplam istek",
+            value: fmtNum.format(summary.total_requests || 0),
+            sub: `Tamamlanan: ${fmtNum.format(reqStatus.DONE || 0)} · Bekleyen: ${fmtNum.format(reqStatus.PENDING_APPROVAL || 0)}`,
+          },
+          {
+            label: "Audit kayıtları",
+            value: fmtNum.format(summary.total_audit_entries || 0),
+            sub: `Onay: ${fmtNum.format(verdicts.approved || 0)} · Red: ${fmtNum.format(verdicts.rejected || 0)} · Süre dolumu: ${fmtNum.format(verdicts.expired || 0)}`,
+          },
+          {
+            label: "PII maskeleme",
+            value: fmtNum.format(summary.total_pii_masked || 0),
+            sub: `${fmtNum.format(summary.requests_with_pii || 0)} istekte giriş redaksiyonu`,
+          },
+          {
+            label: "Yayınlanan rapor",
+            value: fmtNum.format(summary.total_published_reports || 0),
+            sub: `Ort. SQL süresi: ${fmtNum.format(Math.round(summary.avg_execution_ms || 0))} ms · Hata: ${fmtNum.format(summary.execution_error_count || 0)}`,
+          },
+        ];
+
+        kpis.forEach((item) => {
+          const card = el("article", "kpi-card");
+          card.appendChild(el("p", "kpi-label", item.label));
+          card.appendChild(el("p", "kpi-value num", item.value));
+          card.appendChild(el("p", "kpi-sub num", item.sub));
+          kpiHost.appendChild(card);
+        });
+
+        const cardsHost = $("health-cards");
+        clearNode(cardsHost);
+
+        function buildKVCard(title, badgeText, badgeState, rows) {
+          const card = el("article", "card");
+          const head = el("div", "card-head");
+          head.appendChild(el("h2", "card-title", title));
+          if (badgeText) head.appendChild(makeBadge(badgeText, badgeState));
+          card.appendChild(head);
+
+          const dl = el("dl", "kv-list");
+          rows.forEach((row) => {
+            const wrap = el("div", "kv-row");
+            wrap.appendChild(el("dt", "kv-key", row.key));
+            const dd = el("dd", "kv-val");
+            if (row.node) {
+              dd.appendChild(row.node);
+            } else {
+              if (row.mono) dd.classList.add("mono");
+              if (row.num) dd.classList.add("num");
+              dd.textContent = row.val;
+            }
+            wrap.appendChild(dd);
+            dl.appendChild(wrap);
+          });
+          card.appendChild(dl);
+          return card;
+        }
+
+        const orch = data.orchestrator || {};
+        cardsHost.appendChild(
+          buildKVCard("Orchestrator", data.status, data.status, [
+            { key: "Çalışma süresi", val: formatUptime(data.uptime_seconds), num: true },
+            { key: "Slack Socket Mode", node: makeBadge(`${orch.slack_state || "disabled"} (${orch.slack_connections || 0} bağlantı)`, orch.slack_state) },
+            { key: "PostgreSQL (ai_readonly)", node: makeBadge(orch.postgres_state || "disabled", orch.postgres_state) },
+            { key: "SQLite şema sürümü", val: `v${summary.schema_version || 0}`, mono: true },
+            { key: "Go çalışma zamanı", val: data.go_version || "-", mono: true },
+          ])
+        );
+
+        const ai = data.ai_engine || {};
+        cardsHost.appendChild(
+          buildKVCard("AI Engine", ai.status || "down", ai.status || "down", [
+            { key: "LLM durumu", node: makeBadge(ai.llm || ai.error || "down", ai.llm || "down") },
+            { key: "LLM modu", val: ai.llm_mode || "-", mono: true },
+            { key: "ChromaDB", node: makeBadge(ai.chroma || "down", ai.chroma || "down") },
+            { key: "Retrieval modu", val: ai.retrieval_mode || "-", mono: true },
+            { key: "Yüklü tablo sayısı", val: fmtNum.format(ai.dump_tables || 0), num: true },
+          ])
+        );
+
+        const policy = data.policy || {};
+        const egressText = policy.llm_egress_allowed ? "İzinli (satır özeti açık)" : "Kapalı (0 byte egress)";
+        const egressState = policy.llm_egress_allowed ? "degraded" : "ok";
+        cardsHost.appendChild(
+          buildKVCard("Zero-Trust ve gizlilik politikası", policy.llm_egress_allowed ? "Demo opt-in" : "Zero-Egress", egressState, [
+            { key: "PII maskeleme modu", val: policy.pii_mask_mode || "-", mono: true },
+            { key: "Orchestrator LLM_MODE", val: policy.llm_mode || "-", mono: true },
+            { key: "ALLOW_EXTERNAL_RESULT_ANALYSIS", val: String(Boolean(policy.allow_external_result_analysis)), mono: true },
+            { key: "Sonuç analizi çıkışı", node: makeBadge(egressText, egressState) },
+            { key: "AI Engine analiz kapısı", val: ai.result_analysis_enabled === undefined ? "-" : String(ai.result_analysis_enabled), mono: true },
+          ])
+        );
+
+        const cache = data.cache || {};
+        cardsHost.appendChild(
+          buildKVCard("RAM sonuç önbelleği", "Yalnız bellek", "neutral", [
+            { key: "Aktif rapor girdisi", val: `${fmtNum.format(cache.active_entries || 0)} / ${fmtNum.format(cache.max_entries || 0)}`, num: true },
+            { key: "Aktif thread_turns kovası", val: fmtNum.format(cache.active_threads || 0), num: true },
+            { key: "Önbellek TTL", val: `${fmtNum.format(Math.round((cache.ttl_seconds || 0) / 60))} dk`, num: true },
+            { key: "Satır tavanı", val: fmtNum.format(cache.max_rows || 0), num: true },
+            { key: "Kalıcılık", val: "Satır verisi SQLite veritabanına yazılmaz" },
+          ])
+        );
+      }
+
+      async function loadHealth() {
+        try {
+          const data = await apiFetch("/admin/v1/health");
+          renderHealth(data);
+          updateSyncStamp();
+        } catch (err) {
+          if (err.status !== 401) {
+            setAlert("health-alert", `Sağlık verisi alınamadı: ${err.message}`);
+          }
+        }
+      }
+
+      /* ---------------- Tab 2: Audit ---------------- */
+      function buildAuditQuery() {
+        const params = new URLSearchParams();
+        params.set("limit", String(state.auditLimit));
+        params.set("offset", String(state.auditOffset));
+        const verdict = $("f-verdict").value.trim();
+        const kind = $("f-kind").value.trim();
+        const user = $("f-user").value.trim();
+        const reqID = $("f-req").value.trim();
+        if (verdict) params.set("verdict", verdict);
+        if (kind) params.set("kind", kind);
+        if (user) params.set("slack_user", user);
+        if (reqID) params.set("request_id", reqID);
+        if ($("f-errors").checked) params.set("only_errors", "true");
+        if ($("f-pii").checked) params.set("only_pii", "true");
+        return params.toString();
+      }
+
+      function renderAudit(data) {
+        setAlert("audit-alert", "");
+        const tbody = $("audit-tbody");
+        clearNode(tbody);
+        const items = data.items || [];
+        state.auditTotal = data.total || 0;
+        state.auditLimit = data.limit || state.auditLimit;
+
+        if (items.length === 0) {
+          const tr = document.createElement("tr");
+          const td = el("td", "state-box", "Seçilen filtrelere uyan denetim kaydı bulunamadı.");
+          td.colSpan = 7;
+          tr.appendChild(td);
+          tbody.appendChild(tr);
+        } else {
+          items.forEach((item) => {
+            const tr = el("tr", "data-row");
+
+            const tdTime = document.createElement("td");
+            const timeStack = el("div", "cell-stack");
+            timeStack.appendChild(el("span", "num", formatTime(item.created_at)));
+            timeStack.appendChild(el("span", "cell-sub mono", item.request_id));
+            tdTime.appendChild(timeStack);
+            tr.appendChild(tdTime);
+
+            const tdUser = document.createElement("td");
+            const userStack = el("div", "cell-stack");
+            userStack.appendChild(el("span", "mono", item.slack_user));
+            const surfaceLabel = item.source_surface === "mention" ? "@Yuna" : "/query";
+            userStack.appendChild(el("span", "cell-sub", `${surfaceLabel} · ${item.actor_role || "member"}`));
+            tdUser.appendChild(userStack);
+            tr.appendChild(tdUser);
+
+            const tdQ = document.createElement("td");
+            tdQ.appendChild(el("div", "question-text", item.question));
+            tr.appendChild(tdQ);
+
+            const tdStatus = document.createElement("td");
+            const badges = el("div", "badge-list");
+            badges.appendChild(makeBadge(item.verdict, item.verdict));
+            badges.appendChild(el("span", "badge", item.kind));
+            if (item.error) badges.appendChild(makeBadge("hata", "error"));
+            tdStatus.appendChild(badges);
+            tr.appendChild(tdStatus);
+
+            const tdMetrics = document.createElement("td");
+            const metricStack = el("div", "cell-stack num");
+            const rowText = item.row_count !== undefined && item.row_count !== null
+              ? `${fmtNum.format(item.row_count)} satır${item.truncated ? " (kırpıldı)" : ""}`
+              : "-";
+            const durText = item.duration_ms !== undefined && item.duration_ms !== null
+              ? `${fmtNum.format(item.duration_ms)} ms`
+              : "-";
+            metricStack.appendChild(el("span", "", rowText));
+            metricStack.appendChild(el("span", "cell-sub", `${durText} · deneme ${item.attempt}`));
+            tdMetrics.appendChild(metricStack);
+            tr.appendChild(tdMetrics);
+
+            const tdPII = document.createElement("td");
+            if ((item.pii_masked_count || 0) > 0) {
+              tdPII.appendChild(makeBadge(`${fmtNum.format(item.pii_masked_count)} maskeli`, "degraded"));
+            } else {
+              tdPII.appendChild(el("span", "cell-sub num", "0"));
+            }
+            tr.appendChild(tdPII);
+
+            const tdAction = document.createElement("td");
+            const toggleBtn = el("button", "btn btn-quiet", "SQL");
+            toggleBtn.type = "button";
+            toggleBtn.setAttribute("aria-expanded", "false");
+            tdAction.appendChild(toggleBtn);
+            tr.appendChild(tdAction);
+
+            const detailTr = el("tr", "detail-row is-hidden");
+            const detailTd = document.createElement("td");
+            detailTd.colSpan = 7;
+            detailTd.appendChild(el("span", "cell-sub mono", `Tool: ${item.tool} · Hash: ${item.args_hash}`));
+            if (item.sql) {
+              detailTd.appendChild(el("pre", "code-block", item.sql));
+            } else {
+              detailTd.appendChild(el("p", "cell-sub", "SQL kaydı bulunmuyor."));
+            }
+            if (item.error) {
+              detailTd.appendChild(el("div", "err-box mono", item.error));
+            }
+            detailTr.appendChild(detailTd);
+
+            toggleBtn.addEventListener("click", () => {
+              const hidden = detailTr.classList.toggle("is-hidden");
+              toggleBtn.setAttribute("aria-expanded", hidden ? "false" : "true");
+              toggleBtn.textContent = hidden ? "SQL" : "Gizle";
+            });
+
+            tbody.appendChild(tr);
+            tbody.appendChild(detailTr);
+          });
+        }
+
+        const start = state.auditTotal === 0 ? 0 : state.auditOffset + 1;
+        const end = Math.min(state.auditOffset + items.length, state.auditTotal);
+        $("audit-pager-info").textContent = `Gösterilen ${fmtNum.format(start)}–${fmtNum.format(end)} / ${fmtNum.format(state.auditTotal)} kayıt`;
+        $("audit-prev-btn").disabled = state.auditOffset <= 0;
+        $("audit-next-btn").disabled = state.auditOffset + items.length >= state.auditTotal;
+      }
+
+      async function loadAudit() {
+        try {
+          const data = await apiFetch(`/admin/v1/audit?${buildAuditQuery()}`);
+          renderAudit(data);
+          updateSyncStamp();
+        } catch (err) {
+          if (err.status !== 401) {
+            setAlert("audit-alert", `Audit kayıtları alınamadı: ${err.message}`);
+          }
+        }
+      }
+
+      /* ---------------- Tab 3: Published Reports ---------------- */
+      function renderPublished(data) {
+        setAlert("published-alert", "");
+        const tbody = $("published-tbody");
+        clearNode(tbody);
+        const items = data.items || [];
+        state.pubTotal = data.total || 0;
+        state.pubLimit = data.limit || state.pubLimit;
+
+        if (items.length === 0) {
+          const tr = document.createElement("tr");
+          const td = el("td", "state-box", "Henüz kanala yayınlanmış rapor bulunmuyor.");
+          td.colSpan = 6;
+          tr.appendChild(td);
+          tbody.appendChild(tr);
+        } else {
+          items.forEach((rep) => {
+            const tr = el("tr", "data-row");
+
+            const tdTime = document.createElement("td");
+            const tsStack = el("div", "cell-stack");
+            tsStack.appendChild(el("span", "num", formatTime(rep.created_at)));
+            tsStack.appendChild(el("span", "cell-sub mono", rep.request_id));
+            tdTime.appendChild(tsStack);
+            tr.appendChild(tdTime);
+
+            const tdChan = document.createElement("td");
+            const chanStack = el("div", "cell-stack");
+            chanStack.appendChild(el("span", "mono", rep.channel_id));
+            chanStack.appendChild(el("span", "cell-sub mono", `${rep.slack_user} · ${rep.actor_role || "member"}`));
+            tdChan.appendChild(chanStack);
+            tr.appendChild(tdChan);
+
+            const tdQ = document.createElement("td");
+            tdQ.appendChild(el("div", "question-text", rep.question));
+            tr.appendChild(tdQ);
+
+            const tdTables = document.createElement("td");
+            const tList = el("div", "badge-list");
+            const tables = rep.tables || [];
+            if (tables.length === 0) {
+              tList.appendChild(el("span", "cell-sub", "-"));
+            } else {
+              tables.forEach((t) => tList.appendChild(el("span", "badge mono", t)));
+            }
+            tdTables.appendChild(tList);
+            tr.appendChild(tdTables);
+
+            const tdRows = document.createElement("td");
+            const rowStack = el("div", "cell-stack num");
+            rowStack.appendChild(el("span", "", `${fmtNum.format(rep.row_count)} satır`));
+            if (rep.truncated) {
+              rowStack.appendChild(makeBadge("kırpıldı", "degraded"));
+            }
+            tdRows.appendChild(rowStack);
+            tr.appendChild(tdRows);
+
+            const tdAct = document.createElement("td");
+            const btn = el("button", "btn btn-quiet", "Detay");
+            btn.type = "button";
+            btn.setAttribute("aria-expanded", "false");
+            tdAct.appendChild(btn);
+            tr.appendChild(tdAct);
+
+            const detailTr = el("tr", "detail-row is-hidden");
+            const detailTd = document.createElement("td");
+            detailTd.colSpan = 6;
+            if (rep.explanation) {
+              detailTd.appendChild(el("div", "cell-sub", `Açıklama: ${rep.explanation}`));
+            }
+            if ((rep.columns || []).length > 0) {
+              detailTd.appendChild(el("div", "cell-sub mono", `Kolonlar: ${rep.columns.join(", ")}`));
+            }
+            detailTd.appendChild(el("pre", "code-block", rep.sql));
+            detailTr.appendChild(detailTd);
+
+            btn.addEventListener("click", () => {
+              const hidden = detailTr.classList.toggle("is-hidden");
+              btn.setAttribute("aria-expanded", hidden ? "false" : "true");
+              btn.textContent = hidden ? "Detay" : "Gizle";
+            });
+
+            tbody.appendChild(tr);
+            tbody.appendChild(detailTr);
+          });
+        }
+
+        const start = state.pubTotal === 0 ? 0 : state.pubOffset + 1;
+        const end = Math.min(state.pubOffset + items.length, state.pubTotal);
+        $("published-pager-info").textContent = `Gösterilen ${fmtNum.format(start)}–${fmtNum.format(end)} / ${fmtNum.format(state.pubTotal)} rapor`;
+        $("published-prev-btn").disabled = state.pubOffset <= 0;
+        $("published-next-btn").disabled = state.pubOffset + items.length >= state.pubTotal;
+      }
+
+      async function loadPublished() {
+        try {
+          const q = new URLSearchParams({
+            limit: String(state.pubLimit),
+            offset: String(state.pubOffset),
+          });
+          const data = await apiFetch(`/admin/v1/published?${q.toString()}`);
+          renderPublished(data);
+          updateSyncStamp();
+        } catch (err) {
+          if (err.status !== 401) {
+            setAlert("published-alert", `Yayınlanan raporlar alınamadı: ${err.message}`);
+          }
+        }
+      }
+
+      /* ---------------- Tab 4: Feedback & Schema ---------------- */
+      function openDeleteConfirm(item) {
+        state.pendingDelete = item;
+        clearNode(deletePreview);
+        deletePreview.appendChild(el("div", "mono", item.example_id));
+        deletePreview.appendChild(el("div", "", item.question || "(soru metni yok)"));
+        deleteDialog.showModal();
+      }
+
+      function closeDeleteConfirm() {
+        state.pendingDelete = null;
+        if (deleteDialog.open) deleteDialog.close();
+      }
+
+      async function confirmDeleteFeedback() {
+        const item = state.pendingDelete;
+        if (!item) return;
+        deleteConfirmBtn.disabled = true;
+        deleteConfirmBtn.textContent = "Siliniyor…";
+        try {
+          await apiFetch(`/admin/v1/feedback/${encodeURIComponent(item.example_id)}`, {
+            method: "DELETE",
+          });
+          closeDeleteConfirm();
+          showToast(`Feedback silindi: ${item.example_id}`, false);
+          await loadFeedback();
+        } catch (err) {
+          closeDeleteConfirm();
+          if (err.status !== 401) {
+            showToast(`Silme başarısız: ${err.message}`, true);
+          }
+        } finally {
+          deleteConfirmBtn.disabled = false;
+          deleteConfirmBtn.textContent = "Örneği sil";
+        }
+      }
+
+      function renderFeedback(data) {
+        setAlert("feedback-alert", "");
+        const countsHost = $("feedback-counts");
+        clearNode(countsHost);
+        const counts = data.counts || {};
+        countsHost.appendChild(el("span", "badge num", `Toplam: ${fmtNum.format(counts.total || 0)}`));
+        countsHost.appendChild(el("span", "badge num", `Seed: ${fmtNum.format(counts.seed || 0)}`));
+        countsHost.appendChild(el("span", "badge badge-ok num", `Feedback: ${fmtNum.format(counts.feedback || 0)}`));
+        if ((counts.stale || 0) > 0) {
+          countsHost.appendChild(el("span", "badge badge-warn num", `Bayat fingerprint: ${fmtNum.format(counts.stale)}`));
+        }
+
+        const tbody = $("feedback-tbody");
+        clearNode(tbody);
+        const items = data.items || [];
+
+        if (items.length === 0) {
+          const tr = document.createElement("tr");
+          const td = el("td", "state-box", "Bu kaynak filtresinde kayıtlı örnek bulunmuyor.");
+          td.colSpan = 5;
+          tr.appendChild(td);
+          tbody.appendChild(tr);
+          return;
+        }
+
+        items.forEach((item) => {
+          const tr = el("tr", "data-row");
+
+          const tdID = document.createElement("td");
+          const idStack = el("div", "cell-stack");
+          idStack.appendChild(el("span", "mono", item.example_id));
+          const badges = el("div", "badge-list");
+          badges.appendChild(makeBadge(item.origin || "unknown", item.origin === "feedback" ? "ok" : "neutral"));
+          if (item.stale_fingerprint) {
+            badges.appendChild(makeBadge("Bayat fingerprint", "stale"));
+          }
+          idStack.appendChild(badges);
+          tdID.appendChild(idStack);
+          tr.appendChild(tdID);
+
+          const tdQ = document.createElement("td");
+          const qStack = el("div", "cell-stack");
+          qStack.appendChild(el("div", "question-text", item.question));
+          if ((item.tables || []).length > 0) {
+            const tBadges = el("div", "badge-list");
+            item.tables.forEach((t) => tBadges.appendChild(el("span", "badge mono", t)));
+            qStack.appendChild(tBadges);
+          }
+          tdQ.appendChild(qStack);
+          tr.appendChild(tdQ);
+
+          const tdMeta = document.createElement("td");
+          const metaStack = el("div", "cell-stack");
+          metaStack.appendChild(el("span", "mono", item.lang || "-"));
+          metaStack.appendChild(el("span", "cell-sub num", formatTime(item.created_at)));
+          tdMeta.appendChild(metaStack);
+          tr.appendChild(tdMeta);
+
+          const tdSQL = document.createElement("td");
+          const sqlBtn = el("button", "btn btn-quiet", "SQL");
+          sqlBtn.type = "button";
+          sqlBtn.setAttribute("aria-expanded", "false");
+          tdSQL.appendChild(sqlBtn);
+          tr.appendChild(tdSQL);
+
+          const tdAct = document.createElement("td");
+          if (item.origin === "feedback") {
+            const delBtn = el("button", "btn btn-danger btn-quiet", "Sil");
+            delBtn.type = "button";
+            delBtn.addEventListener("click", () => openDeleteConfirm(item));
+            tdAct.appendChild(delBtn);
+          } else {
+            const lockBtn = el("button", "btn btn-quiet");
+            lockBtn.type = "button";
+            lockBtn.disabled = true;
+            lockBtn.appendChild(makeLockIcon());
+            lockBtn.appendChild(el("span", "", "Korumalı"));
+            tdAct.appendChild(lockBtn);
+          }
+          tr.appendChild(tdAct);
+
+          const detailTr = el("tr", "detail-row is-hidden");
+          const detailTd = document.createElement("td");
+          detailTd.colSpan = 5;
+          detailTd.appendChild(el("div", "cell-sub mono", `Fingerprint: ${item.schema_fingerprint || "-"} · Request: ${item.request_id || "-"}`));
+          detailTd.appendChild(el("pre", "code-block", item.sql || ""));
+          detailTr.appendChild(detailTd);
+
+          sqlBtn.addEventListener("click", () => {
+            const hidden = detailTr.classList.toggle("is-hidden");
+            sqlBtn.setAttribute("aria-expanded", hidden ? "false" : "true");
+            sqlBtn.textContent = hidden ? "SQL" : "Gizle";
+          });
+
+          tbody.appendChild(tr);
+          tbody.appendChild(detailTr);
+        });
+      }
+
+      async function loadFeedback() {
+        try {
+          const q = new URLSearchParams({ origin: state.feedbackOrigin });
+          const data = await apiFetch(`/admin/v1/feedback?${q.toString()}`);
+          renderFeedback(data);
+        } catch (err) {
+          if (err.status !== 401) {
+            setAlert("feedback-alert", `Feedback listesi alınamadı: ${err.message}`);
+          }
+        }
+      }
+
+      function renderSchemaList() {
+        const listHost = $("schema-list");
+        clearNode(listHost);
+        const data = state.schemaData;
+        if (!data) return;
+
+        const needle = $("schema-search").value.trim().toLowerCase();
+        const tables = data.tables || [];
+        const matched = tables.filter((t) => {
+          if (!needle) return true;
+          if (t.name.toLowerCase().includes(needle)) return true;
+          if ((t.comment || "").toLowerCase().includes(needle)) return true;
+          return (t.columns || []).some((c) => c.name.toLowerCase().includes(needle) || (c.comment || "").toLowerCase().includes(needle));
+        });
+
+        $("schema-match-count").textContent = `${fmtNum.format(matched.length)} / ${fmtNum.format(tables.length)} tablo`;
+
+        if (matched.length === 0) {
+          listHost.appendChild(el("div", "card state-box", "Arama kriterine uyan tablo veya kolon bulunamadı."));
+          return;
+        }
+
+        matched.forEach((table) => {
+          const det = el("details", "schema-table");
+          if (needle) det.open = true;
+
+          const sum = document.createElement("summary");
+          const left = el("div", "schema-table-title");
+          left.appendChild(el("strong", "mono", table.name));
+          if (table.comment) {
+            left.appendChild(el("span", "cell-sub", table.comment));
+          }
+          sum.appendChild(left);
+          sum.appendChild(el("span", "badge num", `${fmtNum.format((table.columns || []).length)} kolon`));
+          det.appendChild(sum);
+
+          const body = el("div", "schema-table-body");
+          const tbl = document.createElement("table");
+          const thead = document.createElement("thead");
+          const headRow = document.createElement("tr");
+          ["Kolon", "Tip", "Kısıt / FK", "Açıklama"].forEach((h) => headRow.appendChild(el("th", "", h)));
+          thead.appendChild(headRow);
+          tbl.appendChild(thead);
+
+          const tb = document.createElement("tbody");
+          (table.columns || []).forEach((col) => {
+            const tr = document.createElement("tr");
+            tr.appendChild(el("td", "mono", col.name));
+            tr.appendChild(el("td", "mono", col.type));
+
+            const tdFlags = document.createElement("td");
+            const flags = el("div", "badge-list");
+            if (col.pk) flags.appendChild(el("span", "badge badge-ok mono", "PK"));
+            if (!col.nullable) flags.appendChild(el("span", "badge mono", "NOT NULL"));
+            if (col.fk) flags.appendChild(el("span", "badge mono", `-> ${col.fk.table}.${col.fk.column}`));
+            tdFlags.appendChild(flags);
+            tr.appendChild(tdFlags);
+
+            tr.appendChild(el("td", "cell-sub", col.comment || ""));
+            tb.appendChild(tr);
+          });
+          tbl.appendChild(tb);
+          body.appendChild(tbl);
+          det.appendChild(body);
+          listHost.appendChild(det);
+        });
+      }
+
+      function renderSchema(data) {
+        setAlert("schema-alert", "");
+        state.schemaData = data;
+        const metaHost = $("schema-meta");
+        clearNode(metaHost);
+        metaHost.classList.remove("is-hidden");
+
+        const fpWrap = el("div", "fp-row");
+        fpWrap.appendChild(el("span", "kv-key", "Fingerprint:"));
+        fpWrap.appendChild(el("span", "fp-code mono", data.fingerprint || "-"));
+        if (data.fingerprint && navigator.clipboard && navigator.clipboard.writeText) {
+          const copyBtn = el("button", "btn btn-quiet", "Kopyala");
+          copyBtn.type = "button";
+          copyBtn.addEventListener("click", async () => {
+            try {
+              await navigator.clipboard.writeText(data.fingerprint);
+              showToast("Schema fingerprint kopyalandı.", false);
+            } catch (_err) {
+              showToast("Pano erişimi başarısız oldu.", true);
+            }
+          });
+          fpWrap.appendChild(copyBtn);
+        }
+        metaHost.appendChild(fpWrap);
+
+        const stats = el("div", "badge-list");
+        const src = data.source || {};
+        stats.appendChild(el("span", "badge mono", `${src.database || "-"}.${src.schema_name || "ai"}`));
+        stats.appendChild(el("span", "badge num", `${fmtNum.format(data.table_count || 0)} tablo`));
+        stats.appendChild(el("span", "badge num", `${fmtNum.format(data.column_count || 0)} kolon`));
+        stats.appendChild(el("span", "badge num", `${fmtNum.format(data.glossary_terms_count || 0)} sözlük terimi`));
+        stats.appendChild(el("span", "badge mono", `mode: ${data.retrieval_mode || "-"}`));
+        metaHost.appendChild(stats);
+
+        renderSchemaList();
+      }
+
+      async function loadSchema() {
+        try {
+          const data = await apiFetch("/admin/v1/schema");
+          renderSchema(data);
+        } catch (err) {
+          if (err.status !== 401) {
+            setAlert("schema-alert", `Şema kataloğu alınamadı: ${err.message}`);
+          }
+        }
+      }
+
+      async function loadActiveTab() {
+        if (!state.token) return;
+        refreshBtn.disabled = true;
+        try {
+          if (state.activeTab === "health") {
+            await loadHealth();
+          } else if (state.activeTab === "audit") {
+            await loadAudit();
+          } else if (state.activeTab === "published") {
+            await loadPublished();
+          } else if (state.activeTab === "feedback-schema") {
+            await Promise.all([loadFeedback(), loadSchema()]);
+            updateSyncStamp();
+          }
+        } finally {
+          refreshBtn.disabled = false;
+        }
+      }
+
+      async function authenticateWithToken(candidate, silentOnFail) {
+        state.token = candidate;
+        tokenSubmit.disabled = true;
+        tokenSubmit.textContent = "Doğrulanıyor…";
+        gateError.classList.add("is-hidden");
+        try {
+          const healthData = await apiFetch("/admin/v1/health");
+          try {
+            sessionStorage.setItem(TOKEN_KEY, candidate);
+          } catch (_err) {
+            // ignore storage restrictions
+          }
+          gateView.classList.add("is-hidden");
+          consoleView.classList.remove("is-hidden");
+          renderHealth(healthData);
+          updateSyncStamp();
+          const initialTab = readTabFromHash();
+          selectTab(initialTab, false, initialTab === "health");
+        } catch (err) {
+          if (err.status !== 401) {
+            state.token = "";
+            if (!silentOnFail) {
+              gateError.textContent = `Bağlantı kurulamadı: ${err.message}`;
+              gateError.classList.remove("is-hidden");
+            }
+          }
+        } finally {
+          tokenSubmit.disabled = false;
+          tokenSubmit.textContent = "Bağlan";
+        }
+      }
+
+      /* ---------------- Event Wiring ---------------- */
+      tokenForm.addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        const raw = tokenInput.value.trim();
+        if (!raw) {
+          gateError.textContent = "Lütfen ADMIN_TOKEN değerini girin.";
+          gateError.classList.remove("is-hidden");
+          tokenInput.focus();
+          return;
+        }
+        authenticateWithToken(raw, false);
+      });
+
+      clearTokenBtn.addEventListener("click", () => {
+        resetToGate("");
+        showToast("Oturum belirteci temizlendi.", false);
+      });
+
+      refreshBtn.addEventListener("click", () => {
+        loadActiveTab();
+      });
+
+      tabButtons.forEach((btn, idx) => {
+        btn.addEventListener("click", () => selectTab(btn.dataset.tab, true));
+        btn.addEventListener("keydown", (ev) => {
+          if (ev.key === "ArrowRight") {
+            ev.preventDefault();
+            const next = tabButtons[(idx + 1) % tabButtons.length];
+            next.focus();
+            selectTab(next.dataset.tab, true);
+          } else if (ev.key === "ArrowLeft") {
+            ev.preventDefault();
+            const prev = tabButtons[(idx - 1 + tabButtons.length) % tabButtons.length];
+            prev.focus();
+            selectTab(prev.dataset.tab, true);
+          }
+        });
+      });
+
+      $("audit-filter-form").addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        state.auditOffset = 0;
+        state.auditLimit = Number($("f-audit-limit").value) || 50;
+        loadAudit();
+      });
+
+      $("audit-reset-btn").addEventListener("click", () => {
+        $("audit-filter-form").reset();
+        $("f-audit-limit").value = "50";
+        state.auditOffset = 0;
+        state.auditLimit = 50;
+        loadAudit();
+      });
+
+      $("audit-prev-btn").addEventListener("click", () => {
+        state.auditOffset = Math.max(0, state.auditOffset - state.auditLimit);
+        loadAudit();
+      });
+
+      $("audit-next-btn").addEventListener("click", () => {
+        if (state.auditOffset + state.auditLimit < state.auditTotal) {
+          state.auditOffset += state.auditLimit;
+          loadAudit();
+        }
+      });
+
+      $("f-pub-limit").addEventListener("change", () => {
+        state.pubLimit = Number($("f-pub-limit").value) || 50;
+        state.pubOffset = 0;
+        loadPublished();
+      });
+
+      $("published-prev-btn").addEventListener("click", () => {
+        state.pubOffset = Math.max(0, state.pubOffset - state.pubLimit);
+        loadPublished();
+      });
+
+      $("published-next-btn").addEventListener("click", () => {
+        if (state.pubOffset + state.pubLimit < state.pubTotal) {
+          state.pubOffset += state.pubLimit;
+          loadPublished();
+        }
+      });
+
+      document.querySelectorAll(".seg-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.feedbackOrigin = btn.dataset.origin || "all";
+          document.querySelectorAll(".seg-btn").forEach((b) => {
+            b.classList.toggle("is-active", b === btn);
+          });
+          loadFeedback();
+        });
+      });
+
+      $("schema-search").addEventListener("input", () => {
+        renderSchemaList();
+      });
+
+      deleteCancelBtn.addEventListener("click", closeDeleteConfirm);
+      deleteConfirmBtn.addEventListener("click", confirmDeleteFeedback);
+      deleteDialog.addEventListener("cancel", (ev) => {
+        ev.preventDefault();
+        closeDeleteConfirm();
+      });
+
+      window.addEventListener("hashchange", () => {
+        if (!state.token) return;
+        const target = readTabFromHash();
+        if (target !== state.activeTab) {
+          selectTab(target, false);
+        }
+      });
+
+      /* ---------------- Boot ---------------- */
+      let saved = "";
+      try {
+        saved = sessionStorage.getItem(TOKEN_KEY) || "";
+      } catch (_err) {
+        saved = "";
+      }
+      if (saved) {
+        authenticateWithToken(saved, true);
+      } else {
+        tokenInput.focus();
+      }
+    })();
+  </script>
+</body>
+</html>

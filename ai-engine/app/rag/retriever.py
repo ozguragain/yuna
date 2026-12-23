@@ -409,17 +409,26 @@ def _shortest_bridge_nodes(
     return []
 
 
-def _close_over(dump: Dump, selected: Sequence[str]) -> dict[str, float]:
+def _close_over(
+    dump: Dump,
+    selected: Sequence[str],
+    *,
+    carry_over: Sequence[str] = (),
+) -> dict[str, float]:
     """Complete selected tables with 2-hop undirected FK bridges and direct FK parents.
 
     Priority tiers:
+     -0.5 -> carried-over tables from prior thread turn (schema carry-over, never evicted)
       0.0 -> seed tables (from RRF + glossary)
       0.5 -> shortest-path undirected FK bridge tables between pairs of seeds (<= 2 intermediate hops)
       1.0 -> direct FK parents (child -> parent) for schema completeness
     """
     known = {t.name for t in dump.tables}
-    seeds = [name for name in dict.fromkeys(selected) if name in known]
-    ranked: dict[str, float] = {name: 0.0 for name in seeds}
+    carried = [name for name in dict.fromkeys(carry_over) if name in known]
+    ranked: dict[str, float] = {name: -0.5 for name in carried}
+    seeds = [name for name in dict.fromkeys([*carried, *selected]) if name in known]
+    for name in seeds:
+        ranked.setdefault(name, 0.0)
 
     graph = _undirected_fk_graph(dump)
     for i, src in enumerate(seeds):
@@ -502,6 +511,8 @@ def retrieve(
     locale: str = "tr",
     chroma_client: ClientAPI | None = None,
     embedder: Callable[[Sequence[str]], list[list[float]]] = embed,
+    lexical_query: str | None = None,
+    carry_over_tables: Sequence[str] = (),
 ) -> Retrieved:
     if mode not in MODES:
         raise ValueError(f"mode: {mode!r}, want one of {MODES}")
@@ -549,7 +560,7 @@ def retrieve(
             distances[table] = float(distance)
 
     lexical_tables = _bm25_table_ranks(
-        question, dump, glossary, include_glossary=with_glossary
+        lexical_query or question, dump, glossary, include_glossary=with_glossary
     )
     fused_tables = _rrf_fuse(dense_tables, lexical_tables)[:DDL_TOP_K]
     rrf_rank = {name: idx for idx, name in enumerate(fused_tables)}
@@ -561,8 +572,11 @@ def retrieve(
         terms, extra_tables, glossary_distances = _glossary_hits(result.get("glossary") or {})
         selected.extend(extra_tables)
 
-    ranked = _close_over(dump, selected)
-    # Preserve seed/bridge/parent tiers; within seeds prefer RRF rank then dense distance.
+    ranked = _close_over(dump, selected, carry_over=carry_over_tables)
+    known = {t.name for t in dump.tables}
+    carried_count = len({t for t in carry_over_tables if t in known})
+    table_cap = max(MAX_TABLES, carried_count + 3) if carried_count else MAX_TABLES
+    # Preserve carried/seed/bridge/parent tiers; within seeds prefer RRF rank then dense distance.
     ordered = sorted(
         ranked,
         key=lambda name: (
@@ -586,7 +600,7 @@ def retrieve(
     min_dist = round(min(all_distances.values()), 4) if all_distances else None
 
     return Retrieved(
-        tables=ordered[:MAX_TABLES],
+        tables=ordered[:table_cap],
         glossary=terms,
         examples=examples,
         distances=all_distances,

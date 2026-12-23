@@ -170,10 +170,17 @@ func TestInteractiveApproveChannelHappyPath(t *testing.T) {
 	if !strings.Contains(string(chanPost.Blocks), `"type":"table"`) || !strings.Contains(string(chanPost.Blocks), "Gömlek") {
 		t.Errorf("channel post missing TableBlock result:\n%s", string(chanPost.Blocks))
 	}
-	// Verify answer-first order in channel post (table before SQL).
+	// Verify Week 9 D-48 clean 3-layer report card: insight section -> table -> context, with no raw SQL block.
 	wire := string(chanPost.Blocks)
-	if strings.Index(wire, `"type":"table"`) > strings.Index(wire, "SELECT p.name") {
-		t.Errorf("expected answer-first order (table before SQL):\n%s", wire)
+	if strings.Contains(wire, "SELECT p.name") {
+		t.Errorf("clean report card must not render raw SQL in body:\n%s", wire)
+	}
+	idxSection := strings.Index(wire, `"type":"section"`)
+	idxTable := strings.Index(wire, `"type":"table"`)
+	idxContext := strings.Index(wire, `"type":"context"`)
+	if idxSection < 0 || idxTable < 0 || idxContext < 0 || !(idxSection < idxTable && idxTable < idxContext) {
+		t.Errorf("expected 3-layer order (section -> table -> context), got indices section=%d table=%d context=%d:\n%s",
+			idxSection, idxTable, idxContext, wire)
 	}
 	if !delResp.DeleteOriginal || delResp.RawBody != `{"delete_original":true}` {
 		t.Errorf("expected sole delete_original after post success, got: %s", delResp.RawBody)
@@ -683,16 +690,18 @@ func TestInteractiveResultTruncationAndInvalidBlocksFallback(t *testing.T) {
 		cols21, rows21 := makeRows(2, 21)
 
 		cases := []struct {
-			name      string
-			res       dbexec.Result
-			wantSub   string
-			wantTable bool
+			name        string
+			res         dbexec.Result
+			wantSub     string
+			wantContext string
+			wantTable   bool
 		}{
 			{
-				name:      "zero rows",
-				res:       dbexec.Result{Columns: []string{"id"}, RowCount: 0, Duration: 5 * time.Millisecond},
-				wantSub:   "0 satır döndürdü",
-				wantTable: false,
+				name:        "zero rows",
+				res:         dbexec.Result{Columns: []string{"id"}, RowCount: 0, Duration: 5 * time.Millisecond},
+				wantSub:     "Bu kriterlere uyan kayıt bulunamadı.",
+				wantContext: "0 satır",
+				wantTable:   false,
 			},
 			{
 				name:      "25 rows display cap",
@@ -750,6 +759,12 @@ func TestInteractiveResultTruncationAndInvalidBlocksFallback(t *testing.T) {
 				wire := string(chanPost.Blocks)
 				if !strings.Contains(wire, tc.wantSub) {
 					t.Errorf("result card missing %q:\n%s", tc.wantSub, wire)
+				}
+				if tc.wantContext != "" {
+					idxCtx := strings.Index(wire, `"type":"context"`)
+					if idxCtx < 0 || !strings.Contains(wire[idxCtx:], tc.wantContext) {
+						t.Errorf("result card context missing %q:\n%s", tc.wantContext, wire)
+					}
 				}
 				if hasTable := strings.Contains(wire, `"type":"table"`); hasTable != tc.wantTable {
 					t.Errorf("hasTable = %v, want %v:\n%s", hasTable, tc.wantTable, wire)

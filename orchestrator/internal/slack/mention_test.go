@@ -7,7 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"github.com/ozguragain/yuna/orchestrator/internal/ai"
+	"github.com/ozguragain/yuna/orchestrator/internal/dbexec"
 	"github.com/ozguragain/yuna/orchestrator/internal/store"
 )
 
@@ -508,4 +511,143 @@ func TestMentionBestEffortReactionsAddRemoveAndSurvive429(t *testing.T) {
 			t.Errorf("429 reaction blocked mention flow for %s (must not retry)", elapsed)
 		}
 	})
+}
+
+func TestMentionThreadHistoryAndExecRetryPreservesRewriteContext(t *testing.T) {
+	f := newFakeSlack(t)
+	c := newTestConn(t, f)
+	st, dbPath := openTestStore(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Seed 2 prior published reports in thread T1 so thread_history has compressed turns + tables.
+	threadTS := "1700000500.000001"
+	seedReport := func(msgTS, q, sql string, tables []string) {
+		r, err := st.Create(ctx, store.NewRequest{
+			SlackUser:     "U1",
+			Question:      q,
+			ChannelID:     "C1",
+			ThreadTS:      threadTS,
+			SourceSurface: store.SourceSurfaceMention,
+		}, time.Now())
+		if err != nil {
+			t.Fatalf("seed Create: %v", err)
+		}
+		if _, err := st.SavePublishedReport(ctx, store.NewPublishedReport{
+			RequestID:    r.ID,
+			ChannelID:    "C1",
+			RootThreadTS: threadTS,
+			MessageTS:    msgTS,
+			SlackUser:    "U1",
+			Question:     q,
+			SQL:          sql,
+			Columns:      []string{"urun_adi", "satilan_adet"},
+			Tables:       tables,
+			RowCount:     5,
+		}, time.Now()); err != nil {
+			t.Fatalf("seed SavePublishedReport: %v", err)
+		}
+	}
+	seedReport(threadTS, "2025 Ocak en çok satan 5 ürün?", "SELECT p.name, SUM(oi.quantity) FROM orders o JOIN order_items oi ON oi.order_id = o.id JOIN products p ON p.id = oi.product_id GROUP BY p.name", []string{"order_items", "orders", "products"})
+	seedReport("1700000505.000001", "peki Şubat için?", "SELECT p.name, SUM(oi.quantity) FROM orders o JOIN order_items oi ON oi.order_id = o.id JOIN products p ON p.id = oi.product_id WHERE o.order_date >= DATE '2025-02-01' GROUP BY p.name", []string{"order_items", "orders", "products"})
+
+	isFollow := true
+	const wantStandalone = "2025 Şubat ayında en çok satan 5 ürünün müşteri şehrine göre satış adedi"
+	men := &stubMentioner{
+		fn: func(_ context.Context, req ai.MentionRequest) (ai.MentionResponse, error) {
+			if req.PreviousAttempt != nil {
+				return ai.MentionResponse{
+					RequestID:       req.RequestID,
+					Intent:          "sql_query",
+					SQL:             "SELECT c.segment, p.name, SUM(oi.quantity) FROM orders o JOIN customers c ON c.id = o.customer_id JOIN order_items oi ON oi.order_id = o.id JOIN products p ON p.id = oi.product_id GROUP BY c.segment, p.name",
+					SQLTables:       []string{"customers", "order_items", "orders", "products"},
+					Explanation:     "Düzeltilmiş kırılım sorgusu.",
+					Rewritten:       true,
+					IsFollowup:      &isFollow,
+					StandaloneQuery: wantStandalone,
+					RewriteKeywords: []string{"müşteri", "şehir", "satış adedi"},
+					Model:           ai.Model{Provider: "fake", Name: "fake"},
+					LatencyMS:       20,
+				}, nil
+			}
+			return ai.MentionResponse{
+				RequestID:       req.RequestID,
+				Intent:          "sql_query",
+				SQL:             "SELECT c.city, p.name, SUM(oi.quantity) FROM orders o JOIN customers c ON c.id = o.customer_id JOIN order_items oi ON oi.order_id = o.id JOIN products p ON p.id = oi.product_id GROUP BY c.city, p.name",
+				SQLTables:       []string{"customers", "order_items", "orders", "products"},
+				Explanation:     "Şehir kırılımı.",
+				Rewritten:       true,
+				IsFollowup:      &isFollow,
+				StandaloneQuery: wantStandalone,
+				RewriteKeywords: []string{"müşteri", "şehir", "satış adedi"},
+				Model:           ai.Model{Provider: "fake", Name: "fake"},
+				LatencyMS:       25,
+			}, nil
+		},
+	}
+
+	// Execute fails once with retryable PG 42703 (undefined column) to trigger retryAfterExecFailure.
+	var execAttempt int
+	exec := &stubExecutor{
+		execFn: func(_ context.Context, a dbexec.Artifact) (dbexec.Result, error) {
+			execAttempt++
+			if execAttempt == 1 {
+				return dbexec.Result{}, &pgconn.PgError{Code: "42703", Message: `column c.city does not exist`}
+			}
+			return dbexec.Result{Columns: []string{"segment", "name", "adet"}, Rows: [][]string{{"Bireysel", "Kulaklık", "12"}}, RowCount: 1}, nil
+		},
+	}
+
+	h := NewHandler(st, fixedGenerator("SELECT 1"), NewSender(f.client()), 30*time.Second)
+	h.SetExecutor(exec, 20*time.Second)
+	h.SetMentioner(men)
+
+	startConn(ctx, c, h.Bind(c))
+	waitFor(t, 2*time.Second, func() bool { return c.Snapshot().Hello == 1 })
+
+	// 1. Follow-up mention in thread -> must carry ThreadHistory (2 turns) + PriorReport.Tables + redact PII before Mention!
+	f.sendAppMention(t, "env_rw_1", 0, "Ev_rw_1", "C1", "U1", "", "1700000510.000001", threadTS, "<@U01BOT123> bunu şehre göre böl (ali@firma.com)")
+	_ = f.nextAck(t, 2*time.Second)
+	_ = f.nextEphemeral(t, 2*time.Second)
+	h.Wait()
+
+	calls := men.snapshot()
+	if len(calls) != 1 {
+		t.Fatalf("initial Mention calls = %d, want 1", len(calls))
+	}
+	if strings.Contains(calls[0].Message, "ali@firma.com") || !strings.Contains(calls[0].Message, "[REDACTED_EMAIL]") {
+		t.Fatalf("PII must be redacted BEFORE Mention/rewriter: got %q", calls[0].Message)
+	}
+	if calls[0].PriorReport == nil || len(calls[0].PriorReport.Tables) != 3 {
+		t.Fatalf("PriorReport.Tables missing: %+v", calls[0].PriorReport)
+	}
+	if len(calls[0].ThreadHistory) != 2 || calls[0].ThreadHistory[0].Question != "2025 Ocak en çok satan 5 ürün?" || calls[0].ThreadHistory[1].Question != "peki Şubat için?" {
+		t.Fatalf("ThreadHistory = %+v, want 2 chronological turns", calls[0].ThreadHistory)
+	}
+
+	// 2. User approves -> Execute fails with 42703 -> retryAfterExecFailure must send preserved RewriteContext + ThreadHistory!
+	allIDs := requestIDs(t, dbPath)
+	reqID := allIDs[len(allIDs)-1]
+	f.sendBlockAction(t, "env_rw_act", 0, "C1", "1700000510.999999", "U1", ActionApproveChannel, reqID)
+	_ = f.nextAck(t, 2*time.Second)
+	_ = f.nextResponse(t, 2*time.Second) // executing
+	_ = f.nextResponse(t, 2*time.Second) // retrying
+	_ = f.nextResponse(t, 2*time.Second) // updated approval card
+	h.Wait()
+
+	calls = men.snapshot()
+	if len(calls) != 2 {
+		t.Fatalf("Mention calls after exec retry = %d, want 2", len(calls))
+	}
+	retryCall := calls[1]
+	if retryCall.PreviousAttempt == nil {
+		t.Fatalf("retry call missing PreviousAttempt")
+	}
+	if retryCall.RewriteContext == nil || !retryCall.RewriteContext.IsFollowup || retryCall.RewriteContext.StandaloneQuery != wantStandalone {
+		t.Fatalf("retryAfterExecFailure lost RewriteContext: %+v", retryCall.RewriteContext)
+	}
+	if len(retryCall.ThreadHistory) != 2 {
+		t.Fatalf("retryAfterExecFailure lost ThreadHistory: %+v", retryCall.ThreadHistory)
+	}
 }

@@ -247,3 +247,116 @@ func TestLoadReadsOSEnv(t *testing.T) {
 		t.Errorf("Health.Addr = %q, want %q", got, want)
 	}
 }
+
+func TestAnalysisConfigAndEgressGate(t *testing.T) {
+	cfg := mustLoad(t, validEnv())
+	if got, want := cfg.Analysis.LLMMode, "self_hosted"; got != want {
+		t.Errorf("LLMMode = %q, want %q", got, want)
+	}
+	if cfg.Analysis.AllowExternalResultAnalysis {
+		t.Error("AllowExternalResultAnalysis default = true, want false")
+	}
+	if !cfg.Analysis.LLMEgressAllowed() {
+		t.Error("self_hosted must allow local result analysis")
+	}
+	if got, want := cfg.Analysis.CacheTTL, defaultResultCacheTTL; got != want {
+		t.Errorf("CacheTTL = %s, want %s", got, want)
+	}
+	if got, want := cfg.Analysis.CacheMaxRows, defaultResultCacheRows; got != want {
+		t.Errorf("CacheMaxRows = %d, want %d", got, want)
+	}
+	if got, want := cfg.Analysis.CacheMaxEntries, defaultResultCacheEntries; got != want {
+		t.Errorf("CacheMaxEntries = %d, want %d", got, want)
+	}
+	if got, want := cfg.Analysis.InlineTimeout, defaultInlineTimeout; got != want {
+		t.Errorf("InlineTimeout = %s, want %s", got, want)
+	}
+
+	// external_api defaults to zero-egress (false).
+	extOff := validEnv()
+	extOff["LLM_MODE"] = "external_api"
+	if mustLoad(t, extOff).Analysis.LLMEgressAllowed() {
+		t.Error("external_api without opt-in must disallow LLM egress")
+	}
+
+	// external_api with explicit opt-in allows demo analysis.
+	extOn := validEnv()
+	extOn["LLM_MODE"] = "external_api"
+	extOn["ALLOW_EXTERNAL_RESULT_ANALYSIS"] = "true"
+	if !mustLoad(t, extOn).Analysis.LLMEgressAllowed() {
+		t.Error("external_api with ALLOW_EXTERNAL_RESULT_ANALYSIS=true must allow egress")
+	}
+
+	badCases := []struct {
+		key, val, want string
+	}{
+		{"LLM_MODE", "openai", "LLM_MODE"},
+		{"ALLOW_EXTERNAL_RESULT_ANALYSIS", "maybe", "expected boolean"},
+		{"RESULT_CACHE_TTL", "10s", "RESULT_CACHE_TTL"},
+		{"RESULT_CACHE_MAX_ROWS", "500", "RESULT_CACHE_MAX_ROWS"},
+		{"RESULT_CACHE_MAX_ENTRIES", "4", "RESULT_CACHE_MAX_ENTRIES"},
+		{"INLINE_ANALYZE_TIMEOUT", "60s", "INLINE_ANALYZE_TIMEOUT"},
+	}
+	for _, tc := range badCases {
+		vals := validEnv()
+		vals[tc.key] = tc.val
+		if msg := mustFail(t, vals); !strings.Contains(msg, tc.want) {
+			t.Errorf("%s=%q: error %q does not contain %q", tc.key, tc.val, msg, tc.want)
+		}
+	}
+}
+
+func TestAdminConfigFailClosedAndValidation(t *testing.T) {
+	// Default: fail-closed (disabled when ADMIN_TOKEN is unset).
+	cfg := mustLoad(t, validEnv())
+	if cfg.Admin.Enabled() {
+		t.Error("Admin.Enabled() = true, want false without ADMIN_TOKEN")
+	}
+	if cfg.Admin.Addr != "" {
+		t.Errorf("Admin.Addr = %q, want empty when disabled", cfg.Admin.Addr)
+	}
+
+	// ADMIN_ADDR without ADMIN_TOKEN must fail fast.
+	addrOnly := validEnv()
+	addrOnly["ADMIN_ADDR"] = "127.0.0.1:8082"
+	if msg := mustFail(t, addrOnly); !strings.Contains(msg, "requires ADMIN_TOKEN") {
+		t.Errorf("ADMIN_ADDR without token: error %q does not mention requires ADMIN_TOKEN", msg)
+	}
+
+	// Short ADMIN_TOKEN must fail fast.
+	shortTok := validEnv()
+	shortTok["ADMIN_TOKEN"] = "too-short"
+	if msg := mustFail(t, shortTok); !strings.Contains(msg, "minimum 16") {
+		t.Errorf("short ADMIN_TOKEN: error %q does not mention minimum 16", msg)
+	}
+
+	// Valid ADMIN_TOKEN defaults ADMIN_ADDR to loopback 127.0.0.1:8082.
+	tokOnly := validEnv()
+	tokOnly["ADMIN_TOKEN"] = strings.Repeat("a", 32)
+	cfgTok := mustLoad(t, tokOnly)
+	if !cfgTok.Admin.Enabled() {
+		t.Error("Admin.Enabled() = false with valid ADMIN_TOKEN")
+	}
+	if got, want := cfgTok.Admin.Addr, defaultAdminAddr; got != want {
+		t.Errorf("Admin.Addr = %q, want %q", got, want)
+	}
+	if printed := fmt.Sprintf("%+v %#v %s", cfgTok, cfgTok, cfgTok.Admin.Token); strings.Contains(printed, strings.Repeat("a", 32)) {
+		t.Errorf("formatted config leaks ADMIN_TOKEN: %s", printed)
+	}
+
+	// Explicit valid ADMIN_ADDR + ADMIN_TOKEN.
+	explicit := validEnv()
+	explicit["ADMIN_TOKEN"] = strings.Repeat("b", 32)
+	explicit["ADMIN_ADDR"] = "0.0.0.0:8082"
+	if got, want := mustLoad(t, explicit).Admin.Addr, "0.0.0.0:8082"; got != want {
+		t.Errorf("Admin.Addr = %q, want %q", got, want)
+	}
+
+	// Invalid ADMIN_ADDR with valid token must fail.
+	badAddr := validEnv()
+	badAddr["ADMIN_TOKEN"] = strings.Repeat("c", 32)
+	badAddr["ADMIN_ADDR"] = "not-a-host-port"
+	if msg := mustFail(t, badAddr); !strings.Contains(msg, "host:port") {
+		t.Errorf("invalid ADMIN_ADDR: error %q does not mention host:port", msg)
+	}
+}

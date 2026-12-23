@@ -3,8 +3,34 @@ name: yuna
 services:
   postgres:
     image: postgres:16-alpine
-    ports:
-      - "127.0.0.1:${PG_HOST_PORT:-5433}:5432"
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_replication_slots=4
+      - -c
+      - max_wal_senders=4
+      - -c
+      - max_slot_wal_keep_size=1GB
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?gerekli}
+      POSTGRES_DB: ${POSTGRES_DB:-company}
+      TZ: Europe/Istanbul
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks:
+      - replication_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 20s
+
+  pg_replica:
+    image: postgres:16-alpine
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?gerekli}
@@ -12,13 +38,41 @@ services:
       AI_READONLY_PASSWORD: ${AI_READONLY_PASSWORD:?gerekli}
       TZ: Europe/Istanbul
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      - pg_replica_data:/var/lib/postgresql/data
+    networks:
+      - replication_net
+      - analytics_net
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
       timeout: 3s
       retries: 20
       start_period: 20s
+
+  replica-init:
+    image: postgres:16-alpine
+    restart: "no"
+    entrypoint: ["/bin/sh", "/sql/replica_init.sh"]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?gerekli}
+      POSTGRES_DB: ${POSTGRES_DB:-company}
+      AI_READONLY_PASSWORD: ${AI_READONLY_PASSWORD:?gerekli}
+      REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:-${AI_READONLY_PASSWORD:?gerekli}}
+      PUBLISHER_HOST: postgres
+      PUBLISHER_DB: ${POSTGRES_DB:-company}
+      SUBSCRIBER_HOST: pg_replica
+      TZ: Europe/Istanbul
+    volumes:
+      - ./infra/postgres:/sql:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      pg_replica:
+        condition: service_healthy
+    networks:
+      - replication_net
+      - analytics_net
 
   chromadb:
     image: chromadb/chroma:1.5.9
@@ -66,6 +120,10 @@ services:
       LLM_THINKING_BUDGET: ${LLM_THINKING_BUDGET:-}
       LLM_THINKING_ON_RETRY: ${LLM_THINKING_ON_RETRY:-true}
       LLM_THINKING_RETRY_BUDGET: ${LLM_THINKING_RETRY_BUDGET:-256}
+      LLM_KEEP_ALIVE: ${LLM_KEEP_ALIVE:-}
+      REWRITER_ENABLED: ${REWRITER_ENABLED:-true}
+      REWRITER_MODEL: ${REWRITER_MODEL:-}
+      REWRITER_TIMEOUT_S: ${REWRITER_TIMEOUT_S:-8}
       FAKE_FIXTURES: ${FAKE_FIXTURES:-}
       DUMP_PATH: /data/schema_dump.json
       RETRIEVAL_MODE: ${RETRIEVAL_MODE:-full}
@@ -73,9 +131,9 @@ services:
       EXAMPLES_MAX_DISTANCE: ${EXAMPLES_MAX_DISTANCE:-0.45}
       FEEDBACK_DEDUP_DISTANCE: ${FEEDBACK_DEDUP_DISTANCE:-0.08}
       MAX_FLAT_TABLES: ${MAX_FLAT_TABLES:-30}
-      REFERENCE_DATE: ${REFERENCE_DATE:-}
       SQL_GUARD_IDENTIFIERS: ${SQL_GUARD_IDENTIFIERS:-enforce}
       ALLOW_VOLATILE_TIME_FUNCS: ${ALLOW_VOLATILE_TIME_FUNCS:-false}
+      ALLOW_EXTERNAL_RESULT_ANALYSIS: ${ALLOW_EXTERNAL_RESULT_ANALYSIS:-false}
       AI_INTERNAL_TOKEN: ${AI_INTERNAL_TOKEN:?gerekli}
       TZ: Europe/Istanbul
     # Fixtures are eval artefacts, not image content: dev-only read-only mount.
@@ -104,10 +162,12 @@ services:
   orchestrator:
     build:
       context: ./orchestrator
+    ports:
+      - "127.0.0.1:${ADMIN_HOST_PORT:-8082}:8082"
     environment:
       AI_ENGINE_URL: http://ai-engine:8000
       AI_INTERNAL_TOKEN: ${AI_INTERNAL_TOKEN:?gerekli}
-      PGHOST: postgres
+      PGHOST: pg_replica
       PGUSER: ai_readonly
       PGPASSWORD: ${AI_READONLY_PASSWORD:?gerekli}
       PGDATABASE: ${POSTGRES_DB:-company}
@@ -119,14 +179,30 @@ services:
       QUERY_TIMEOUT: ${QUERY_TIMEOUT:-20s}
       QUERY_MAX_ROWS: ${QUERY_MAX_ROWS:-100}
       PII_MASK_MODE: ${PII_MASK_MODE:-redact}
+      LLM_MODE: ${LLM_MODE:-self_hosted}
+      ALLOW_EXTERNAL_RESULT_ANALYSIS: ${ALLOW_EXTERNAL_RESULT_ANALYSIS:-false}
+      RESULT_CACHE_TTL: ${RESULT_CACHE_TTL:-30m}
+      RESULT_CACHE_MAX_ROWS: ${RESULT_CACHE_MAX_ROWS:-50}
+      RESULT_CACHE_MAX_ENTRIES: ${RESULT_CACHE_MAX_ENTRIES:-256}
+      INLINE_ANALYZE_TIMEOUT: ${INLINE_ANALYZE_TIMEOUT:-8s}
+      # Admin Control Plane v0.1 (fail-closed: disabled when ADMIN_TOKEN is unset;
+      # binds 0.0.0.0:8082 inside container only when ADMIN_TOKEN is set, while host
+      # publishing remains locked to 127.0.0.1:${ADMIN_HOST_PORT:-8082}:8082).
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+      ADMIN_ADDR: ${ADMIN_TOKEN:+0.0.0.0:8082}
       TZ: Europe/Istanbul
     volumes:
       - orchestrator-state:/var/lib/orchestrator
     depends_on:
       ai-engine:
         condition: service_healthy
-      postgres:
+      pg_replica:
         condition: service_healthy
+      replica-init:
+        condition: service_completed_successfully
+    networks:
+      - default
+      - analytics_net
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8081/healthz >/dev/null"]
       interval: 10s
@@ -138,8 +214,13 @@ services:
 networks:
   chroma-internal:
     internal: true
+  replication_net:
+    internal: true
+  analytics_net:
+    internal: true
 
 volumes:
   pgdata:
+  pg_replica_data:
   chroma-data:
   orchestrator-state:

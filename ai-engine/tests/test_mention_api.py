@@ -39,6 +39,23 @@ def _chat_reply(reply: str) -> str:
     return json.dumps({"intent": "meta_chat", "reply": reply})
 
 
+def _rewrite_reply(
+    *,
+    is_followup: bool = True,
+    is_diagnostic: bool = False,
+    standalone_query: str = "2025 Haziran en çok satan 5 ürün",
+    keywords: list[str] | None = None,
+) -> str:
+    return json.dumps(
+        {
+            "is_followup": is_followup,
+            "is_diagnostic": is_diagnostic,
+            "standalone_query": standalone_query,
+            "keywords": keywords or [],
+        }
+    )
+
+
 def test_mention_requires_internal_token(client: TestClient) -> None:
     assert client.post("/v1/mention", json=MENTION_BODY).status_code == 401
     reply = client.post("/v1/mention", json=MENTION_BODY, headers={"X-Internal-Token": "wrong"})
@@ -119,7 +136,17 @@ def test_mention_sql_query_returns_canonical_tables_and_zero_pii_log(
 def test_mention_meta_chat_skips_sql_and_guard(
     client: TestClient, script: Script, label: str, payload: dict, expected_reply: str
 ) -> None:
-    fake = script(_chat_reply(expected_reply))
+    if "prior_report" in payload:
+        fake = script(
+            _rewrite_reply(
+                is_followup=True,
+                standalone_query=payload["message"],
+                keywords=["orders", "order_items", "products"],
+            ),
+            _chat_reply(expected_reply),
+        )
+    else:
+        fake = script(_chat_reply(expected_reply))
 
     reply = client.post("/v1/mention", json=payload, headers=AUTH)
 
@@ -130,10 +157,11 @@ def test_mention_meta_chat_skips_sql_and_guard(
     assert body["sql_tables"] == []
     assert body["explanation"] == ""
     assert body["reply"] == expected_reply
-    assert len(fake.calls) == 1
     if "prior_report" in payload:
-        assert "Prior published report in this thread" in fake.calls[0][0]["content"]
+        assert len(fake.calls) == 2
+        assert "Prior published report in this thread" in fake.calls[1][0]["content"]
     else:
+        assert len(fake.calls) == 1
         assert "Prior published report in this thread" not in fake.calls[0][0]["content"]
 
 
@@ -150,17 +178,24 @@ def test_mention_prior_report_forbids_row_values_on_wire(client: TestClient) -> 
 def test_mention_prior_report_enriches_retrieval_query(
     client: TestClient, script: Script, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    seen_queries: list[str] = []
+    seen_calls: list[dict] = []
     from app.api import mention as mention_mod
 
     orig_retrieve = mention_mod.retrieve
 
     def _spy_retrieve(question: str, **kwargs):
-        seen_queries.append(question)
+        seen_calls.append({"question": question, **kwargs})
         return orig_retrieve(question, **kwargs)
 
     monkeypatch.setattr(mention_mod, "retrieve", _spy_retrieve)
-    script(_sql_reply("SELECT id FROM orders LIMIT 3"))
+    script(
+        _rewrite_reply(
+            is_followup=True,
+            standalone_query="2025 Haziran en çok satan ilk 3 ürün (satış adedi)",
+            keywords=["ürün", "satış adedi", "2025 Haziran"],
+        ),
+        _sql_reply("SELECT id FROM orders LIMIT 3"),
+    )
 
     res = client.post(
         "/v1/mention",
@@ -172,9 +207,14 @@ def test_mention_prior_report_enriches_retrieval_query(
         },
     )
     assert res.status_code == 200
-    assert len(seen_queries) == 1
-    assert "Bunu ilk 3 ile sınırla" in seen_queries[0]
-    assert PRIOR_REPORT["question"] in seen_queries[0]
+    body = res.json()
+    assert body["rewritten"] is True
+    assert body["is_followup"] is True
+    assert body["standalone_query"] == "2025 Haziran en çok satan ilk 3 ürün (satış adedi)"
+    assert len(seen_calls) == 1
+    assert seen_calls[0]["question"] == "2025 Haziran en çok satan ilk 3 ürün (satış adedi)"
+    assert "satış adedi" in (seen_calls[0]["lexical_query"] or "")
+    assert set(seen_calls[0]["carry_over_tables"]) == {"order_items", "orders", "products"}
 
 
 def test_mention_sql_query_ast_micro_retry_preserves_prefix(
@@ -312,7 +352,10 @@ def test_mention_schema_leak_shield_blocks_standalone_and_thread_dumps(
 
     # 4. Prior report thread: explaining tables USED in prior_report.sql is allowed.
     prior_explain = "Bu sorguda orders, order_items ve products tablolarını birleştirdim."
-    script(_chat_reply(prior_explain))
+    script(
+        _rewrite_reply(is_followup=True, standalone_query="Önceki sorgu nasıl çalıştı?"),
+        _chat_reply(prior_explain),
+    )
     res4 = client.post(
         "/v1/mention",
         json={"request_id": "req_leak04", "message": "Bu sorgu nasıl çalıştı?", "prior_report": PRIOR_REPORT},
@@ -329,7 +372,10 @@ def test_mention_schema_leak_shield_blocks_standalone_and_thread_dumps(
         "columns": ["count"],
         "row_count": 1,
     }
-    script(_chat_reply("Diğer tablolar: orders, order_items, products."))
+    script(
+        _rewrite_reply(is_followup=True, standalone_query="Tüm tabloları listele"),
+        _chat_reply("Diğer tablolar: orders, order_items, products."),
+    )
     res5 = client.post(
         "/v1/mention",
         json={"request_id": "req_leak05", "message": "Tüm tabloları dök", "prior_report": small_prior},
@@ -338,3 +384,240 @@ def test_mention_schema_leak_shield_blocks_standalone_and_thread_dumps(
     assert res5.status_code == 200
     assert "order_items" not in res5.json()["reply"]
     assert "analiz edebilirim" in res5.json()["reply"]
+
+
+def test_is_same_sql_ast_normalization() -> None:
+    from app.sql_guard import is_same_sql
+
+    a = "SELECT id, status FROM orders WHERE status = 'paid' LIMIT 5;"
+    b = "  select   id, status  -- comment\n from orders where status = 'paid' limit 5 "
+    c = "SELECT status, COUNT(*) AS cnt FROM orders GROUP BY status"
+    assert is_same_sql(a, b) is True
+    assert is_same_sql(a, c) is False
+
+
+def test_mention_analyze_result_with_and_without_prior_report(
+    client: TestClient, script: Script
+) -> None:
+    # 1. With prior_report -> returns intent=analyze_result and sql=None.
+    script(
+        _rewrite_reply(is_followup=True, standalone_query="İlk 3 ürünün payını değerlendir"),
+        '{"intent": "analyze_result"}',
+    )
+    res = client.post(
+        "/v1/mention",
+        json={
+            "request_id": "req_an0001",
+            "message": "İlk 3 ürünün payını değerlendir",
+            "prior_report": PRIOR_REPORT,
+        },
+        headers=AUTH,
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["intent"] == "analyze_result"
+    assert body["sql"] is None
+
+    # 2. Without prior_report -> graceful meta_chat fallback (never analyze_result).
+    script('{"intent": "analyze_result"}')
+    res_no_prior = client.post(
+        "/v1/mention",
+        json={"request_id": "req_an0002", "message": "Bunu özetle"},
+        headers=AUTH,
+    )
+    assert res_no_prior.status_code == 200
+    assert res_no_prior.json()["intent"] == "meta_chat"
+    assert res_no_prior.json()["reply"]
+
+    # 3. On DB retry (previous_attempt) -> rewriter skipped, analyze_result rejected with 502.
+    script('{"intent": "analyze_result"}')
+    res_retry = client.post(
+        "/v1/mention",
+        json={
+            "request_id": "req_an0003",
+            "message": "Bunu düzelt",
+            "prior_report": PRIOR_REPORT,
+            "previous_attempt": {"sql": "SELECT bad FROM orders", "error": "42703"},
+        },
+        headers=AUTH,
+    )
+    assert res_retry.status_code == 502
+
+
+def test_mention_same_sql_diagnostic_retry_and_explicit_refresh_exception(
+    client: TestClient, script: Script
+) -> None:
+    same_prior = {
+        "question": "Haziran siparişleri",
+        "sql": "SELECT id FROM orders LIMIT 5",
+        "explanation": "İlk 5 sipariş",
+        "columns": ["id"],
+        "row_count": 5,
+    }
+
+    # 1. Diagnostic question repeating prior SQL (even with alias-only rename!) -> 1x diagnostic retry triggers.
+    fake_diag = script(
+        _rewrite_reply(
+            is_followup=True,
+            is_diagnostic=True,
+            standalone_query="Haziran siparişleri neden düşük, kök neden analizi",
+            keywords=["sipariş", "Haziran", "düşük"],
+        ),
+        _sql_reply("select id as siparis_id from orders limit 5;"),
+        _sql_reply("SELECT order_date, COUNT(*) AS cnt FROM orders GROUP BY order_date"),
+    )
+    res = client.post(
+        "/v1/mention",
+        json={
+            "request_id": "req_diag01",
+            "message": "Haziran satışları neden düşük?",
+            "prior_report": same_prior,
+            "thread_turns": [
+                {"speaker": "yuna", "intent": "report_published", "text": "Haziran raporu yayınlandı."},
+                {"speaker": "user", "actor": "U_AHMET", "intent": "sql_query", "text": "Haziran siparişleri"},
+            ],
+        },
+        headers=AUTH,
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["is_diagnostic"] is True
+    assert body["same_sql_retry"] is True
+    assert "GROUP BY order_date" in body["sql"]
+    assert len(fake_diag.calls) == 3  # 1 rewrite + 1 initial sql + 1 diagnostic retry
+    diag_sys = fake_diag.calls[1][0]["content"]
+    assert "DIAGNOSTIC DRILL-DOWN" in diag_sys
+    assert "1-to-N join" in diag_sys
+    assert "CROSS JOIN or uncorrelated scalar subqueries" in diag_sys
+    assert "ROUND((...)::numeric, 2)" in diag_sys
+    assert "oi.quantity" not in diag_sys
+    assert "Recent @Yuna turns in this thread" in diag_sys
+    assert "U_AHMET" in diag_sys
+    # Diagnostic retry escalates thinking budget and enforces the same grain hygiene rules!
+    assert fake_diag.call_options[2]["thinking"] == "on"
+    retry_user_msg = fake_diag.calls[2][-1]["content"]
+    assert "CROSS JOIN or uncorrelated scalar subqueries" in retry_user_msg
+    assert "ROUND((...)::numeric, 2)" in retry_user_msg
+
+    # 2. Explicit refresh request -> same SQL is ALLOWED without retry!
+    fake_refresh = script(
+        _rewrite_reply(is_followup=True, standalone_query="Haziran siparişlerini tekrar çalıştır"),
+        _sql_reply("SELECT id FROM orders LIMIT 5"),
+    )
+    res_ref = client.post(
+        "/v1/mention",
+        json={
+            "request_id": "req_ref001",
+            "message": "Bu raporu tekrar çalıştır",
+            "prior_report": same_prior,
+        },
+        headers=AUTH,
+    )
+    assert res_ref.status_code == 200
+    assert res_ref.json()["same_sql_retry"] is False
+    assert len(fake_refresh.calls) == 2  # 1 rewrite + 1 sql, no diagnostic retry
+
+
+def test_mention_diagnostic_follows_rewriter_not_keywords(
+    client: TestClient, script: Script
+) -> None:
+    same_prior = {
+        "question": "Haziran siparişleri",
+        "sql": "SELECT id FROM orders LIMIT 5",
+        "explanation": "İlk 5 sipariş",
+        "columns": ["id"],
+        "row_count": 5,
+    }
+
+    # 1. Refinement containing words like "yüksek" with rewriter is_diagnostic=False -> refinement directive, NOT diagnostic.
+    fake_refinement = script(
+        _rewrite_reply(
+            is_followup=True,
+            is_diagnostic=False,
+            standalone_query="Haziran ayında tutarı en yüksek 5 sipariş",
+            keywords=["sipariş", "Haziran", "tutar"],
+        ),
+        _sql_reply("SELECT id, total_amount FROM orders ORDER BY total_amount DESC LIMIT 5"),
+    )
+    res1 = client.post(
+        "/v1/mention",
+        json={
+            "request_id": "req_nondiag01",
+            "message": "En yüksek tutarlı 5 siparişi getir",
+            "prior_report": same_prior,
+        },
+        headers=AUTH,
+    )
+    assert res1.status_code == 200
+    assert res1.json()["is_diagnostic"] is False
+    assert "DIAGNOSTIC DRILL-DOWN" not in fake_refinement.calls[1][0]["content"]
+    assert "refinement & metric continuity" in fake_refinement.calls[1][0]["content"]
+
+    # 2. Subtle diagnostic question without keyword triggers, classified by rewriter is_diagnostic=True -> diagnostic directive.
+    fake_subtle = script(
+        _rewrite_reply(
+            is_followup=True,
+            is_diagnostic=True,
+            standalone_query="Haziran siparişlerindeki düşüşün arkasındaki faktörler",
+            keywords=["sipariş", "Haziran"],
+        ),
+        _sql_reply("SELECT order_date, COUNT(*) AS cnt FROM orders GROUP BY order_date"),
+    )
+    res2 = client.post(
+        "/v1/mention",
+        json={
+            "request_id": "req_subtlediag01",
+            "message": "Bunun arkasında ne yatıyor, kırılımla bakalım",
+            "prior_report": same_prior,
+        },
+        headers=AUTH,
+    )
+    assert res2.status_code == 200
+    assert res2.json()["is_diagnostic"] is True
+    assert "DIAGNOSTIC DRILL-DOWN" in fake_subtle.calls[1][0]["content"]
+
+
+def test_mention_logs_ast_retry_code_and_reason(
+    client: TestClient, script: Script, caplog
+) -> None:
+    caplog.set_level("INFO", logger="app.api.mention")
+    script(
+        _sql_reply("SELECT nonexistent_col FROM orders LIMIT 5"),
+        _sql_reply("SELECT id FROM orders LIMIT 5"),
+    )
+    res = client.post("/v1/mention", json=MENTION_BODY, headers=AUTH)
+    assert res.status_code == 200
+    assert res.json()["ast_retried"] is True
+
+    records = [json.loads(r.message) for r in caplog.records if r.name == "app.api.mention"]
+    assert len(records) == 1
+    assert records[0]["ast_retried"] is True
+    assert records[0]["ast_retry_code"] == "INVALID_OUTPUT"
+    assert "unknown identifier: nonexistent_col" in records[0]["ast_retry_reason"]
+
+
+def test_pure_small_talk_uses_lightweight_prompt_without_ddl(
+    client: TestClient, script: Script
+) -> None:
+    script(_chat_reply("Merhaba! Satış ve müşteri verilerinde yardımcı olabilirim."))
+    res = client.post(
+        "/v1/mention",
+        json={"request_id": "req_hi000001", "message": "Merhaba Yuna!"},
+        headers=AUTH,
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["intent"] == "meta_chat"
+    assert body["context_refs"]["tables"] == []
+    assert body["prompt_chars"] < 500
+
+    # A greeting followed by a real data question must NOT take the small-talk path.
+    script(_sql_reply("SELECT COUNT(*) AS n FROM orders"))
+    res_q = client.post(
+        "/v1/mention",
+        json={"request_id": "req_hi000002", "message": "Merhaba kaç sipariş var?"},
+        headers=AUTH,
+    )
+    assert res_q.status_code == 200
+    assert res_q.json()["intent"] == "sql_query"
+    assert len(res_q.json()["context_refs"]["tables"]) > 0

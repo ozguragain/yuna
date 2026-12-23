@@ -272,3 +272,119 @@ def test_zero_false_positives_on_all_golden_expected_sql():
             assert res.unknown == [], f"{item['id']} flagged unknown: {res.unknown}"
             checked_count += 1
     assert checked_count >= 35
+
+
+def test_redacted_pii_placeholder_in_sql_literal_is_rejected(dump):
+    for bad_sql in (
+        "SELECT COUNT(*) FROM orders o JOIN customers c ON c.id = o.customer_id WHERE c.full_name = '[REDACTED_EMAIL]'",
+        "SELECT id FROM customers WHERE full_name ILIKE '%[REDACTED_TCKN]%'",
+        "SELECT '[REDACTED_PHONE]' AS p",
+    ):
+        with pytest.raises(GuardError) as caught:
+            check_sql(bad_sql, dump=dump, mode="enforce")
+        assert caught.value.code == "INVALID_OUTPUT"
+        assert caught.value.retryable is False
+        assert "REDACTED_PLACEHOLDER_IN_SQL" in caught.value.message
+
+
+@pytest.mark.parametrize(
+    ("sql", "want"),
+    [
+        # 1. Valid 1D DATE_TRUNC with positional GROUP BY + ORDER BY
+        (
+            "SELECT DATE_TRUNC('month', o.order_date) AS ay, SUM(o.total_amount) AS ciro "
+            "FROM orders o GROUP BY 1 ORDER BY 1",
+            True,
+        ),
+        # 2. Valid 1D DATE_TRUNC with alias GROUP BY + ORDER BY DESC
+        (
+            "SELECT DATE_TRUNC('month', o.order_date) AS ay, COUNT(*) AS adet "
+            "FROM orders o GROUP BY ay ORDER BY ay DESC",
+            True,
+        ),
+        # 3. Valid 1D EXTRACT with no ORDER BY
+        (
+            "SELECT EXTRACT(MONTH FROM o.order_date) AS ay, SUM(o.total_amount) AS ciro "
+            "FROM orders o GROUP BY ay",
+            True,
+        ),
+        # 4. Valid 1D direct schema date column
+        (
+            "SELECT o.order_date, COUNT(*) AS siparis_sayisi "
+            "FROM orders o GROUP BY o.order_date ORDER BY o.order_date ASC",
+            True,
+        ),
+        # 5. Top-N entity list (no GROUP BY, ORDER BY metric DESC LIMIT 5) -> False
+        (
+            "SELECT o.id AS siparis_id, o.customer_id AS musteri_id, "
+            "o.total_amount AS toplam_tutar, o.order_date AS siparis_tarihi "
+            "FROM orders o ORDER BY o.total_amount DESC LIMIT 5",
+            False,
+        ),
+        # 6. Grouped by date, but Top-N ordered by metric DESC LIMIT 5 -> False
+        (
+            "SELECT o.order_date, SUM(o.total_amount) AS ciro "
+            "FROM orders o GROUP BY o.order_date ORDER BY ciro DESC LIMIT 5",
+            False,
+        ),
+        # 7. Multi-dimensional GROUP BY (date + customer) -> False
+        (
+            "SELECT DATE_TRUNC('month', o.order_date) AS ay, o.customer_id, SUM(o.total_amount) "
+            "FROM orders o GROUP BY 1, 2 ORDER BY 1",
+            False,
+        ),
+        # 8. Non-date 1D GROUP BY -> False
+        (
+            "SELECT o.customer_id, SUM(o.total_amount) AS ciro "
+            "FROM orders o GROUP BY o.customer_id ORDER BY o.customer_id",
+            False,
+        ),
+    ],
+)
+def test_time_series_eligible_ast_classification(sql: str, want: bool) -> None:
+    dump = load_dump(FIXTURES / "schema_dump.json")
+    checked = check_sql(sql, dump=dump, mode="enforce")
+    assert checked.time_series_eligible is want
+
+
+def test_extract_metric_metadata_sum_mul_orderby_and_non_additive() -> None:
+    # 1. SUM wins over Mul and ORDER BY; AVG / Div / COUNT(DISTINCT) flagged non-additive.
+    c1 = check_sql(
+        "SELECT o.platform, COUNT(DISTINCT o.customer_id) AS uniq_cust, "
+        "AVG(o.total_amount) AS avg_amt, "
+        "SUM(o.total_amount) / NULLIF(COUNT(*), 0) AS ratio_amt, "
+        "SUM(o.total_amount) AS x_total "
+        "FROM orders o GROUP BY o.platform ORDER BY x_total DESC"
+    )
+    assert c1.primary_metric == "x_total"
+    assert set(c1.non_additive_columns) == {"uniq_cust", "avg_amt", "ratio_amt"}
+
+    # 2. CTE-projected multiplication expression (1-hop alias resolution) wins over ORDER BY.
+    c2 = check_sql(
+        "WITH line_cte AS ("
+        "  SELECT oi.order_id, oi.quantity AS q, oi.unit_price AS p, "
+        "         (oi.quantity * oi.unit_price) AS m_val "
+        "  FROM order_items oi"
+        ") "
+        "SELECT o.id, o.total_amount, l.q, l.p, l.m_val "
+        "FROM orders o JOIN line_cte l ON l.order_id = o.id "
+        "ORDER BY o.total_amount DESC, l.m_val DESC"
+    )
+    assert c2.primary_metric == "m_val"
+    assert c2.non_additive_columns == ()
+
+    # 3. Plain SELECT with ORDER BY DESC picks the ordered additive column.
+    c3 = check_sql(
+        "SELECT o.id, o.platform, o.total_amount AS kpi_val "
+        "FROM orders o ORDER BY kpi_val DESC LIMIT 5"
+    )
+    assert c3.primary_metric == "kpi_val"
+    assert c3.non_additive_columns == ()
+
+    # 4. ORDER BY referencing source column (o.total_amount) maps to its SELECT alias.
+    c4 = check_sql(
+        "SELECT o.id AS siparis_id, o.total_amount AS toplam_tutar "
+        "FROM orders o ORDER BY o.total_amount DESC LIMIT 5"
+    )
+    assert c4.primary_metric == "toplam_tutar"
+    assert c4.non_additive_columns == ()

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -29,6 +30,7 @@ func TestFormatCell(t *testing.T) {
 		{"float", 12.5, "12.5"},
 		{"bool", true, "true"},
 		{"time", moment, "2025-06-01T12:30:00Z"},
+		{"midnight date", time.Date(2025, 1, 6, 0, 0, 0, 0, time.UTC), "2025-01-06"},
 		{"numeric", pgtype.Numeric{Int: big.NewInt(12345), Exp: -2, Valid: true}, "123.45"},
 		{"numeric nan", pgtype.Numeric{NaN: true, Valid: true}, "NaN"},
 	}
@@ -38,6 +40,10 @@ func TestFormatCell(t *testing.T) {
 				t.Fatalf("formatCell(%#v) = %q, want %q", c.value, got, c.want)
 			}
 		})
+	}
+
+	if got := formatCellWithOID(moment, pgtype.DateOID, 64, false); got != "2025-06-01" {
+		t.Fatalf("formatCellWithOID(DateOID) = %q, want 2025-06-01", got)
 	}
 }
 
@@ -341,5 +347,74 @@ func TestPreviewDoesNotRunTheQuery(t *testing.T) {
 	// "actual time" only appears with ANALYZE, which would have run the query.
 	if strings.Contains(preview.Plan, "actual time") {
 		t.Fatalf("preview ran the query: %q", preview.Plan)
+	}
+}
+
+func TestConfigurePoolDefaults(t *testing.T) {
+	poolCfg, err := pgxpool.ParseConfig("postgres://ai_readonly:pw@localhost:5432/company")
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	ConfigurePool(poolCfg, 4)
+
+	if poolCfg.MaxConns != 4 {
+		t.Fatalf("MaxConns = %d, want 4", poolCfg.MaxConns)
+	}
+	if poolCfg.MinConns != 1 {
+		t.Fatalf("MinConns = %d, want 1", poolCfg.MinConns)
+	}
+	if poolCfg.MaxConnLifetime != 30*time.Minute {
+		t.Fatalf("MaxConnLifetime = %s, want 30m", poolCfg.MaxConnLifetime)
+	}
+	if poolCfg.MaxConnIdleTime != 10*time.Minute {
+		t.Fatalf("MaxConnIdleTime = %s, want 10m", poolCfg.MaxConnIdleTime)
+	}
+	if poolCfg.HealthCheckPeriod != 1*time.Minute {
+		t.Fatalf("HealthCheckPeriod = %s, want 1m", poolCfg.HealthCheckPeriod)
+	}
+	if poolCfg.ConnConfig.DefaultQueryExecMode != pgx.QueryExecModeExec {
+		t.Fatalf("DefaultQueryExecMode = %v, want QueryExecModeExec", poolCfg.ConnConfig.DefaultQueryExecMode)
+	}
+}
+
+func TestStatementTimeoutSQL(t *testing.T) {
+	if got := statementTimeoutSQL(15 * time.Second); got != "SET LOCAL statement_timeout = 15000" {
+		t.Fatalf("got %q, want SET LOCAL statement_timeout = 15000", got)
+	}
+	if got := statementTimeoutSQL(500 * time.Microsecond); got != "SET LOCAL statement_timeout = 1" {
+		t.Fatalf("sub-ms got %q, want 1ms floor", got)
+	}
+}
+
+func TestExecuteAppliesSetLocalStatementTimeout(t *testing.T) {
+	dsn := os.Getenv("PG_TEST_DSN")
+	if dsn == "" {
+		t.Skip("PG_TEST_DSN is not set")
+	}
+	poolCfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	ConfigurePool(poolCfg, 2)
+	pool, err := pgxpool.NewWithConfig(context.Background(), poolCfg)
+	if err != nil {
+		t.Fatalf("pool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+
+	executor := New(pool, Limits{
+		MaxRows:          5,
+		MaxCellBytes:     256,
+		StatementTimeout: 7 * time.Second,
+	})
+	res, err := executor.Execute(context.Background(), Artifact{
+		Kind: "sql",
+		SQL:  "SHOW statement_timeout",
+	})
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if len(res.Rows) != 1 || len(res.Rows[0]) != 1 || res.Rows[0][0] != "7s" {
+		t.Fatalf("SHOW statement_timeout = %v, want [[7s]]", res.Rows)
 	}
 }

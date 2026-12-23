@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"path/filepath"
 	"runtime"
@@ -11,7 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ozguragain/yuna/orchestrator/internal/admin"
 	"github.com/ozguragain/yuna/orchestrator/internal/config"
+	"github.com/ozguragain/yuna/orchestrator/internal/resultcache"
 	yunaslack "github.com/ozguragain/yuna/orchestrator/internal/slack"
 	"github.com/ozguragain/yuna/orchestrator/internal/store"
 )
@@ -209,7 +212,7 @@ func TestRunMaintenanceSweepsAndPrunes(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		runMaintenance(ctx, st, 10*time.Millisecond, time.Hour, nowFn)
+		runMaintenance(ctx, st, nil, 10*time.Millisecond, time.Hour, nowFn)
 	}()
 
 	deadline := time.Now().Add(2 * time.Second)
@@ -386,4 +389,132 @@ func TestServerRecoversOrphanExecutingOnBoot(t *testing.T) {
 	if len(audits) != 1 || audits[0].Kind != store.AuditKindExecution || audits[0].Err == "" {
 		t.Errorf("audits = %+v, want 1 recovery execution audit with error", audits)
 	}
+}
+
+func TestBuildAdminHandlerWiringSocketless(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	rc := resultcache.New(30*time.Minute, 50, 256)
+	token := "server-wiring-admin-token-01234567"
+	cfg := config.Config{
+		PII: config.PII{Mode: "redact"},
+		Analysis: config.Analysis{
+			LLMMode:                     "external_api",
+			AllowExternalResultAnalysis: false,
+		},
+		Admin: config.Admin{
+			Addr:  "127.0.0.1:8082",
+			Token: config.Secret(token),
+		},
+	}
+
+	h := buildAdminHandler(cfg, st, nil, rc, time.Now(), func(context.Context) admin.OrchestratorHealth {
+		return admin.OrchestratorHealth{SlackState: "disabled", PostgresState: "disabled"}
+	})
+
+	// Unauthenticated /admin/v1/health fails closed with 401.
+	unauth := httptest.NewRecorder()
+	h.ServeHTTP(unauth, httptest.NewRequest(http.MethodGet, "/admin/v1/health", nil))
+	if unauth.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth /admin/v1/health = %d, want 401", unauth.Code)
+	}
+
+	// Authenticated /admin/v1/health returns wired policy and store summary.
+	req := httptest.NewRequest(http.MethodGet, "/admin/v1/health", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("auth /admin/v1/health = %d %s", rec.Code, rec.Body.String())
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	policy, _ := payload["policy"].(map[string]any)
+	if policy["pii_mask_mode"] != "redact" || policy["llm_egress_allowed"] != false {
+		t.Fatalf("policy = %+v", policy)
+	}
+}
+
+func TestServerAdminListenerStartsAndShutsDownCleanly(t *testing.T) {
+	before := runtime.NumGoroutine()
+	aiURL, _ := url.Parse("http://127.0.0.1:8000")
+	token := "listener-admin-token-0123456789ab"
+	cfg := config.Config{
+		Health: config.Health{Addr: "127.0.0.1:0"},
+		Store:  config.Store{Path: filepath.Join(t.TempDir(), "state.db")},
+		AI: config.AI{
+			BaseURL: aiURL,
+			Token:   config.Secret("0123456789abcdef"),
+			Timeout: 5 * time.Second,
+		},
+		Admin: config.Admin{
+			Addr:  "127.0.0.1:0",
+			Token: config.Secret(token),
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	healthReady := make(chan string, 1)
+	adminReady := make(chan string, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- runWithReady(ctx, cfg, healthReady, adminReady)
+	}()
+
+	var adminAddr string
+	select {
+	case <-healthReady:
+	case err := <-done:
+		t.Fatalf("runWithReady exited early: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("health server did not start within 2s")
+	}
+	select {
+	case adminAddr = <-adminReady:
+	case err := <-done:
+		t.Fatalf("runWithReady exited early: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("admin server did not start within 2s")
+	}
+
+	client := &http.Client{
+		Transport: &http.Transport{DisableKeepAlives: true},
+		Timeout:   2 * time.Second,
+	}
+	resp, err := client.Get("http://" + adminAddr + "/admin")
+	if err != nil {
+		t.Fatalf("GET /admin: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /admin = %d, want 200", resp.StatusCode)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("runWithReady returned %v on cancel, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("runWithReady did not shut down within 2s")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if runtime.NumGoroutine() <= before+2 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Errorf("goroutines = %d, want <= %d", runtime.NumGoroutine(), before+2)
 }

@@ -258,3 +258,124 @@ func TestMentionDecodesMetaChatAndErrors(t *testing.T) {
 		t.Fatalf("want INVALID_OUTPUT, got %v", err)
 	}
 }
+
+type recorderRoundTripper struct {
+	handler http.HandlerFunc
+}
+
+func (rt recorderRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	rec := httptest.NewRecorder()
+	rt.handler(rec, req)
+	return rec.Result(), nil
+}
+
+// newRecorderClient builds a Client backed by httptest.NewRecorder() without binding sockets.
+func newRecorderClient(t *testing.T, handler http.HandlerFunc) *Client {
+	t.Helper()
+	base, err := url.Parse("http://ai-engine.test:8000")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	c := New(config.AI{BaseURL: base, Token: config.Secret("tester"), Timeout: 2 * time.Second})
+	c.http = &http.Client{Transport: recorderRoundTripper{handler: handler}}
+	return c
+}
+
+func TestHealthDecodesStatus(t *testing.T) {
+	client := newRecorderClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/healthz" {
+			t.Errorf("got %s %s", r.Method, r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok","chroma":"up","retrieval_mode":"full","embed_model":"e5","dump_fingerprint":"sha256:abc","dump_tables":14,"llm":"up","llm_mode":"self_hosted","result_analysis_enabled":true}`))
+	})
+
+	st, err := client.Health(context.Background())
+	if err != nil {
+		t.Fatalf("Health: %v", err)
+	}
+	if st.Status != "ok" || st.DumpTables != 14 || st.DumpFingerprint != "sha256:abc" || !st.ResultAnalysisEnabled {
+		t.Fatalf("HealthStatus = %+v", st)
+	}
+}
+
+func TestListAndDeleteFeedbackAndValidation(t *testing.T) {
+	client := newRecorderClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Internal-Token") != "tester" {
+			t.Errorf("token = %q", r.Header.Get("X-Internal-Token"))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/feedback":
+			if got := r.URL.Query().Get("origin"); got != "feedback" {
+				t.Errorf("origin = %q, want feedback", got)
+			}
+			_, _ = w.Write([]byte(`{"items":[{"example_id":"ex_fb01","origin":"feedback","lang":"tr","question":"q","sql":"SELECT 1","tables":["orders"],"schema_fingerprint":"sha256:abc","request_id":"req_1","created_at":"2026-12-17T00:00:00Z"}],"total":1}`))
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/feedback/ex_fb01":
+			_, _ = w.Write([]byte(`{"deleted":true,"example_id":"ex_fb01"}`))
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/feedback/ex_0001":
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = w.Write([]byte(`{"request_id":"req_000000","error":{"code":"INVALID_REQUEST","message":"seed examples are protected"}}`))
+		case r.Method == http.MethodDelete && r.URL.Path == "/v1/feedback/ex_missing":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"request_id":"req_000000","error":{"code":"NOT_FOUND","message":"not found"}}`))
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	})
+
+	list, err := client.ListFeedback(context.Background(), "feedback")
+	if err != nil {
+		t.Fatalf("ListFeedback: %v", err)
+	}
+	if list.Total != 1 || len(list.Items) != 1 || list.Items[0].ExampleID != "ex_fb01" {
+		t.Fatalf("ListFeedback = %+v", list)
+	}
+
+	if _, err := client.ListFeedback(context.Background(), "invalid"); err == nil {
+		t.Fatal("expected error for invalid origin")
+	}
+
+	del, err := client.DeleteFeedback(context.Background(), "ex_fb01")
+	if err != nil || !del.Deleted || del.ExampleID != "ex_fb01" {
+		t.Fatalf("DeleteFeedback ok = %+v err=%v", del, err)
+	}
+
+	if _, err := client.DeleteFeedback(context.Background(), "ex_0001"); !IsCode(err, "INVALID_REQUEST") {
+		t.Fatalf("seed delete want INVALID_REQUEST, got %v", err)
+	}
+	if _, err := client.DeleteFeedback(context.Background(), "ex_missing"); !IsCode(err, "NOT_FOUND") {
+		t.Fatalf("missing delete want NOT_FOUND, got %v", err)
+	}
+
+	// Path traversal and illegal characters rejected client-side before any HTTP call.
+	for _, bad := range []string{"", "../etc", "a/b", "a?b=1", "ex space", "ex#1"} {
+		if _, err := client.DeleteFeedback(context.Background(), bad); !errors.Is(err, ErrInvalidExampleID) {
+			t.Errorf("DeleteFeedback(%q) err = %v, want ErrInvalidExampleID", bad, err)
+		}
+	}
+}
+
+func TestSchemaDecodesReadOnlyCatalog(t *testing.T) {
+	client := newRecorderClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/schema" {
+			t.Errorf("got %s %s", r.Method, r.URL.Path)
+		}
+		if r.Header.Get("X-Internal-Token") != "tester" {
+			t.Errorf("token = %q", r.Header.Get("X-Internal-Token"))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"version":1,"generated_at":"2026-12-17T00:00:00Z","source":{"database":"company","schema_name":"ai","tool":"postgres.query"},"fingerprint":"sha256:abc","retrieval_mode":"full","table_count":1,"column_count":2,"glossary_terms_count":12,"tables":[{"name":"orders","comment":"Siparişler","columns":[{"name":"id","type":"bigint","nullable":false,"pk":true},{"name":"customer_id","type":"bigint","nullable":false,"fk":{"table":"customers","column":"id"}}]}]}`))
+	})
+
+	sch, err := client.Schema(context.Background())
+	if err != nil {
+		t.Fatalf("Schema: %v", err)
+	}
+	if sch.Fingerprint != "sha256:abc" || sch.TableCount != 1 || sch.ColumnCount != 2 || sch.GlossaryTermsCount != 12 {
+		t.Fatalf("SchemaResponse = %+v", sch)
+	}
+	if len(sch.Tables) != 1 || len(sch.Tables[0].Columns) != 2 || sch.Tables[0].Columns[1].FK == nil || sch.Tables[0].Columns[1].FK.Table != "customers" {
+		t.Fatalf("Schema tables = %+v", sch.Tables)
+	}
+}

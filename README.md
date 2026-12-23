@@ -1,45 +1,128 @@
 # Yuna
 
-Natural-language analytics over a PostgreSQL fixture. A Go orchestrator owns
-execution and approvals; a Python AI engine only generates SQL; PostgreSQL
-keeps the fixture and `ai_readonly` enforces the column boundary.
+Self-hosted, zero-trust natural-language analytics for PostgreSQL and Slack. A
+**Go orchestrator** owns query execution, PII redaction, HITL approvals, and
+result delivery; a **Python AI engine** handles hybrid schema RAG and SQL
+generation without ever touching PostgreSQL; and **PostgreSQL Logical
+Replication** isolates analytics onto a PII-filtered `pg_replica` behind
+`ai_readonly`.
+
+### Highlights
+
+- **8-Layer Zero-Trust Isolation:** Prod `postgres` (`replication_net` only) →
+  column-filtered logical replica (`pg_replica`, 0 PII columns) → `ai_readonly`
+  views (`default_transaction_read_only=on`, `15s` timeout) → AST SQL Guard
+  (`sqlglot`) → Go ingress/egress PII redaction → dual-sided Zero-Egress gate →
+  air-gapped ChromaDB (`internal: true`, non-root, read-only rootfs) →
+  fail-closed loopback Admin Control Plane.
+- **Hybrid Schema RAG:** In-process `fastembed`
+  (`paraphrase-multilingual-MiniLM-L12-v2`) + ChromaDB + BM25 RRF + 2-hop FK
+  graph expansion + business glossary + human-verified feedback learning loop.
+- **Measured on 56-Table Holding DWH (1,000+ Live Queries):** **88.0% EX** with
+  **4.3× fewer prompt tokens** (`1.57K` vs `6.75K` tok/query) on
+  `nvidia/nemotron-3.5-super-vl-120b-a12b`, **68.0% EX (+26 pts vs full schema)**
+  on local `qwen2.5-coder:7b-16k`, and **10/10 Red-Team** prompt-injection
+  defense.
+- **424+ Automated Checks:** 258 Python (`pytest`) + 168 Go (`go test -race`) +
+  35 DB security assertions (`make verify-db`) + 5 logical replication &
+  network-isolation checks (`make replica-verify`).
+
+## Architecture
+
+```mermaid
+flowchart LR
+  Slack["Slack / CLI / Admin UI"] --> Orch["orchestrator (Go)<br/>PII Redact · Cache · Stats · pgxpool"]
+  Orch -- "HTTP /v1/* (default net)" --> AI["ai-engine (FastAPI)<br/>Hybrid RAG · AST Guard · Numeric Guard"]
+  AI -- "chroma-internal (no egress)" --> Chroma["chromadb 1.5.9<br/>ddl · glossary · examples"]
+  AI -- "OpenAI-compat /v1" --> LLM["Local Ollama or External API"]
+  Orch -- "analytics_net (ai_readonly)" --> Rep["pg_replica (PostgreSQL 16)<br/>ai.* views · 0 PII columns"]
+  Prod["postgres (Prod Publisher)"] -- "replication_net (Logical CDC)" --> Rep
+```
+
+## Benchmark Snapshot (56-Table Holding DWH)
+
+Full apples-to-apples 14-table & 56-table two-model results live in
+[eval/matrix_final_presentation.md](eval/matrix_final_presentation.md),
+[docs/final_metrics.md](docs/final_metrics.md), and
+[eval/pareto_56t_comparison.ipynb](eval/pareto_56t_comparison.ipynb).
+
+![56-Table Holding DWH Pareto Efficiency](eval/charts/output.png)
+
+| Strategy (56 Tables) | API 120B EX | API Tok/Q | Local 7B EX | Local Tok/Q |
+| --- | ---: | ---: | ---: | ---: |
+| Full Schema — No Glossary (`flat`) | 82.0% | 5.46K | 42.0% | 4.25K |
+| Static Full Context (`canonical_full`) | **92.0%** | 6.75K *(4.3×)* | 48.0% | 5.55K *(3.6×)* |
+| RAG: Schema + Glossary (`ddl+glossary`) | 84.0% | 1.37K | 56.0% | 1.33K |
+| **Full RAG — Production (`full`)** | **88.0%** | **1.57K** *(1×)* | **68.0%** | **1.53K** *(1×)* |
 
 ## Services
 
-| Service | Image / build | Role |
-| --- | --- | --- |
-| `postgres` | `postgres:16-alpine` | Fixture database; schema and seed are applied by `make db-rebuild` |
-| `chromadb` | `chromadb/chroma:1.5.9` | Schema retrieval store (`ddl`, `glossary`, `examples`) |
-| `ai-engine` | `ai-engine/Dockerfile` (`python:3.12-slim`) | FastAPI service: `/healthz`, `POST /v1/sql/generate`, `POST /v1/mention`, and `GET`/`POST`/`DELETE /v1/feedback` |
-| `orchestrator` | `orchestrator/Dockerfile` | Go service: SQLite store, AI client, read-only PostgreSQL executor (`dbexec`), two-connection Slack Socket Mode HITL handler, and `/healthz` |
+| Service | Image / build | Networks | Role |
+| --- | --- | --- | --- |
+| `postgres` | `postgres:16-alpine` (`wal_level=logical`) | `replication_net` | Prod publisher (synthetic demo fixture); unreachable from `orchestrator` and `ai-engine` |
+| `pg_replica` | `postgres:16-alpine` | `replication_net`, `analytics_net` | Lean analytics subscriber (`0` PII columns), `ai.*` views, `ai_readonly` role |
+| `replica-init` | `postgres:16-alpine` (one-shot) | `replication_net`, `analytics_net` | Idempotent bootstrapper for schema, seed, publication, subscription, views, and role |
+| `chromadb` | `chromadb/chroma:1.5.9` | `chroma-internal` | Air-gapped vector store (`ddl`, `glossary`, `examples`); non-root, read-only rootfs |
+| `ai-engine` | `ai-engine/Dockerfile` (`python:3.12-slim`) | `default`, `chroma-internal` | FastAPI service (`/healthz`, `/v1/schema`, `/v1/sql/generate`, `/v1/mention`, `/v1/analyze`, `/v1/feedback`) |
+| `orchestrator` | `orchestrator/Dockerfile` | `default`, `analytics_net` | Go service: SQLite store, `pgxpool` executor, PII redaction, stats/cache, Slack Socket Mode, Admin UI |
 
-Only PostgreSQL binds a loopback host port (`127.0.0.1:${PG_HOST_PORT:-5433}:5432`)
-for local inspection. Use `make psql` or `docker compose exec` for the other services.
+No database or vector-store port is published to the host. Only `orchestrator`
+exposes the fail-closed Admin Control Plane on loopback
+(`127.0.0.1:${ADMIN_HOST_PORT:-8082}`) when `ADMIN_TOKEN` is set.
 
 ## Prerequisites
 
 - Docker Engine or Docker Desktop with Compose v2
 - Go 1.26 for local tests and builds (slack-go v0.36 requires it)
-- Python 3.12 plus a virtualenv at `ai-engine/.venv` for `make test` and `make check-dump`
+- Python 3.12 plus a virtualenv at `ai-engine/.venv` for `make test`, `make eval`, and `make check-dump`
 
-## Setup
+## Quickstart — Demo / Sandbox Mode (Synthetic Fixture)
+
+The repository ships a deterministic synthetic e-commerce/ERP fixture
+(`infra/postgres/01_schema.sql`, `02_seed.sql`, plus idempotent live-date
+generator `gen_recent_seed.py`) so anyone can boot the full stack, verify all
+security controls, and reproduce the 50-question golden set benchmarks in
+minutes:
 
 ```sh
 cp .env.example .env
-# Edit .env. AI_INTERNAL_TOKEN must be at least 16 characters:
-#   openssl rand -hex 32
+# Edit .env: set strong passwords, AI_INTERNAL_TOKEN (>=16 chars), and LLM config
 python3 -m venv ai-engine/.venv
 ai-engine/.venv/bin/pip install -r ai-engine/requirements.txt
 make up
+make seed-recent
+make ingest
 make verify-db
+make replica-verify
 make test
 ```
 
-`make up` starts all four services. `make verify-db` runs the view and grant
-acceptance checks as `ai_readonly`. `make test` must be run from the repository
-root; it changes into `orchestrator/` because that is where the Go module lives.
-Running `go test ./...` at the repository root fails with a module-prefix error.
-The Python half runs `ai-engine/.venv/bin/pytest`, so the virtualenv must exist.
+`make test` must be run from the repository root; it changes into
+`orchestrator/` for Go tests and invokes `ai-engine/.venv/bin/pytest` for Python
+tests.
+
+## Self-Hosting with Your Own PostgreSQL (BYO-DB)
+
+Yuna's schema ingestion (`make dump-schema` → `make ingest`) is
+**schema-agnostic**—it introspects whatever views are exposed under the `ai`
+schema. To run Yuna against your own PostgreSQL database or read replica:
+
+1. **Create the read-only boundary on your analytics replica** using
+   [infra/postgres/03_ai_views.sql](infra/postgres/03_ai_views.sql) (approved
+   `ai.*` views excluding PII columns) and
+   [infra/postgres/04_ai_role.sql](infra/postgres/04_ai_role.sql) (`ai_readonly`
+   role with `default_transaction_read_only=on` and `statement_timeout=15s`).
+   *(Optionally use `06_publication.sql` / `07_subscription.sql` as a template
+   for column-filtered logical replication.)*
+2. **Point `orchestrator` at your replica** by setting `PGHOST`, `PGDATABASE`,
+   `PGUSER=ai_readonly`, and `AI_READONLY_PASSWORD` (in `.env` or a Compose
+   override) and starting only `chromadb`, `ai-engine`, and `orchestrator`.
+3. **Provide your domain glossary & seed examples** in
+   [data/glossary.yaml](data/glossary.yaml) and
+   [data/seed_examples.yaml](data/seed_examples.yaml).
+4. **Index your live schema:** run `make ingest` to dump your `ai.*` catalog
+   into `data/schema_dump.json` and index tables, glossary, and examples into
+   ChromaDB.
 
 ## Commands
 
@@ -47,10 +130,13 @@ The Python half runs `ai-engine/.venv/bin/pytest`, so the virtualenv must exist.
 | --- | --- |
 | `make up` | Start all services in the background |
 | `make down` | Stop services; named volumes are kept |
-| `make psql` | Open an interactive `psql` session in the Postgres container |
-| `make db-rebuild` | Recreate the Postgres schema and re-apply all four SQL files |
+| `make psql` | Open an interactive `psql` session in the prod `postgres` container |
+| `make psql-replica` | Open an interactive `psql` session in the analytics `pg_replica` container |
+| `make db-rebuild` | Recreate `postgres`, `pg_replica` and `replica-init` volumes/containers from scratch |
+| `make replica-verify` | Verify logical replication sync, live CDC, PII column filtering and network isolation |
 | `make seed` | Re-apply `02_seed.sql` without touching the schema |
-| `make verify-db` | Run the `ai_readonly` view and grant tests |
+| `make seed-recent` | Seed idempotent 365-day live demo data up to today (`gen_recent_seed.py`) |
+| `make verify-db` | Run the `ai_readonly` view and grant tests against `pg_replica` |
 | `make test` | Run `make test-go` then `make test-ai` |
 | `make test-go` | Run `go test ./...` inside `orchestrator/` |
 | `make test-ai` | Run the ai-engine pytest suite from `ai-engine/.venv` |
@@ -59,12 +145,11 @@ The Python half runs `ai-engine/.venv/bin/pytest`, so the virtualenv must exist.
 | `make ask-sql Q="…"` | The Week 2 Python path: SQL only, no execution |
 | `make smoke` | Run the golden questions through `ai-engine` and print a markdown table |
 | `make eval` | Run the 50-question Execution Accuracy & Retrieval Recall@k suite via Go `cmd/ask` (`EXTRA=...`) |
-| `make ingest` | Dump the catalog, then index tables, glossary and examples into chroma |
-| `make holding-up` | Apply the additive 42-table holding DWH overlay (56 tables total) and re-ingest chroma |
-| `make holding-down` | Drop the 42-table holding overlay back to the 14-table base fixture and re-ingest chroma |
+| `make ingest` | Dump the catalog from `pg_replica`, then index tables, glossary and examples into chroma |
+| `make holding-up` | Apply the additive 42-table holding DWH overlay (56 tables total) on `pg_replica` and re-ingest chroma |
+| `make holding-down` | Drop the 42-table holding overlay on `pg_replica` back to 14 tables and re-ingest chroma |
 | `make reset` | Drop every volume and rebuild, then ingest |
-| `make ablation` | Run the four retrieval arms and write `eval/smoke_*.jsonl` and `eval/ask_*.jsonl` |
-| `make dump-schema` | Write `data/schema_dump.json` from the live catalog |
+| `make dump-schema` | Write `data/schema_dump.json` from the live `pg_replica` catalog |
 | `make check-dump` | Check `data/schema_dump.json` against the SQL view files, no database |
 | `make slack-check` | Probe Slack `auth.test` and one Socket Mode connection for 20s |
 | `make slack-smoke` | Post `"yuna: smoke"` to `SLACK_TEST_CHANNEL` (skips when unset) |
@@ -261,7 +346,7 @@ escalate thinking when `LLM_THINKING_ON_RETRY=true` and reject `meta_chat` with
 | `LLM_THINKING_ON_RETRY` | escalate to low-budget thinking (`enable_thinking=true`) on `previous_attempt` retries only, default `true` |
 | `LLM_THINKING_RETRY_BUDGET` | reasoning token cap used during retry escalation, default `256` |
 | `FEEDBACK_DEDUP_DISTANCE` | cosine distance ceiling for near-duplicate deduplication in `POST /v1/feedback`, default `0.08` |
-| `REFERENCE_DATE` | optional `YYYY-MM-DD` anchor for relative date queries (empty uses live `Europe/Istanbul` date; `2025-09-30` for dev/eval) |
+| `LLM_KEEP_ALIVE` | optional Ollama model keep-alive duration (e.g. `30m`, `-1` to keep loaded) |
 | `SQL_GUARD_IDENTIFIERS` | AST identifier gate: `off` \| `log` \| `enforce` (default `enforce`; 1 append-only micro-retry on initial requests, skipped on `previous_attempt` retries, never on security violations) |
 | `ALLOW_VOLATILE_TIME_FUNCS` | policy flag for `CURRENT_DATE`/`NOW()`, default `false` |
 | `PII_MASK_MODE` | Go orchestrator ingress PII redaction (`internal/redact`): `redact` (default) \| `block` \| `off` |
@@ -336,21 +421,40 @@ engine degrades to `canonical_full` (preserving the local glossary,
 `503 RETRIEVAL_UNAVAILABLE` rather than overflowing context. A contradictory or
 stale-fingerprint index fails fast at boot.
 
-### Evaluation
+### Result analysis, auto inline insights & Zero-Egress fallback (`POST /v1/analyze`)
+
+- Every approved query computes deterministic Go statistics (`orchestrator/internal/stats`: sum, mean, median, min/max, pre-computed Top-N percentage shares, period deltas, and OLS trend) and renders a clean 3-layer report card (**1–2 sentence insight headline → `TableBlock` → single gray `context` footer**; raw SQL stays in the HITL approval card and `audit`/`published_reports`).
+- **Dual-sided Zero-Egress gate:** When `LLM_MODE=external_api` and `ALLOW_EXTERNAL_RESULT_ANALYSIS=false` (default), Go makes **0 HTTP calls** to `/v1/analyze` and renders its deterministic local summary (`🔒 Yerel özet`); direct calls to `POST /v1/analyze` fail closed with `403 ANALYSIS_EXTERNAL_DISABLED` (surfaced via `GET /healthz` `result_analysis_enabled`).
+- When enabled (`LLM_MODE=self_hosted` or explicit fixture opt-in `ALLOW_EXTERNAL_RESULT_ANALYSIS=true`), `POST /v1/analyze` runs with a DDL-free `<UNTRUSTED_TABLE_DATA>` prompt (`mode="inline"` `max_tokens=256` within `INLINE_ANALYZE_TIMEOUT=8s`; `mode="deep"` `max_tokens=600`), Slack broadcast mention escaping, and `numeric_guard` (`app/fidelity.py`) verifying numbers against Go stats + visible rows.
+- Published channel/thread results (never ephemeral `"Sadece Bana Göster"` results) are cached in RAM only (`orchestrator/internal/resultcache`, `RESULT_CACHE_TTL=30m`, max `RESULT_CACHE_MAX_ROWS=50`) alongside lightweight `@Yuna`-only `thread_turns` keyed by `(channel_id, thread_ts)`. Unambiguous follow-up summaries take Go's negative-guarded Fast-Path (0 extra `/v1/mention` roundtrips); diagnostic `"why"` mentions use AST `is_same_sql` 1× retry (with an explicit refresh exemption for `"tekrar çalıştır"`/`"yenile"`).
+
+### Admin Control Plane v0.1 (`/admin` & `/admin/v1/*`)
+
+- **Fail-closed & loopback-only:** Disabled by default when `ADMIN_TOKEN` is unset. When configured (`ADMIN_TOKEN`, min 16 chars), `orchestrator` starts a dedicated admin listener (default `127.0.0.1:8082` locally; `0.0.0.0:8082` inside Docker behind host loopback `127.0.0.1:${ADMIN_HOST_PORT:-8082}:8082`) alongside the existing unauthenticated `/healthz` probe.
+- **Security hardening:** Every `/admin/v1/*` route requires `Authorization: Bearer <ADMIN_TOKEN>` (`crypto/subtle.ConstantTimeCompare`; URL query tokens rejected with `401`), rejects non-loopback `Origin` headers with `403 FORBIDDEN_ORIGIN`, and returns `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`. `GET /admin` serves a zero-build, air-gapped `go:embed` console with a fresh per-request CSP nonce (`default-src 'none'; script-src 'nonce-...'; style-src 'nonce-...'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`), `sessionStorage` token gate, `"Token Temizle"` button, and `textContent`-only DOM rendering.
+- **Endpoints & 4-tab console (`Health`, `Audit`, `Published Reports`, `Feedback & Schema`):**
+  - `GET /admin/v1/health`: live Orchestrator (Slack 2× WSS, Postgres, RAM cache counters, active Zero-Egress/PII policy), SQLite KPIs, and degraded-safe `ai-engine` health proxy.
+  - `GET /admin/v1/audit` & `GET /admin/v1/published`: read-only SQLite governance views with hard pagination bounds (default `50`, max `100`) and zero row values.
+  - `GET /admin/v1/feedback` & `DELETE /admin/v1/feedback/{example_id}`: lists `seed`/`feedback` examples with `stale_fingerprint` flags, protects `origin="seed"` (`422`), and logs every delete mutation as tokenless structured JSON to stdout.
+  - `GET /admin/v1/schema` (backed by `ai-engine` `GET /v1/schema`): read-only `ai` view catalog and fingerprint (`make ingest` hot-reload is intentionally out of scope).
+
+### Evaluation & Documentation
 
 `make eval` runs [eval/run_eval.py](eval/run_eval.py) over the 50-question
 [eval/golden_set.yaml](eval/golden_set.yaml) via Go `orchestrator /app/ask`
-(`ai_readonly`, Python never connects to Postgres), reporting Execution Accuracy
-(EX), Retrieval Recall@k, Reject P/R, Retrieval Miss vs LLM SQL Error, and
-cold #1 vs warm 2..N latency and prompt-cache metrics. Use `make holding-up` /
-`make holding-down` to toggle the additive 42-table holding DWH overlay (56
-tables total). Week 5 before/after, prompt-cache, thinking, and 14-vs-56-table
-crossover findings live in [eval/matrix_week5.md](eval/matrix_week5.md); Week 7
-sibling-paraphrase learning loop, live `/v1/feedback` gate, and retry thinking
-escalation measurements (`cmd/ask -retry`) live in
-[eval/matrix_week7.md](eval/matrix_week7.md); Week 8 prompt refactor regression,
-`OUT_OF_SCOPE` calibration, `@Yuna` intent/follow-up matrix, and live feedback
-CRUD verification live in [eval/matrix_week8.md](eval/matrix_week8.md).
+(`ai_readonly` on `pg_replica`, Python never connects to Postgres), resolving
+relative-date golden SQL dynamically against today's live `Europe/Istanbul` date
+(with `make seed-recent` live data). It reports Execution Accuracy (EX),
+Retrieval Recall@k, Reject P/R (counting both `NO_RELEVANT_SCHEMA` and
+`OUT_OF_SCOPE`), Retrieval Miss vs LLM SQL Error, and cold #1 vs warm 2..N
+latency and prompt-cache metrics. Use `make holding-up` / `make holding-down` to
+toggle the additive 42-table holding DWH overlay (56 tables total) on
+`pg_replica`. The final apples-to-apples two-model evaluation matrix
+(`nvidia/nemotron-3.5-super-vl-120b-a12b` vs `qwen2.5-coder:7b-16k`) lives in
+[eval/matrix_final_presentation.md](eval/matrix_final_presentation.md), the
+Pareto accuracy-vs-token notebook in
+[eval/pareto_56t_comparison.ipynb](eval/pareto_56t_comparison.ipynb), and the
+consolidated metrics summary in [docs/final_metrics.md](docs/final_metrics.md).
 
 `make check-dump` fails when `data/schema_dump.json` drifts from the views in
 `infra/postgres/03_ai_views.sql` (pass `--overlay infra/postgres/05_holding_overlay.sql`
@@ -359,8 +463,9 @@ when the holding overlay is active), and needs no database.
 ## Layout
 
 ```
-ai-engine/            FastAPI service: health, SQL generation, prompt and guard
-eval/golden_set.yaml  NL-to-SQL acceptance questions
-infra/postgres/       01 schema, 02 seed, 03 ai views, 04 ai role and grants, verifier
-orchestrator/         Go module: config, dbexec contract, SQLite store and migrations
+ai-engine/            FastAPI service: health, schema, SQL generation, mention, analyze, feedback
+docs/                 Consolidated final metrics summary (final_metrics.md)
+eval/                 Golden set, eval runners, Pareto notebook/charts, and evaluation matrices
+infra/postgres/       Prod schema/seed/publication, lean replica schema/views/role/subscription, verifiers
+orchestrator/         Go module: config, dbexec (pgxpool), SQLite store, stats, resultcache, Slack & Admin Control Plane
 ```

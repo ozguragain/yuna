@@ -12,8 +12,10 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/ozguragain/yuna/orchestrator/internal/config"
+	"github.com/ozguragain/yuna/orchestrator/internal/stats"
 )
 
 // apiErrorMaxBody keeps a chatty upstream from filling the log line.
@@ -45,9 +47,12 @@ type UserContext struct {
 // Response mirrors GenerateResponse in ai-engine/app/schemas.py.
 type Response struct {
 	RequestID         string      `json:"request_id"`
-	SQL               string      `json:"sql"`
-	SQLTables         []string    `json:"sql_tables,omitempty"`
-	Explanation       string      `json:"explanation"`
+	SQL                string      `json:"sql"`
+	SQLTables          []string    `json:"sql_tables,omitempty"`
+	TimeSeriesEligible bool        `json:"time_series_eligible,omitempty"`
+	PrimaryMetric      string      `json:"primary_metric,omitempty"`
+	NonAdditiveColumns []string    `json:"non_additive_columns,omitempty"`
+	Explanation        string      `json:"explanation"`
 	ContextRefs       ContextRefs `json:"context_refs"`
 	RetrievalFallback bool        `json:"retrieval_fallback"`
 	PromptChars       int         `json:"prompt_chars"`
@@ -81,7 +86,32 @@ type PriorReport struct {
 	SQL         string   `json:"sql"`
 	Explanation string   `json:"explanation,omitempty"`
 	Columns     []string `json:"columns,omitempty"`
+	Tables      []string `json:"tables,omitempty"`
 	RowCount    int      `json:"row_count"`
+}
+
+// ThreadSQLTurn mirrors ThreadSQLTurn in ai-engine/app/schemas.py (compressed SQL history).
+type ThreadSQLTurn struct {
+	Question string   `json:"question"`
+	SQL      string   `json:"sql"`
+	Tables   []string `json:"tables,omitempty"`
+}
+
+// RewriteContext mirrors RewriteContext in ai-engine/app/schemas.py so retries
+// preserve pre-retrieval rewriting without an extra rewriter LLM call.
+type RewriteContext struct {
+	IsFollowup      bool     `json:"is_followup"`
+	IsDiagnostic    bool     `json:"is_diagnostic,omitempty"`
+	StandaloneQuery string   `json:"standalone_query"`
+	Keywords        []string `json:"keywords,omitempty"`
+}
+
+// ThreadTurn mirrors ThreadTurn in ai-engine/app/schemas.py (metadata only, no rows).
+type ThreadTurn struct {
+	Speaker string `json:"speaker"`
+	Actor   string `json:"actor,omitempty"`
+	Intent  string `json:"intent,omitempty"`
+	Text    string `json:"text"`
 }
 
 // MentionRequest mirrors MentionRequest in ai-engine/app/schemas.py.
@@ -91,16 +121,22 @@ type MentionRequest struct {
 	UserContext     *UserContext     `json:"user_context,omitempty"`
 	Options         Options          `json:"options,omitempty"`
 	PriorReport     *PriorReport     `json:"prior_report,omitempty"`
+	ThreadHistory   []ThreadSQLTurn  `json:"thread_history,omitempty"`
+	ThreadTurns     []ThreadTurn     `json:"thread_turns,omitempty"`
 	PreviousAttempt *PreviousAttempt `json:"previous_attempt,omitempty"`
+	RewriteContext  *RewriteContext  `json:"rewrite_context,omitempty"`
 }
 
 // MentionResponse mirrors MentionResponse in ai-engine/app/schemas.py.
 type MentionResponse struct {
 	RequestID         string      `json:"request_id"`
 	Intent            string      `json:"intent"`
-	SQL               string      `json:"sql,omitempty"`
-	SQLTables         []string    `json:"sql_tables,omitempty"`
-	Explanation       string      `json:"explanation,omitempty"`
+	SQL                string      `json:"sql,omitempty"`
+	SQLTables          []string    `json:"sql_tables,omitempty"`
+	TimeSeriesEligible bool        `json:"time_series_eligible,omitempty"`
+	PrimaryMetric      string      `json:"primary_metric,omitempty"`
+	NonAdditiveColumns []string    `json:"non_additive_columns,omitempty"`
+	Explanation        string      `json:"explanation,omitempty"`
 	Reply             string      `json:"reply,omitempty"`
 	ContextRefs       ContextRefs `json:"context_refs"`
 	RetrievalFallback bool        `json:"retrieval_fallback"`
@@ -112,10 +148,49 @@ type MentionResponse struct {
 	CachedTokens      *int        `json:"cached_tokens,omitempty"`
 	CacheHitRatio     *float64    `json:"cache_hit_ratio,omitempty"`
 	ASTRetried        bool        `json:"ast_retried,omitempty"`
+	SameSQLRetry      bool        `json:"same_sql_retry,omitempty"`
 	RetryThinking     bool        `json:"retry_thinking,omitempty"`
 	GuardUnknown      int         `json:"guard_unknown,omitempty"`
+	Rewritten         bool        `json:"rewritten,omitempty"`
+	IsFollowup        *bool       `json:"is_followup,omitempty"`
+	IsDiagnostic      bool        `json:"is_diagnostic,omitempty"`
+	RewriteFallback   bool        `json:"rewrite_fallback,omitempty"`
+	StandaloneQuery   string      `json:"standalone_query,omitempty"`
+	RewriteKeywords   []string    `json:"rewrite_keywords,omitempty"`
 	Model             Model       `json:"model"`
 	LatencyMS         int         `json:"latency_ms"`
+}
+
+// AnalyzeRequest mirrors AnalyzeRequest in ai-engine/app/schemas.py.
+type AnalyzeRequest struct {
+	RequestID      string        `json:"request_id"`
+	Mode           string        `json:"mode"` // "inline" or "deep"
+	Question       string        `json:"question"`
+	ReportQuestion string        `json:"report_question"`
+	SQL            string        `json:"sql"`
+	Columns        []string      `json:"columns"`
+	Rows           [][]string    `json:"rows"`
+	RowCount       int           `json:"row_count"`
+	Truncated      bool          `json:"truncated"`
+	Stats          stats.Summary `json:"stats"`
+	UserContext    *UserContext  `json:"user_context,omitempty"`
+}
+
+// AnalyzeResponse mirrors AnalyzeResponse in ai-engine/app/schemas.py.
+type AnalyzeResponse struct {
+	RequestID         string   `json:"request_id"`
+	Mode              string   `json:"mode"`
+	Summary           string   `json:"summary"`
+	Highlights        []string `json:"highlights,omitempty"`
+	Caveats           []string `json:"caveats,omitempty"`
+	FidelityOK        bool     `json:"fidelity_ok"`
+	FallbackRequired  bool     `json:"fallback_required,omitempty"`
+	UngroundedNumbers []string `json:"ungrounded_numbers,omitempty"`
+	PromptTokens      *int     `json:"prompt_tokens,omitempty"`
+	CachedTokens      *int     `json:"cached_tokens,omitempty"`
+	CacheHitRatio     *float64 `json:"cache_hit_ratio,omitempty"`
+	Model             Model    `json:"model"`
+	LatencyMS         int      `json:"latency_ms"`
 }
 
 // Execution carries counts only; row values never cross the Go -> Python seam.
@@ -139,6 +214,109 @@ type FeedbackRequest struct {
 type FeedbackResponse struct {
 	Stored    bool   `json:"stored"`
 	ExampleID string `json:"example_id,omitempty"`
+}
+
+// HealthStatus mirrors HealthResponse in ai-engine/app/schemas.py.
+type HealthStatus struct {
+	Status                string `json:"status"`
+	Chroma                string `json:"chroma"`
+	RetrievalMode         string `json:"retrieval_mode"`
+	EmbedModel            string `json:"embed_model"`
+	DumpFingerprint       string `json:"dump_fingerprint"`
+	DumpTables            int    `json:"dump_tables"`
+	LLM                   string `json:"llm"`
+	LLMMode               string `json:"llm_mode"`
+	ResultAnalysisEnabled bool   `json:"result_analysis_enabled"`
+}
+
+// FeedbackItem mirrors FeedbackItem in ai-engine/app/schemas.py.
+type FeedbackItem struct {
+	ExampleID         string   `json:"example_id"`
+	Origin            string   `json:"origin"`
+	Lang              string   `json:"lang"`
+	Question          string   `json:"question"`
+	SQL               string   `json:"sql"`
+	Tables            []string `json:"tables"`
+	SchemaFingerprint string   `json:"schema_fingerprint"`
+	RequestID         string   `json:"request_id"`
+	CreatedAt         string   `json:"created_at"`
+}
+
+// FeedbackListResponse mirrors FeedbackListResponse in ai-engine/app/schemas.py.
+type FeedbackListResponse struct {
+	Items []FeedbackItem `json:"items"`
+	Total int            `json:"total"`
+}
+
+// FeedbackDeleteResponse mirrors FeedbackDeleteResponse in ai-engine/app/schemas.py.
+type FeedbackDeleteResponse struct {
+	Deleted   bool   `json:"deleted"`
+	ExampleID string `json:"example_id"`
+}
+
+// SchemaForeignKey mirrors SchemaForeignKey in ai-engine/app/schemas.py.
+type SchemaForeignKey struct {
+	Table  string `json:"table"`
+	Column string `json:"column"`
+}
+
+// SchemaColumn mirrors SchemaColumnInfo in ai-engine/app/schemas.py.
+type SchemaColumn struct {
+	Name     string            `json:"name"`
+	Type     string            `json:"type"`
+	Nullable bool              `json:"nullable"`
+	PK       bool              `json:"pk"`
+	FK       *SchemaForeignKey `json:"fk,omitempty"`
+	Comment  string            `json:"comment,omitempty"`
+}
+
+// SchemaTable mirrors SchemaTableInfo in ai-engine/app/schemas.py.
+type SchemaTable struct {
+	Name    string         `json:"name"`
+	Comment string         `json:"comment,omitempty"`
+	Columns []SchemaColumn `json:"columns"`
+}
+
+// SchemaSource mirrors SchemaSourceInfo in ai-engine/app/schemas.py.
+type SchemaSource struct {
+	Database   string `json:"database"`
+	SchemaName string `json:"schema_name"`
+	Tool       string `json:"tool"`
+}
+
+// SchemaResponse mirrors SchemaResponse in ai-engine/app/schemas.py.
+type SchemaResponse struct {
+	Version            int           `json:"version"`
+	GeneratedAt        string        `json:"generated_at"`
+	Source             SchemaSource  `json:"source"`
+	Fingerprint        string        `json:"fingerprint"`
+	RetrievalMode      string        `json:"retrieval_mode"`
+	TableCount         int           `json:"table_count"`
+	ColumnCount        int           `json:"column_count"`
+	GlossaryTermsCount int           `json:"glossary_terms_count"`
+	Tables             []SchemaTable `json:"tables"`
+}
+
+// ErrInvalidExampleID is returned when an example_id fails path-safety validation.
+var ErrInvalidExampleID = errors.New("ai: invalid example id")
+
+// ValidExampleID enforces a strict, path-safe identifier shape (1..64 chars,
+// ASCII letters/digits/._-, no ".." traversal).
+func ValidExampleID(id string) bool {
+	if len(id) < 1 || len(id) > 64 || strings.Contains(id, "..") {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		ch := id[i]
+		ok := (ch >= 'a' && ch <= 'z') ||
+			(ch >= 'A' && ch <= 'Z') ||
+			(ch >= '0' && ch <= '9') ||
+			ch == '_' || ch == '-' || ch == '.'
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // APIError is the engine's envelope: the code is stable, the message is for humans.
@@ -273,6 +451,131 @@ func (c *Client) Feedback(ctx context.Context, req FeedbackRequest) (FeedbackRes
 	var out FeedbackResponse
 	if err := json.NewDecoder(reply.Body).Decode(&out); err != nil {
 		return FeedbackResponse{}, fmt.Errorf("decode: %w", err)
+	}
+	return out, nil
+}
+
+// Analyze calls POST /v1/analyze to narrate a PII-redacted result table and
+// deterministic Go stats (gated by ALLOW_EXTERNAL_RESULT_ANALYSIS on both sides).
+func (c *Client) Analyze(ctx context.Context, req AnalyzeRequest) (AnalyzeResponse, error) {
+	if req.RequestID == "" {
+		req.RequestID = NewRequestID()
+	}
+	if req.Mode == "" {
+		req.Mode = "deep"
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		return AnalyzeResponse{}, fmt.Errorf("encode: %w", err)
+	}
+
+	endpoint := c.base.JoinPath("/v1/analyze")
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), bytes.NewReader(body))
+	if err != nil {
+		return AnalyzeResponse{}, fmt.Errorf("request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("X-Internal-Token", c.token.Reveal())
+	httpReq.Header.Set("X-Request-ID", req.RequestID)
+
+	reply, err := c.http.Do(httpReq)
+	if err != nil {
+		return AnalyzeResponse{}, fmt.Errorf("analyze: %w", err)
+	}
+	defer reply.Body.Close()
+
+	if reply.StatusCode != http.StatusOK {
+		return AnalyzeResponse{}, decodeError(reply)
+	}
+	var out AnalyzeResponse
+	if err := json.NewDecoder(reply.Body).Decode(&out); err != nil {
+		return AnalyzeResponse{}, fmt.Errorf("decode: %w", err)
+	}
+	return out, nil
+}
+
+func (c *Client) doJSON(ctx context.Context, method string, endpoint *url.URL, sendToken bool, label string, out any) error {
+	httpReq, err := http.NewRequestWithContext(ctx, method, endpoint.String(), nil)
+	if err != nil {
+		return fmt.Errorf("request: %w", err)
+	}
+	if sendToken {
+		httpReq.Header.Set("X-Internal-Token", c.token.Reveal())
+	}
+
+	reply, err := c.http.Do(httpReq)
+	if err != nil {
+		return fmt.Errorf("%s: %w", label, err)
+	}
+	defer reply.Body.Close()
+
+	if reply.StatusCode != http.StatusOK {
+		return decodeError(reply)
+	}
+	if err := json.NewDecoder(reply.Body).Decode(out); err != nil {
+		return fmt.Errorf("decode: %w", err)
+	}
+	return nil
+}
+
+// Health fetches GET /healthz from ai-engine.
+func (c *Client) Health(ctx context.Context) (HealthStatus, error) {
+	var out HealthStatus
+	if err := c.doJSON(ctx, http.MethodGet, c.base.JoinPath("/healthz"), false, "health", &out); err != nil {
+		return HealthStatus{}, err
+	}
+	return out, nil
+}
+
+// ListFeedback fetches GET /v1/feedback?origin=... from ai-engine.
+func (c *Client) ListFeedback(ctx context.Context, origin string) (FeedbackListResponse, error) {
+	origin = strings.TrimSpace(origin)
+	if origin == "" {
+		origin = "all"
+	}
+	switch origin {
+	case "all", "seed", "feedback":
+	default:
+		return FeedbackListResponse{}, fmt.Errorf("invalid origin %q", origin)
+	}
+
+	endpoint := c.base.JoinPath("/v1/feedback")
+	q := endpoint.Query()
+	q.Set("origin", origin)
+	endpoint.RawQuery = q.Encode()
+
+	var out FeedbackListResponse
+	if err := c.doJSON(ctx, http.MethodGet, endpoint, true, "list feedback", &out); err != nil {
+		return FeedbackListResponse{}, err
+	}
+	if out.Items == nil {
+		out.Items = []FeedbackItem{}
+	}
+	return out, nil
+}
+
+// DeleteFeedback sends DELETE /v1/feedback/{example_id} to ai-engine.
+func (c *Client) DeleteFeedback(ctx context.Context, exampleID string) (FeedbackDeleteResponse, error) {
+	if !ValidExampleID(exampleID) {
+		return FeedbackDeleteResponse{}, fmt.Errorf("%w: %q", ErrInvalidExampleID, exampleID)
+	}
+
+	endpoint := c.base.JoinPath("/v1/feedback", url.PathEscape(exampleID))
+	var out FeedbackDeleteResponse
+	if err := c.doJSON(ctx, http.MethodDelete, endpoint, true, "delete feedback", &out); err != nil {
+		return FeedbackDeleteResponse{}, err
+	}
+	return out, nil
+}
+
+// Schema fetches the read-only catalog and fingerprint from GET /v1/schema.
+func (c *Client) Schema(ctx context.Context) (SchemaResponse, error) {
+	var out SchemaResponse
+	if err := c.doJSON(ctx, http.MethodGet, c.base.JoinPath("/v1/schema"), true, "schema", &out); err != nil {
+		return SchemaResponse{}, err
+	}
+	if out.Tables == nil {
+		out.Tables = []SchemaTable{}
 	}
 	return out, nil
 }

@@ -15,7 +15,8 @@ What it does enforce on the parse tree before SQL crosses back to Go:
 
 from __future__ import annotations
 
-from typing import Final
+import re
+from typing import Any, Final
 
 import sqlglot
 from sqlglot import exp
@@ -24,8 +25,18 @@ from sqlglot.optimizer.scope import Scope, build_scope
 
 from app.api.errors import ApiError
 from app.rag.schema import Dump
+from app.sql_analysis import (
+    extract_metric_metadata as _extract_metric_metadata,
+    is_time_series_eligible,
+    is_time_series_eligible as _is_time_series_eligible,
+)
 
 DIALECT: Final = "postgres"
+
+# Matches redacted PII placeholders produced by Go internal/redact
+# (e.g. [REDACTED_EMAIL], [REDACTED_TCKN]). Filtering a DB column against a
+# redacted placeholder would silently return 0 rows instead of rejecting.
+_REDACTED_LITERAL_RE: Final = re.compile(r"\[REDACTED_[A-Z0-9_]+\]")
 
 SYSTEM_SCHEMAS: Final[frozenset[str]] = frozenset({"pg_catalog", "information_schema"})
 SYSTEM_TABLES: Final[frozenset[str]] = frozenset(
@@ -117,14 +128,30 @@ class GuardError(ApiError):
 
 
 class Checked:
-    __slots__ = ("sql", "unknown", "tables")
+    __slots__ = (
+        "sql",
+        "unknown",
+        "tables",
+        "time_series_eligible",
+        "primary_metric",
+        "non_additive_columns",
+    )
 
     def __init__(
-        self, sql: str, unknown: list[str], tables: tuple[str, ...] = ()
+        self,
+        sql: str,
+        unknown: list[str],
+        tables: tuple[str, ...] = (),
+        time_series_eligible: bool = False,
+        primary_metric: str = "",
+        non_additive_columns: tuple[str, ...] = (),
     ) -> None:
         self.sql = sql
         self.unknown = unknown
         self.tables = tables
+        self.time_series_eligible = time_series_eligible
+        self.primary_metric = primary_metric
+        self.non_additive_columns = non_additive_columns
 
 
 def check_sql(
@@ -166,7 +193,16 @@ def check_sql(
             f"unknown identifier: {', '.join(unknown[:3])}", retryable=True
         )
     tables = _referenced_tables(tree, dump)
-    return Checked(sql=sql.rstrip().rstrip(";").rstrip(), unknown=unknown, tables=tables)
+    ts_eligible = _is_time_series_eligible(tree, dump)
+    primary_metric, non_additive = _extract_metric_metadata(tree)
+    return Checked(
+        sql=sql.rstrip().rstrip(";").rstrip(),
+        unknown=unknown,
+        tables=tables,
+        time_series_eligible=ts_eligible,
+        primary_metric=primary_metric,
+        non_additive_columns=non_additive,
+    )
 
 
 def _has_write_or_ddl(tree: exp.Expression) -> bool:
@@ -199,6 +235,19 @@ def _check_security(
     if not allow_volatile_time_funcs:
         for _ in tree.find_all(VOLATILE_TIME_NODES):
             raise GuardError("volatile time functions are not allowed", retryable=False)
+
+    for lit in tree.find_all(exp.Literal):
+        if lit.is_string and _REDACTED_LITERAL_RE.search(lit.this or ""):
+            raise GuardError(
+                "REDACTED_PLACEHOLDER_IN_SQL: SQL cannot filter on a redacted PII placeholder",
+                retryable=False,
+            )
+    for ident in tree.find_all(exp.Identifier):
+        if _REDACTED_LITERAL_RE.search(ident.name or ""):
+            raise GuardError(
+                "REDACTED_PLACEHOLDER_IN_SQL: SQL cannot reference a redacted PII placeholder",
+                retryable=False,
+            )
 
 
 def _func_name(func: exp.Func) -> str:
@@ -406,3 +455,71 @@ def _strip_fence(raw: str) -> str:
     # Trailing semicolons are noise, not a second statement: sqlglot drops the empty
     # ones anyway, so stripping them keeps the returned text equal to what parsed.
     return text.strip().rstrip(";").rstrip()
+
+
+def _canonical_sql(raw: str) -> str:
+    cleaned = _strip_fence(raw)
+    if not cleaned:
+        return ""
+    try:
+        expr = sqlglot.parse_one(cleaned, read=DIALECT)
+    except ParseError:
+        return " ".join(cleaned.lower().split())
+    return expr.sql(dialect=DIALECT, normalize=True, comments=False).lower()
+
+
+def extract_tables(raw: str, dump: Dump | None = None) -> tuple[str, ...]:
+    """Best-effort canonical base table extraction for carry-over/retry grounding."""
+    cleaned = _strip_fence(raw)
+    if not cleaned:
+        return ()
+    try:
+        tree = sqlglot.parse_one(cleaned, read=DIALECT)
+    except ParseError:
+        return ()
+    if not isinstance(tree, exp.Query):
+        return ()
+    return _referenced_tables(tree, dump)
+
+
+def _strip_projection_aliases(expr: exp.Expression) -> exp.Expression:
+    """Clone AST and strip top-level/CTE SELECT projection aliases for structural comparison."""
+    cloned = expr.copy()
+    for select in cloned.find_all(exp.Select):
+        new_exprs: list[exp.Expression] = []
+        for item in select.expressions:
+            if isinstance(item, exp.Alias):
+                new_exprs.append(item.this)
+            else:
+                new_exprs.append(item)
+        select.set("expressions", new_exprs)
+    return cloned
+
+
+def is_same_sql(sql_a: str, sql_b: str) -> bool:
+    """Return True when two PostgreSQL statements normalize to the same AST."""
+    ca = _canonical_sql(sql_a)
+    cb = _canonical_sql(sql_b)
+    return bool(ca) and ca == cb
+
+
+def is_effectively_same_sql(sql_a: str, sql_b: str) -> bool:
+    """Return True when two queries are AST-identical or differ only by SELECT aliases."""
+    if is_same_sql(sql_a, sql_b):
+        return True
+    cleaned_a = _strip_fence(sql_a)
+    cleaned_b = _strip_fence(sql_b)
+    if not cleaned_a or not cleaned_b:
+        return False
+    try:
+        tree_a = sqlglot.parse_one(cleaned_a, read=DIALECT)
+        tree_b = sqlglot.parse_one(cleaned_b, read=DIALECT)
+    except ParseError:
+        return False
+    norm_a = _strip_projection_aliases(tree_a).sql(
+        dialect=DIALECT, normalize=True, comments=False
+    ).lower()
+    norm_b = _strip_projection_aliases(tree_b).sql(
+        dialect=DIALECT, normalize=True, comments=False
+    ).lower()
+    return bool(norm_a) and norm_a == norm_b

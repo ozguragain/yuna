@@ -46,6 +46,7 @@ class Settings(BaseModel):
     llm_thinking_budget: int | None = Field(default=None, ge=1)
     llm_thinking_on_retry: bool = True
     llm_thinking_retry_budget: int = Field(default=256, ge=1)
+    llm_keep_alive: str = ""
     chroma_url: str = DEFAULT_CHROMA_URL
     dump_path: Path = DEFAULT_DUMP_PATH
     glossary_path: Path = DEFAULT_GLOSSARY_PATH
@@ -58,7 +59,16 @@ class Settings(BaseModel):
     reference_date: date | None = None
     sql_guard_identifiers: IdentifierMode = "enforce"
     allow_volatile_time_funcs: bool = False
+    allow_external_result_analysis: bool = False
+    rewriter_enabled: bool = True
+    rewriter_model: str = ""
+    rewriter_timeout_s: float = Field(default=8.0, gt=0)
+    rewriter_max_tokens: int = Field(default=256, gt=0)
     fake_fixtures: Path | None = None
+
+    @property
+    def result_analysis_enabled(self) -> bool:
+        return self.llm_mode in ("self_hosted", "fake") or self.allow_external_result_analysis
 
     @field_validator("ai_internal_token")
     @classmethod
@@ -104,6 +114,7 @@ class Settings(BaseModel):
             llm_thinking_budget=_opt_int(source, "LLM_THINKING_BUDGET"),
             llm_thinking_on_retry=_flag(source, "LLM_THINKING_ON_RETRY", True),
             llm_thinking_retry_budget=_number(source, "LLM_THINKING_RETRY_BUDGET", "256", int),
+            llm_keep_alive=_raw(source, "LLM_KEEP_ALIVE"),
             chroma_url=_raw(source, "CHROMA_URL", DEFAULT_CHROMA_URL).rstrip("/"),
             dump_path=_path(source, "DUMP_PATH") or DEFAULT_DUMP_PATH,
             glossary_path=_path(source, "GLOSSARY_PATH") or DEFAULT_GLOSSARY_PATH,
@@ -120,6 +131,11 @@ class Settings(BaseModel):
                 IdentifierMode, _raw(source, "SQL_GUARD_IDENTIFIERS", "enforce").lower()
             ),
             allow_volatile_time_funcs=_flag(source, "ALLOW_VOLATILE_TIME_FUNCS", False),
+            allow_external_result_analysis=_flag(source, "ALLOW_EXTERNAL_RESULT_ANALYSIS", False),
+            rewriter_enabled=_flag(source, "REWRITER_ENABLED", True),
+            rewriter_model=_raw(source, "REWRITER_MODEL"),
+            rewriter_timeout_s=_number(source, "REWRITER_TIMEOUT_S", "8", float),
+            rewriter_max_tokens=_number(source, "REWRITER_MAX_TOKENS", "256", int),
             fake_fixtures=_path(source, "FAKE_FIXTURES"),
         )
 

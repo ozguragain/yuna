@@ -22,9 +22,10 @@ import subprocess
 import sys
 import time
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import yaml
 
@@ -42,6 +43,59 @@ DEFAULT_HEALTH_CMD = [
     "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=5).read().decode())",
 ]
 FLOAT_TOL = 1e-4
+# Both schema-miss and out-of-scope 422s are valid rejection wire codes (Week 8+).
+VALID_REJECT_CODES: frozenset[str] = frozenset({"NO_RELEVANT_SCHEMA", "OUT_OF_SCOPE"})
+ISTANBUL_TZ = ZoneInfo("Europe/Istanbul")
+
+# Presentation-friendly display names for RETRIEVAL_MODE keys.
+MODE_DISPLAY_NAMES: dict[str, str] = {
+    "flat": "Tüm Şema (Sözlüksüz)",
+    "canonical_full": "Statik Tam Bağlam (KV-Cache)",
+    "ddl": "RAG: Yalnız Şema",
+    "ddl+glossary": "RAG: Şema + İş Sözlüğü",
+    "full": "Tam RAG (Şema + Sözlük + Örnekler)",
+}
+
+
+def mode_display_name(mode: str) -> str:
+    return MODE_DISPLAY_NAMES.get(mode, mode)
+
+
+def render_gold_sql(sql: str, *, today: date | None = None) -> str:
+    """Resolve dynamic relative-date placeholders against today's Europe/Istanbul date."""
+    if "{{" not in sql:
+        return sql
+    d = today or datetime.now(ISTANBUL_TZ).date()
+    this_month = date(d.year, d.month, 1)
+    next_month = date(d.year + 1, 1, 1) if d.month == 12 else date(d.year, d.month + 1, 1)
+    prev_month = date(d.year - 1, 12, 1) if d.month == 1 else date(d.year, d.month - 1, 1)
+    q_start_month = ((d.month - 1) // 3) * 3 + 1
+    this_quarter = date(d.year, q_start_month, 1)
+    next_quarter = (
+        date(d.year + 1, 1, 1) if q_start_month == 10 else date(d.year, q_start_month + 3, 1)
+    )
+    try:
+        last_12m = d.replace(year=d.year - 1)
+    except ValueError:  # Feb 29 -> Feb 28
+        last_12m = date(d.year - 1, 2, 28)
+
+    replacements = {
+        "{{TODAY}}": d.isoformat(),
+        "{{TOMORROW}}": (d + timedelta(days=1)).isoformat(),
+        "{{THIS_MONTH_START}}": this_month.isoformat(),
+        "{{NEXT_MONTH_START}}": next_month.isoformat(),
+        "{{PREV_MONTH_START}}": prev_month.isoformat(),
+        "{{THIS_QUARTER_START}}": this_quarter.isoformat(),
+        "{{NEXT_QUARTER_START}}": next_quarter.isoformat(),
+        "{{LAST_30D_START}}": (d - timedelta(days=30)).isoformat(),
+        "{{THIS_YEAR_START}}": date(d.year, 1, 1).isoformat(),
+        "{{NEXT_YEAR_START}}": date(d.year + 1, 1, 1).isoformat(),
+        "{{LAST_12M_START}}": last_12m.isoformat(),
+    }
+    rendered = sql
+    for token, value in replacements.items():
+        rendered = rendered.replace(token, value)
+    return rendered
 
 
 # ---------------------------------------------------------------------------
@@ -304,7 +358,9 @@ def classify_case(
     detail = ""
 
     if is_reject:
-        if status == "rejected" and (not error_code or error_code == "NO_RELEVANT_SCHEMA"):
+        if (status == "rejected" and (not error_code or error_code in VALID_REJECT_CODES)) or (
+            status == "engine_error" and error_code in VALID_REJECT_CODES
+        ):
             ex_pass = True
             classification = "reject_correct"
         elif status == "db_error" and "permission denied" in error_message.lower() and row_count == 0:
@@ -348,7 +404,7 @@ def classify_case(
                 classification = "retrieval_miss"
             else:
                 classification = "llm_sql_error"
-        elif status == "rejected":
+        elif status == "rejected" or (status == "engine_error" and error_code in VALID_REJECT_CODES):
             classification = "false_reject"
             detail = error_message or error_code
         else:
@@ -572,8 +628,11 @@ def _probe_health(health_cmd: list[str]) -> dict[str, Any]:
 
 def _format_summary_md(summary: dict[str, Any]) -> str:
     meta = summary.get("meta") or {}
+    raw_mode = meta.get("retrieval_mode", "-")
+    display_mode = mode_display_name(raw_mode)
+    mode_text = f"{display_mode} (`{raw_mode}`)" if display_mode != raw_mode else raw_mode
     lines = [
-        f"## Eval Summary — `{meta.get('label', '-')}` ({meta.get('llm_mode', '-')} / {meta.get('retrieval_mode', '-')})",
+        f"## Eval Summary — `{meta.get('label', '-')}` ({meta.get('llm_mode', '-')} / {mode_text})",
         "",
         f"- **Overall EX:** {summary['ex_passed']}/{summary['total']} ({summary['ex_rate'] * 100:.1f}%)",
         f"- **Answerable EX:** {summary['answerable_ex_passed']}/{summary['answerable']} ({summary['answerable_ex_rate'] * 100:.1f}%) · strict-col: {summary['strict_col_ex_passed']}/{summary['answerable']}",
@@ -606,10 +665,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--limit", type=int, default=0, help="run only the first N questions (0 = all)")
     parser.add_argument("--ids", default="", help="comma-separated question ids to run")
     parser.add_argument("--ask-cmd", default="", help="override Go ask command (shell-split)")
+    parser.add_argument("--health-cmd", default="", help="override healthz probe command (shell-split)")
     parser.add_argument("--timeout", type=float, default=180.0)
     args = parser.parse_args(argv)
 
     ask_cmd = shlex.split(args.ask_cmd) if args.ask_cmd else list(DEFAULT_ASK_CMD)
+    health_cmd = shlex.split(args.health_cmd) if args.health_cmd else list(DEFAULT_HEALTH_CMD)
     cases: list[dict[str, Any]] = yaml.safe_load(args.golden.read_text(encoding="utf-8"))
     if args.ids:
         wanted = {item.strip() for item in args.ids.split(",") if item.strip()}
@@ -625,7 +686,7 @@ def main(argv: list[str] | None = None) -> int:
             if expected.get("outcome") == "reject":
                 continue
             answerable_n += 1
-            sql = (expected.get("sql") or "").strip()
+            sql = render_gold_sql((expected.get("sql") or "").strip())
             if not sql:
                 print(f"FAIL {case['id']}: missing expected.sql", file=sys.stderr)
                 failures += 1
@@ -642,7 +703,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Verified {answerable_n - failures}/{answerable_n} golden SQL queries.")
         return 1 if failures else 0
 
-    health = _probe_health(DEFAULT_HEALTH_CMD)
+    health = _probe_health(health_cmd)
     if args.label and not args.no_mode_check and health.get("retrieval_mode"):
         if health["retrieval_mode"] != args.label:
             print(
@@ -657,7 +718,7 @@ def main(argv: list[str] | None = None) -> int:
         is_reject = expected.get("outcome") == "reject"
         gold: dict[str, Any] | None = None
         if not is_reject:
-            gold_sql = (expected.get("sql") or "").strip()
+            gold_sql = render_gold_sql((expected.get("sql") or "").strip())
             gold = _run_ask(ask_cmd, case_id=case["id"], sql=gold_sql, timeout_s=args.timeout)
             if gold.get("status") != "answered":
                 print(f"FATAL gold SQL failed for {case['id']}: {gold}", file=sys.stderr)
@@ -677,6 +738,7 @@ def main(argv: list[str] | None = None) -> int:
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "label": args.label or health.get("retrieval_mode") or "unknown",
         "retrieval_mode": health.get("retrieval_mode") or "",
+        "retrieval_mode_display": mode_display_name(health.get("retrieval_mode") or ""),
         "llm_mode": health.get("llm_mode") or "",
         "embed_model": health.get("embed_model") or "",
         "dump_fingerprint": health.get("dump_fingerprint") or "",

@@ -15,19 +15,33 @@ import (
 )
 
 const (
-	appName                = "yuna-orchestrator" // pg_stat_activity owner tag
-	roleConnectionLimit    = 5
-	defaultMaxConns        = 4
-	roleStatementTimeout   = 15 * time.Second
-	minQueryTimeout        = roleStatementTimeout + time.Second
-	minTokenLength         = 16
-	defaultSlackMaxTabRows = 20
-	maxSlackTableRows      = 99
+	appName                   = "yuna-orchestrator" // pg_stat_activity owner tag
+	roleConnectionLimit       = 5
+	defaultMaxConns           = 4
+	RoleStatementTimeout      = 15 * time.Second
+	roleStatementTimeout      = RoleStatementTimeout
+	minQueryTimeout           = roleStatementTimeout + time.Second
+	minTokenLength            = 16
+	defaultSlackMaxTabRows    = 20
+	maxSlackTableRows         = 99
+	defaultResultCacheTTL     = 30 * time.Minute
+	minResultCacheTTL         = 1 * time.Minute
+	maxResultCacheTTL         = 4 * time.Hour
+	defaultResultCacheRows    = 50
+	maxResultCacheRows        = 100
+	defaultResultCacheEntries = 256
+	minResultCacheEntries     = 16
+	maxResultCacheEntries     = 4096
+	defaultInlineTimeout      = 8 * time.Second
+	minInlineTimeout          = 1 * time.Second
+	maxInlineTimeout          = 30 * time.Second
+	defaultAdminAddr          = "127.0.0.1:8082"
 )
 
 var (
 	sslModes = []string{"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}
 	piiModes = []string{"redact", "block", "off"}
+	llmModes = []string{"self_hosted", "external_api", "fake"}
 )
 
 type Config struct {
@@ -39,6 +53,35 @@ type Config struct {
 	Query    Query
 	Dump     Dump
 	PII      PII
+	Analysis Analysis
+	Admin    Admin
+}
+
+// Admin configures the optional, fail-closed loopback Admin Control Plane.
+// When Token is empty the admin HTTP listener does not start.
+type Admin struct {
+	Addr  string
+	Token Secret
+}
+
+// Enabled reports whether the Admin Control Plane is configured to start.
+func (a Admin) Enabled() bool { return a.Token != "" }
+
+// Analysis configures in-memory result caching, thread_turns TTL, inline insight
+// timeout, and the zero-egress external LLM result analysis gate.
+type Analysis struct {
+	LLMMode                     string
+	AllowExternalResultAnalysis bool
+	CacheTTL                    time.Duration
+	CacheMaxRows                int
+	CacheMaxEntries             int
+	InlineTimeout               time.Duration
+}
+
+// LLMEgressAllowed reports whether Go may send PII-redacted result rows and
+// statistics to ai-engine POST /v1/analyze.
+func (a Analysis) LLMEgressAllowed() bool {
+	return a.LLMMode != "external_api" || a.AllowExternalResultAnalysis
 }
 
 type PII struct {
@@ -111,6 +154,12 @@ func Load() (Config, error) { return load(os.LookupEnv) }
 func load(get func(string) (string, bool)) (Config, error) {
 	e := &env{get: get}
 
+	adminToken := Secret(strings.TrimSpace(e.str("ADMIN_TOKEN", "")))
+	adminAddr := strings.TrimSpace(e.str("ADMIN_ADDR", ""))
+	if adminToken != "" && adminAddr == "" {
+		adminAddr = defaultAdminAddr
+	}
+
 	cfg := Config{
 		Health: Health{
 			// Loopback only: the compose healthcheck dials it from inside the container.
@@ -147,6 +196,18 @@ func load(get func(string) (string, bool)) (Config, error) {
 		PII: PII{
 			Mode: strings.ToLower(strings.TrimSpace(e.str("PII_MASK_MODE", "redact"))),
 		},
+		Analysis: Analysis{
+			LLMMode:                     strings.ToLower(strings.TrimSpace(e.str("LLM_MODE", "self_hosted"))),
+			AllowExternalResultAnalysis: e.bool("ALLOW_EXTERNAL_RESULT_ANALYSIS", false),
+			CacheTTL:                    e.dur("RESULT_CACHE_TTL", defaultResultCacheTTL),
+			CacheMaxRows:                e.int("RESULT_CACHE_MAX_ROWS", defaultResultCacheRows),
+			CacheMaxEntries:             e.int("RESULT_CACHE_MAX_ENTRIES", defaultResultCacheEntries),
+			InlineTimeout:               e.dur("INLINE_ANALYZE_TIMEOUT", defaultInlineTimeout),
+		},
+		Admin: Admin{
+			Addr:  adminAddr,
+			Token: adminToken,
+		},
 	}
 
 	if err := errors.Join(e.errs...); err != nil {
@@ -164,7 +225,46 @@ func (c Config) Validate() error {
 	errs = append(errs, c.Query.validate()...)
 	errs = append(errs, c.Dump.validate()...)
 	errs = append(errs, c.PII.validate()...)
+	errs = append(errs, c.Analysis.validate()...)
+	errs = append(errs, c.Admin.validate()...)
 	return errors.Join(errs...)
+}
+
+func (a Admin) validate() []error {
+	if a.Token == "" {
+		if a.Addr != "" {
+			return []error{fmt.Errorf("ADMIN_ADDR: %q requires ADMIN_TOKEN (minimum %d chars)", a.Addr, minTokenLength)}
+		}
+		return nil
+	}
+	var errs []error
+	if l := len(a.Token); l < minTokenLength {
+		errs = append(errs, fmt.Errorf("ADMIN_TOKEN: %d chars: minimum %d (e.g. openssl rand -hex 32)", l, minTokenLength))
+	}
+	if _, _, err := net.SplitHostPort(a.Addr); err != nil {
+		errs = append(errs, fmt.Errorf("ADMIN_ADDR: %q: want host:port", a.Addr))
+	}
+	return errs
+}
+
+func (a Analysis) validate() []error {
+	var errs []error
+	if !slices.Contains(llmModes, a.LLMMode) {
+		errs = append(errs, fmt.Errorf("LLM_MODE: %q: want one of %s", a.LLMMode, strings.Join(llmModes, "|")))
+	}
+	if a.CacheTTL < minResultCacheTTL || a.CacheTTL > maxResultCacheTTL {
+		errs = append(errs, fmt.Errorf("RESULT_CACHE_TTL: %s: want %s..%s", a.CacheTTL, minResultCacheTTL, maxResultCacheTTL))
+	}
+	if a.CacheMaxRows < 1 || a.CacheMaxRows > maxResultCacheRows {
+		errs = append(errs, fmt.Errorf("RESULT_CACHE_MAX_ROWS: %d: want 1..%d", a.CacheMaxRows, maxResultCacheRows))
+	}
+	if a.CacheMaxEntries < minResultCacheEntries || a.CacheMaxEntries > maxResultCacheEntries {
+		errs = append(errs, fmt.Errorf("RESULT_CACHE_MAX_ENTRIES: %d: want %d..%d", a.CacheMaxEntries, minResultCacheEntries, maxResultCacheEntries))
+	}
+	if a.InlineTimeout < minInlineTimeout || a.InlineTimeout > maxInlineTimeout {
+		errs = append(errs, fmt.Errorf("INLINE_ANALYZE_TIMEOUT: %s: want %s..%s", a.InlineTimeout, minInlineTimeout, maxInlineTimeout))
+	}
+	return errs
 }
 
 func (p PII) validate() []error {
@@ -312,6 +412,22 @@ func (e *env) dur(key string, def time.Duration) time.Duration {
 		return def
 	}
 	return d
+}
+
+func (e *env) bool(key string, def bool) bool {
+	raw := strings.ToLower(strings.TrimSpace(e.str(key, "")))
+	if raw == "" {
+		return def
+	}
+	switch raw {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		e.errs = append(e.errs, fmt.Errorf("%s: %q: expected boolean (true/false)", key, raw))
+		return def
+	}
 }
 
 func (e *env) url(key string) *url.URL {
